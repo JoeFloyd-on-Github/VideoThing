@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   CheckCircle2,
   Cpu,
   Database,
@@ -13,6 +14,8 @@ import {
   ShieldCheck,
   Sliders,
   Sparkles,
+  Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import AddGroupModal from './AddGroupModal';
@@ -24,6 +27,17 @@ function fmtTime(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = sec - m * 60;
   return `${String(m).padStart(2, '0')}:${s.toFixed(2).padStart(5, '0')}`;
+}
+
+function fmtEta(sec: number | null | undefined): string {
+  if (sec === null || sec === undefined || !Number.isFinite(sec) || sec < 0) return 'Calculating...';
+  const total = Math.round(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${m}m ${s}s`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
 }
 
 export default function App() {
@@ -45,6 +59,9 @@ export default function App() {
   const [assemblyMode, setAssemblyMode] = useState<'edl_direct_render' | 'smart_cut_lossless'>('edl_direct_render');
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
   const [showAddModal, setShowAddModal] = useState<boolean>(false);
+  const [manageGroup, setManageGroup] = useState<{ group_id: string; title: string } | null>(null);
+  const [archiveDir, setArchiveDir] = useState<string>('');
+  const [removeAfterArchive, setRemoveAfterArchive] = useState<boolean>(true);
 
   const loadAll = async (keepGroupId?: string) => {
     const [sRes, gRes] = await Promise.all([
@@ -100,11 +117,64 @@ export default function App() {
     }
   };
 
+  const handleDeleteGroup = async (target: { group_id: string; title: string }) => {
+    setBusy(`Removing "${target.title}" and cleaning processing artifacts...`);
+    setBannerMsg(null);
+    try {
+      const res = await fetch(`/api/groups/${target.group_id}?delete_artifacts=true`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to remove group');
+      setManageGroup(null);
+      if (activeId === target.group_id) {
+        setActiveId('');
+        setGroup(null);
+      }
+      await loadAll();
+      setBannerMsg(`Removed "${target.title}" and its processing artifacts. Original input files were untouched.`);
+    } catch (err) {
+      setBannerMsg(`Remove failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleArchiveGroup = async (target: { group_id: string; title: string }) => {
+    setBusy(`Archiving "${target.title}" (.tar.gz)...`);
+    setBannerMsg(null);
+    try {
+      const res = await fetch(`/api/groups/${target.group_id}/archive`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          archive_dir: archiveDir.trim(),
+          remove_after_archive: removeAfterArchive,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to archive group');
+      setManageGroup(null);
+      if (removeAfterArchive && activeId === target.group_id) {
+        setActiveId('');
+        setGroup(null);
+      }
+      await loadAll(removeAfterArchive ? undefined : target.group_id);
+      const mb = ((data.size_bytes || 0) / 1e6).toFixed(1);
+      setBannerMsg(
+        `Archived "${target.title}" to ${data.archive_path} (${mb} MB)` +
+          (data.removed_from_active ? ' and removed from active console. Input files untouched.' : '. Input files untouched.')
+      );
+    } catch (err) {
+      setBannerMsg(`Archive failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   useEffect(() => {
     if (!isProcessing || !group?.group_id) return;
     const timer = window.setInterval(() => {
       loadAll(group.group_id);
-    }, 2500);
+    }, 1500);
     return () => window.clearInterval(timer);
   }, [isProcessing, group?.group_id]);
 
@@ -247,27 +317,43 @@ export default function App() {
             </button>
           </div>
           {groups.map((g) => (
-            <button
-              key={g.group_id}
-              id={`group-btn-${g.group_id}`}
-              className={`group-item ${g.group_id === activeId ? 'active' : ''}`}
-              onClick={() => loadAll(g.group_id)}
-            >
-              <div className="group-item-title">{g.title}</div>
-              <div className="group-item-meta">
-                <span className="badge badge-muted">{g.version_count} versions</span>
-                {g.pending_difficult_judgments > 0 ? (
-                  <span className="badge badge-warn">{g.pending_difficult_judgments} review</span>
-                ) : (
-                  <span className="badge badge-ok">Reviewed</span>
-                )}
-                {g.lipsync_passed ? (
-                  <span className="badge badge-ok">Sync OK</span>
-                ) : (
-                  <span className="badge badge-err">Sync Fail</span>
-                )}
-              </div>
-            </button>
+            <div key={g.group_id} style={{ position: 'relative', display: 'flex', alignItems: 'stretch', gap: 4 }}>
+              <button
+                id={`group-btn-${g.group_id}`}
+                className={`group-item ${g.group_id === activeId ? 'active' : ''}`}
+                style={{ flex: 1, minWidth: 0 }}
+                onClick={() => loadAll(g.group_id)}
+              >
+                <div className="group-item-title">{g.title}</div>
+                <div className="group-item-meta">
+                  <span className="badge badge-muted">{g.version_count} versions</span>
+                  {g.status === 'CANCELLED' ? (
+                    <span className="badge badge-warn">Stopped</span>
+                  ) : g.pending_difficult_judgments > 0 ? (
+                    <span className="badge badge-warn">{g.pending_difficult_judgments} review</span>
+                  ) : (
+                    <span className="badge badge-ok">Reviewed</span>
+                  )}
+                  {g.lipsync_passed ? (
+                    <span className="badge badge-ok">Sync OK</span>
+                  ) : (
+                    <span className="badge badge-err">Sync Fail</span>
+                  )}
+                </div>
+              </button>
+              <button
+                id={`manage-group-btn-${g.group_id}`}
+                className="btn btn-sm"
+                style={{ alignSelf: 'center', padding: '6px 7px', flexShrink: 0 }}
+                title="Archive or remove this group (input files stay untouched)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setManageGroup({ group_id: g.group_id, title: g.title });
+                }}
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
           ))}
         </div>
 
@@ -341,6 +427,17 @@ export default function App() {
                 <XCircle size={14} /> Stop Processing
               </button>
             )}
+            {group && (
+              <button
+                id="archive-remove-group-btn"
+                className="btn"
+                onClick={() => setManageGroup({ group_id: group.group_id, title: group.title })}
+                disabled={!!busy}
+                title="Archive group & artifacts or remove from console (input files untouched)"
+              >
+                <Archive size={14} /> Archive / Remove
+              </button>
+            )}
             <button id="refresh-btn" className="btn" onClick={() => loadAll(group?.group_id)} disabled={!!busy}>
               <RefreshCw size={14} /> Refresh
             </button>
@@ -398,6 +495,51 @@ export default function App() {
         </nav>
 
         <div className="content">
+          {isProcessing && group?.live_telemetry && (
+            <section
+              id="live-telemetry-bar"
+              className="panel"
+              style={{
+                padding: '12px 16px',
+                borderColor: 'var(--accent-teal)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                <div>
+                  <strong style={{ color: 'var(--accent-teal)' }}>{group.live_telemetry.stage_label}</strong>
+                  <span className="panel-desc" style={{ marginLeft: 10 }}>{group.live_telemetry.message}</span>
+                </div>
+                <div className="btn-row mono" style={{ fontSize: 12 }}>
+                  <span className="badge badge-teal">
+                    {group.live_telemetry.fps > 0 ? `${group.live_telemetry.fps.toFixed(1)} fps` : 'Running...'}
+                  </span>
+                  {group.live_telemetry.total_frames > 0 && (
+                    <span className="badge badge-muted">
+                      {group.live_telemetry.frames_processed.toLocaleString()} / {group.live_telemetry.total_frames.toLocaleString()} frames ({group.live_telemetry.stage_progress_pct.toFixed(1)}%)
+                    </span>
+                  )}
+                  <span className="badge badge-warn">
+                    ETA: {fmtEta(group.live_telemetry.eta_sec)}
+                  </span>
+                  <span className="badge badge-muted">
+                    Elapsed: {fmtEta(group.live_telemetry.elapsed_sec)}
+                  </span>
+                </div>
+              </div>
+              <div className="meter-track" style={{ height: 7 }}>
+                <div
+                  className="meter-fill"
+                  style={{
+                    width: `${Math.max(3, group.live_telemetry.stage_progress_pct > 0 ? group.live_telemetry.stage_progress_pct : group.live_telemetry.overall_progress_pct)}%`,
+                  }}
+                />
+              </div>
+            </section>
+          )}
+
           {(busy || bannerMsg) && (
             <div
               className="panel"
@@ -441,13 +583,43 @@ export default function App() {
               ) : (
                 <>
                   <div className="panel-desc" style={{ marginBottom: 12 }}>
-                    Running C++20 + CUDA sm_61 defect scan, local Ollama VLM adjudication, multi-version alignment, and master rendering. This view refreshes automatically.
+                    {group.live_telemetry?.message ||
+                      'Running C++20 + CUDA sm_61 defect scan, local Ollama VLM adjudication, multi-version alignment, and master rendering. This view refreshes automatically.'}
+                  </div>
+                  <div className="kpi-strip" style={{ marginBottom: 12 }}>
+                    <div className="kpi-tile">
+                      <div className="kpi-label">Active Stage</div>
+                      <div className="kpi-value mono" style={{ fontSize: 15, color: 'var(--accent-teal)' }}>
+                        {group.live_telemetry?.stage_label || group.current_stage || group.status}
+                      </div>
+                      <div className="kpi-note">Stage progress: {(group.live_telemetry?.stage_progress_pct ?? group.progress_pct ?? 0).toFixed(1)}%</div>
+                    </div>
+                    <div className="kpi-tile">
+                      <div className="kpi-label">Processing Speed</div>
+                      <div className="kpi-value mono" style={{ color: 'var(--accent-emerald)' }}>
+                        {group.live_telemetry && group.live_telemetry.fps > 0 ? `${group.live_telemetry.fps.toFixed(1)} fps` : '—'}
+                      </div>
+                      <div className="kpi-note mono">
+                        {group.live_telemetry && group.live_telemetry.total_frames > 0
+                          ? `${group.live_telemetry.frames_processed.toLocaleString()} / ${group.live_telemetry.total_frames.toLocaleString()} frames`
+                          : 'Frames per second'}
+                      </div>
+                    </div>
+                    <div className="kpi-tile">
+                      <div className="kpi-label">Estimated Time Remaining</div>
+                      <div className="kpi-value mono" style={{ color: 'var(--accent-amber)' }}>
+                        {fmtEta(group.live_telemetry?.eta_sec)}
+                      </div>
+                      <div className="kpi-note mono">Elapsed: {fmtEta(group.live_telemetry?.elapsed_sec)}</div>
+                    </div>
                   </div>
                   <div className="meter-track" style={{ height: 10 }}>
-                    <div className="meter-fill" style={{ width: `${Math.max(5, group.progress_pct || 5)}%` }} />
-                  </div>
-                  <div className="mono" style={{ marginTop: 8, fontSize: 12 }}>
-                    Status: {group.status} · Stage: {group.current_stage || 'starting'} · {Math.round(group.progress_pct || 0)}%
+                    <div
+                      className="meter-fill"
+                      style={{
+                        width: `${Math.max(4, group.live_telemetry?.stage_progress_pct || group.progress_pct || 5)}%`,
+                      }}
+                    />
                   </div>
                 </>
               )}
@@ -1374,6 +1546,98 @@ export default function App() {
             loadAll(newGroupId);
           }}
         />
+      )}
+      {manageGroup && (
+        <div className="modal-backdrop" onClick={() => setManageGroup(null)}>
+          <div className="modal-card" id="manage-group-modal" style={{ width: 'min(580px, 100%)' }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h2>Archive or Remove Group</h2>
+                <div className="panel-desc mono">{manageGroup.title} ({manageGroup.group_id})</div>
+              </div>
+              <button className="btn" onClick={() => setManageGroup(null)} aria-label="Close">
+                <X size={15} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="validation-banner ok">
+                <ShieldCheck size={16} />
+                <span>
+                  <strong>Zero-Deletion Guarantee:</strong> Original source input files are <strong>never</strong> modified or deleted by Archive or Remove.
+                </span>
+              </div>
+
+              <div className="selected-panel">
+                <strong>Option 1: Archive Group &amp; Processing Work (.tar.gz)</strong>
+                <div className="panel-desc">
+                  Exports SQLite metadata, decisions, logs, and all processing artifacts (frames, clips, rendered masters) into a portable archive.
+                </div>
+                <div className="field">
+                  <label htmlFor="archive-dir-input">Archive Destination Folder</label>
+                  <input
+                    id="archive-dir-input"
+                    className="text-input mono"
+                    type="text"
+                    placeholder="Default: data/_archives (or e.g. /mnt/RAID2/vidclean-archives)"
+                    value={archiveDir}
+                    onChange={(e) => setArchiveDir(e.target.value)}
+                  />
+                  <div className="btn-row" style={{ marginTop: 4 }}>
+                    <button type="button" className="btn btn-sm" onClick={() => setArchiveDir('')}>
+                      Default (data/_archives)
+                    </button>
+                    <button type="button" className="btn btn-sm" onClick={() => setArchiveDir('/mnt/RAID2/vidclean-archives')}>
+                      /mnt/RAID2/vidclean-archives
+                    </button>
+                  </div>
+                </div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={removeAfterArchive}
+                    onChange={(e) => setRemoveAfterArchive(e.target.checked)}
+                  />
+                  <span>Remove group &amp; active work folder from console after archiving</span>
+                </label>
+                <div>
+                  <button
+                    id="confirm-archive-btn"
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={!!busy}
+                    onClick={() => handleArchiveGroup(manageGroup)}
+                  >
+                    <Archive size={14} /> Archive Group (.tar.gz)
+                  </button>
+                </div>
+              </div>
+
+              <div className="selected-panel" style={{ borderColor: 'rgba(239, 68, 68, 0.4)' }}>
+                <strong style={{ color: '#fca5a5' }}>Option 2: Remove Group &amp; Delete Processing Artifacts</strong>
+                <div className="panel-desc">
+                  Stops any active workers, removes this group from the console database, and deletes its temporary processing artifacts folder. Input files remain untouched.
+                </div>
+                <div>
+                  <button
+                    id="confirm-delete-btn"
+                    type="button"
+                    className="btn btn-danger"
+                    disabled={!!busy}
+                    onClick={() => handleDeleteGroup(manageGroup)}
+                  >
+                    <Trash2 size={14} /> Remove Group &amp; Delete Artifacts
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div className="modal-footer">
+              <span className="panel-desc">Original source recordings stay read-only.</span>
+              <button type="button" className="btn" onClick={() => setManageGroup(null)} disabled={!!busy}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

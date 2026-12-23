@@ -38,11 +38,13 @@
   - Mixed with `Unrelated_GalacticChef_S04E09.mp4`: unrelated file cleanly caught as **`mismatch` (28.0%, 7 noise hits)**.
 - [x] Implemented **Single-File Mode** with automatic Stage 5 restoration & post-restore lip-sync proof (`-95.9%` combing, `±4.0 ms` lip-sync).
 
-### Phase C — GPU-Resident Pipelining & Per-Group Cancellation
+### Phase C — GPU-Resident Pipelining, Live Telemetry & Group Lifecycle Controls
 - [x] Rewrote `defect_kernels.cu` with warp-shuffle + shared-memory block reductions and a **64-frame double-buffered GPU ring buffer** (`CudaBatchPipeline`) with write-combined pinned host staging and 2 async CUDA streams.
-- [x] Eliminated redundant CPU pixel loops in `analyzer.cpp` and added opt-in CUVID hardware decode (`VIDCLEAN_ENABLE_NVDEC=1`); benchmarked **23.4× real-time** on 1080p @ 4.0 fps with identical quality/defect scores.
+- [x] Eliminated redundant CPU pixel loops in `analyzer.cpp`, enabled **automatic NVDEC (`*_cuvid`)** for full-length movies (>3 min, benchmarked **`430–500+ fps`** on 90-min 1080p *Jingle 2018* with near-zero CPU), added `AVDISCARD_NONREF` B-frame skipping for sampled short clips, and moved audio RMS binning to pre-allocated 4 kHz.
 - [x] Enabled **zero-copy `bwdif_cuda` → `h264_nvenc`** in Stage 5 (`restorer.py`) and **`h264_nvenc`** in Stage 4 (`pipeline.py`), cutting single-file end-to-end test runtime from 68.3s → 52.4s.
-- [x] Added thread-safe subprocess tracking, `POST /api/groups/{group_id}/cancel`, and the red **Stop Processing** button in the GUI.
+- [x] Added thread-safe subprocess tracking + orphaned-process `work_dir` sweep, `POST /api/groups/{group_id}/cancel`, and the red **Stop Processing** button in the GUI.
+- [x] Added **real-time FPS, frame count, stage progress %, elapsed time, and ETA** telemetry (`VIDCLEAN_PROGRESS` in `analyzer.cpp`, `ffmpeg -progress` in Stage 4, live polling banner & KPI cards in `App.tsx`).
+- [x] Added **Archive (`.tar.gz`)** (`POST /api/groups/{group_id}/archive`) and **Remove** (`DELETE /api/groups/{group_id}`) controls in the sidebar and topbar modal with strict path guards ensuring original source input files are never modified or deleted.
 
 ---
 

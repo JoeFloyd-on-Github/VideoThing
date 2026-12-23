@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -34,6 +35,55 @@ CORE_BIN = str(_REPO_ROOT / "core-cpp" / "build" / "vidclean-core")
 _JOB_LOCK = threading.Lock()
 _CANCEL_EVENTS: dict[str, threading.Event] = {}
 _ACTIVE_PROCS: dict[str, set[subprocess.Popen[Any]]] = {}
+_LIVE_TELEMETRY: dict[str, dict[str, Any]] = {}
+
+
+def update_live_telemetry(
+    group_id: str | None,
+    *,
+    stage: str,
+    stage_label: str,
+    message: str,
+    stage_progress_pct: float = 0.0,
+    overall_progress_pct: float | None = None,
+    frames_processed: int = 0,
+    total_frames: int = 0,
+    fps: float = 0.0,
+    elapsed_sec: float = 0.0,
+    eta_sec: float | None = None,
+) -> None:
+    if not group_id:
+        return
+    with _JOB_LOCK:
+        prev = _LIVE_TELEMETRY.get(group_id, {})
+        _LIVE_TELEMETRY[group_id] = {
+            "stage": stage,
+            "stage_label": stage_label,
+            "message": message,
+            "stage_progress_pct": round(max(0.0, min(100.0, float(stage_progress_pct))), 1),
+            "overall_progress_pct": round(
+                float(overall_progress_pct if overall_progress_pct is not None else prev.get("overall_progress_pct", 0.0)), 1
+            ),
+            "frames_processed": int(frames_processed),
+            "total_frames": int(total_frames),
+            "fps": round(max(0.0, float(fps)), 2),
+            "elapsed_sec": round(max(0.0, float(elapsed_sec)), 1),
+            "eta_sec": round(max(0.0, float(eta_sec)), 1) if eta_sec is not None else None,
+            "updated_at": time.time(),
+        }
+
+
+def get_live_telemetry(group_id: str) -> dict[str, Any] | None:
+    with _JOB_LOCK:
+        rec = _LIVE_TELEMETRY.get(group_id)
+        return dict(rec) if rec is not None else None
+
+
+def clear_live_telemetry(group_id: str | None) -> None:
+    if not group_id:
+        return
+    with _JOB_LOCK:
+        _LIVE_TELEMETRY.pop(group_id, None)
 
 
 class PipelineCancelled(RuntimeError):
@@ -66,23 +116,51 @@ def run_managed_subprocess(
     group_id: str | None = None,
     env: dict[str, str] | None = None,
     check: bool = True,
+    on_stderr_line: Callable[[str], None] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    """Run a child process while registering it so cancel_group_processing() can terminate it immediately."""
+    """Run a child process while registering it for immediate cancellation and optional live stderr streaming."""
     _check_cancelled(group_id)
-    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
     if group_id:
         with _JOB_LOCK:
             _ACTIVE_PROCS.setdefault(group_id, set()).add(proc)
+    err_chunks: list[bytes] = []
+    out_bytes = b""
     try:
-        out, err = proc.communicate()
+        if on_stderr_line and proc.stderr is not None:
+            # Drain stdout in a tiny thread to avoid pipe deadlock while streaming stderr lines
+            out_holder: list[bytes] = []
+            def _drain_stdout() -> None:
+                if proc.stdout is not None:
+                    out_holder.append(proc.stdout.read())
+            t_out = threading.Thread(target=_drain_stdout, daemon=True)
+            t_out.start()
+            for raw_line in iter(proc.stderr.readline, b""):
+                err_chunks.append(raw_line)
+                try:
+                    on_stderr_line(raw_line.decode("utf-8", errors="replace").strip())
+                except Exception:
+                    pass
+            proc.wait()
+            t_out.join(timeout=2.0)
+            out_bytes = b"".join(out_holder)
+        else:
+            out_bytes, err_bytes = proc.communicate()
+            err_chunks.append(err_bytes)
     finally:
         if group_id:
             with _JOB_LOCK:
                 _ACTIVE_PROCS.get(group_id, set()).discard(proc)
     _check_cancelled(group_id)
+    err_all = b"".join(err_chunks)
     if check and proc.returncode != 0:
-        raise subprocess.CalledProcessError(proc.returncode, cmd, output=out, stderr=err)
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=out, stderr=err)
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=out_bytes, stderr=err_all)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=out_bytes, stderr=err_all)
 
 
 def cancel_group_processing(group_id: str, db: VidCleanDB | None = None) -> dict[str, Any]:
@@ -111,8 +189,16 @@ def cancel_group_processing(group_id: str, db: VidCleanDB | None = None) -> dict
     if db is not None:
         db.mark_interrupted_runs(group_id)
         g = db.load_full_group_state(group_id)
-        if g and g.get("status") not in ("READY_FOR_SIGNOFF", "NEEDS_REVIEW", "SIGNED_OFF"):
-            db.update_group_status(group_id, "CANCELLED", "cancelled", g.get("progress_pct", 0.0), last_error="Stopped by user")
+        if g:
+            # Also sweep any orphaned child process (e.g. across a uvicorn --reload) referencing this group's work_dir
+            wdir = g.get("work_dir")
+            if wdir:
+                res_pk = subprocess.run(["pkill", "-f", str(wdir)], capture_output=True)
+                if res_pk.returncode == 0 and killed == 0:
+                    killed += 1
+            if g.get("status") not in ("READY_FOR_SIGNOFF", "NEEDS_REVIEW", "SIGNED_OFF"):
+                db.update_group_status(group_id, "CANCELLED", "cancelled", g.get("progress_pct", 0.0), last_error="Stopped by user")
+    clear_live_telemetry(group_id)
 
     return {"group_id": group_id, "cancelled": True, "killed_processes": killed}
 
@@ -134,6 +220,7 @@ def inspect_recording(
     sample_fps: float = 0.0,
     cuda_device: int = 0,
     group_id: str | None = None,
+    stage_label: str | None = None,
 ) -> dict[str, Any]:
     out_json.parent.mkdir(parents=True, exist_ok=True)
     # Smart auto-sampling for full-length movies/episodes (>5 min) when caller didn't pin sample_fps:
@@ -147,7 +234,41 @@ def inspect_recording(
         cmd.extend(["--sample-fps", str(effective_fps)])
     env = os.environ.copy()
     env["VIDCLEAN_CUDA_DEVICE"] = str(cuda_device)
-    run_managed_subprocess(cmd, group_id=group_id, env=env, check=True)
+
+    t0 = time.time()
+    fname = Path(video_path).name
+    label = stage_label or f"Stage 1: Defect & GOP Scan ({fname})"
+
+    def _on_line(line: str) -> None:
+        if not line.startswith("VIDCLEAN_PROGRESS "):
+            return
+        kv: dict[str, str] = {}
+        for tok in line.split()[1:]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                kv[k] = v
+        try:
+            frames = int(kv.get("frames", "0"))
+            total_f = int(kv.get("total_frames", "0"))
+            fps_v = float(kv.get("fps", "0.0"))
+            pct_v = float(kv.get("pct", "0.0"))
+            eta_v = float(kv.get("eta_sec", "0.0"))
+            update_live_telemetry(
+                group_id,
+                stage="stage1_scan",
+                stage_label=label,
+                message=f"Scanning {fname} on CUDA GPU #{cuda_device}",
+                stage_progress_pct=pct_v,
+                frames_processed=frames,
+                total_frames=total_f,
+                fps=fps_v,
+                elapsed_sec=time.time() - t0,
+                eta_sec=eta_v,
+            )
+        except ValueError:
+            pass
+
+    run_managed_subprocess(cmd, group_id=group_id, env=env, check=True, on_stderr_line=_on_line if group_id else None)
     return json.loads(out_json.read_text())
 
 
@@ -233,7 +354,47 @@ def execute_edl_direct_render(
     else:
         v_map = "[vcat]"
 
+    expected_total_frames = max(1, sum(c["reencoded_video_packets"] for c in cuts_detail))
+    t0_render = time.time()
+    ff_state: dict[str, float] = {"frame": 0.0, "fps": 0.0}
+
+    def _on_ffmpeg_progress(line: str) -> None:
+        if "=" not in line:
+            return
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k == "frame":
+            try:
+                ff_state["frame"] = float(v)
+            except ValueError:
+                pass
+        elif k == "fps":
+            try:
+                ff_state["fps"] = float(v)
+            except ValueError:
+                pass
+        elif k == "progress":
+            frames_done = int(ff_state["frame"])
+            elapsed = max(0.001, time.time() - t0_render)
+            cur_fps = ff_state["fps"] if ff_state["fps"] > 0.1 else (frames_done / elapsed)
+            pct = min(100.0, 100.0 * frames_done / expected_total_frames)
+            eta = max(0.0, (expected_total_frames - frames_done) / cur_fps) if cur_fps > 0.1 else None
+            update_live_telemetry(
+                group_id,
+                stage="stage4_assemble",
+                stage_label="Stage 4: Master Render (h264_nvenc)",
+                message=f"Rendering commercial-free master ({output_path.name})",
+                stage_progress_pct=pct,
+                overall_progress_pct=70.0 + 0.16 * pct,
+                frames_processed=frames_done,
+                total_frames=expected_total_frames,
+                fps=cur_fps,
+                elapsed_sec=elapsed,
+                eta_sec=eta,
+            )
+
     nvenc_cmd = list(cmd) + [
+        "-progress", "pipe:2", "-nostats",
         "-filter_complex", ";".join(filter_parts),
         "-map", v_map, "-map", "[acat]",
         "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "18", "-pix_fmt", "yuv420p",
@@ -241,9 +402,13 @@ def execute_edl_direct_render(
         "-movflags", "+faststart",
         str(output_path),
     ]
-    nv_res = run_managed_subprocess(nvenc_cmd, group_id=group_id, check=False)
+    nv_res = run_managed_subprocess(
+        nvenc_cmd, group_id=group_id, check=False, on_stderr_line=_on_ffmpeg_progress if group_id else None
+    )
     if nv_res.returncode != 0 or not output_path.exists() or output_path.stat().st_size == 0:
+        t0_render = time.time()
         cpu_cmd = list(cmd) + [
+            "-progress", "pipe:2", "-nostats",
             "-filter_complex", ";".join(filter_parts),
             "-map", v_map, "-map", "[acat]",
             "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
@@ -251,7 +416,9 @@ def execute_edl_direct_render(
             "-movflags", "+faststart",
             str(output_path),
         ]
-        run_managed_subprocess(cpu_cmd, group_id=group_id, check=True)
+        run_managed_subprocess(
+            cpu_cmd, group_id=group_id, check=True, on_stderr_line=_on_ffmpeg_progress if group_id else None
+        )
 
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(output_path)],
@@ -296,7 +463,30 @@ def run_group_pipeline(
     frames_dir.mkdir(exist_ok=True)
     clips_dir.mkdir(exist_ok=True)
 
+    pipeline_t0 = time.time()
+    stage_labels = {
+        "stage1_scan": "Stage 1: CUDA Defect & GOP Scan",
+        "stage2_commercials": "Stage 2: Commercial & Ollama VLM Judge",
+        "stage3_align": "Stage 3: Multi-Version Alignment & Splice Plan",
+        "stage4_assemble": "Stage 4: Master Render (NVENC)",
+        "stage4_lipsync": "Stage 4b: Automated Lip-Sync Proof",
+        "stage5_restore": "Stage 5: GPU Deinterlace / Deblock Restore",
+        "ready_for_review": "Ready for Review",
+    }
+
     def emit(stage: str, msg: str, pct: float):
+        elapsed = time.time() - pipeline_t0
+        eta = (elapsed * (100.0 - pct) / pct) if 2.0 <= pct < 100.0 else None
+        update_live_telemetry(
+            group_id,
+            stage=stage,
+            stage_label=stage_labels.get(stage, stage),
+            message=msg,
+            stage_progress_pct=0.0 if pct < 100.0 else 100.0,
+            overall_progress_pct=pct,
+            elapsed_sec=elapsed,
+            eta_sec=eta,
+        )
         if progress_cb:
             progress_cb(stage, msg, pct)
 
@@ -584,14 +774,17 @@ def run_group_pipeline(
         final_status = "READY_FOR_SIGNOFF" if (pending == 0 and lipsync_report["overall_passed"]) else "NEEDS_REVIEW"
         db.update_group_status(group_id, final_status, "ready_for_review", 100.0, base_version_id=base_vid, last_error=None)
         emit("ready_for_review", "Master assembled & Lip-Sync Proof stored in SQLite. Ready for review.", 100.0)
+        clear_live_telemetry(group_id)
 
         return db.load_full_group_state(group_id)  # type: ignore[return-value]
 
     except PipelineCancelled:
+        clear_live_telemetry(group_id)
         db.mark_interrupted_runs(group_id)
         db.update_group_status(group_id, "CANCELLED", "cancelled", 0.0, last_error="Stopped by user")
         return db.load_full_group_state(group_id)  # type: ignore[return-value]
     except Exception as exc:
+        clear_live_telemetry(group_id)
         db.mark_interrupted_runs(group_id)
         db.update_group_status(group_id, "FAILED", last_error=str(exc))
         raise

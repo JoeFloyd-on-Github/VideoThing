@@ -7,11 +7,14 @@ Stage 5 Restoration, and Hard Zero-Deletion Sign-Off Gate.
 from __future__ import annotations
 
 import datetime
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -27,7 +30,7 @@ sys.path.insert(0, str(ROOT_DIR / "ai-workers"))
 
 from vidclean_ai.db import DEFAULT_DB_PATH, VidCleanDB
 from vidclean_ai.ollama_judge import OllamaJudge
-from vidclean_ai.pipeline import cancel_group_processing, run_group_pipeline, run_stage5_restoration
+from vidclean_ai.pipeline import cancel_group_processing, get_live_telemetry, run_group_pipeline, run_stage5_restoration
 from vidclean_ai.restorer import PRESETS
 from vidclean_ai.version_aligner import validate_recording_set
 
@@ -35,6 +38,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mkv", ".ts", ".m2ts", ".mpg", ".mpeg", ".mov", ".a
 
 DATA_DIR = ROOT_DIR / "data"
 QUARANTINE_DIR = DATA_DIR / "_quarantine"
+ARCHIVES_DIR = DATA_DIR / "_archives"
 
 db = VidCleanDB(DEFAULT_DB_PATH)
 # Automatically mark any orphaned 'running' rows from an abrupt crash/reboot on startup
@@ -129,6 +133,35 @@ class CreateGroupRequest(BaseModel):
     recording_paths: list[str]
     assembly_mode: str = "edl_direct_render"
     allow_mismatched: bool = False
+
+
+class ArchiveGroupRequest(BaseModel):
+    archive_dir: str = ""
+    remove_after_archive: bool = False
+
+
+def _safe_remove_work_dir(work_dir_str: str | None, source_paths: list[str]) -> bool:
+    """
+    Delete a group's processing artifacts directory ONLY if it is strictly inside DATA_DIR
+    and never contains or overlaps any original source input file.
+    """
+    if not work_dir_str:
+        return False
+    wd = Path(work_dir_str).resolve()
+    data_root = DATA_DIR.resolve()
+    if wd == data_root or data_root not in wd.parents:
+        return False
+    if not wd.exists() or not wd.is_dir():
+        return False
+    for sp in source_paths:
+        try:
+            sp_res = Path(sp).resolve()
+            if sp_res == wd or wd in sp_res.parents:
+                return False  # Never delete a folder containing a source input file!
+        except Exception:
+            continue
+    shutil.rmtree(wd, ignore_errors=False)
+    return True
 
 
 def _slugify_group_id(title: str) -> str:
@@ -299,6 +332,7 @@ def get_group(group_id: str) -> dict[str, Any]:
     g = db.load_full_group_state(group_id)
     if not g:
         raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
+    g["live_telemetry"] = get_live_telemetry(group_id)
     return g
 
 
@@ -314,6 +348,69 @@ def cancel_group(group_id: str) -> dict[str, Any]:
     if not g:
         raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
     return cancel_group_processing(group_id, db=db)
+
+
+@app.delete("/api/groups/{group_id}")
+def delete_group(group_id: str, delete_artifacts: bool = True) -> dict[str, Any]:
+    """
+    Remove a media group from SQLite and delete its processing artifacts (work_dir).
+    Source input files are strictly untouched and NEVER deleted.
+    """
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
+    cancel_group_processing(group_id, db=db)
+    source_paths = [v["path"] for v in g.get("versions", []) if v.get("path")]
+    artifacts_removed = _safe_remove_work_dir(g.get("work_dir"), source_paths) if delete_artifacts else False
+    db.delete_group(group_id)
+    return {
+        "group_id": group_id,
+        "deleted": True,
+        "artifacts_removed": artifacts_removed,
+        "source_files_untouched": True,
+    }
+
+
+@app.post("/api/groups/{group_id}/archive")
+def archive_group(group_id: str, body: ArchiveGroupRequest) -> dict[str, Any]:
+    """
+    Archive a group's full SQLite state (group_state.json) and processing artifacts (work_dir)
+    into a portable .tar.gz bundle. Optionally removes the live group & work_dir afterwards.
+    Source input files are strictly untouched and NEVER deleted.
+    """
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
+    cancel_group_processing(group_id, db=db)
+
+    dest_dir = Path(body.archive_dir).expanduser() if body.archive_dir.strip() else ARCHIVES_DIR
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    archive_path = dest_dir / f"{group_id}_{ts}.tar.gz"
+
+    with tempfile.TemporaryDirectory() as td:
+        meta_file = Path(td) / "group_state.json"
+        meta_file.write_text(json.dumps(g, indent=2))
+        with tarfile.open(archive_path, "w:gz") as tf:
+            tf.add(meta_file, arcname=f"{group_id}/group_state.json")
+            wd = Path(g["work_dir"]) if g.get("work_dir") else None
+            if wd and wd.exists() and wd.is_dir():
+                tf.add(wd, arcname=f"{group_id}/work_dir")
+
+    removed = False
+    if body.remove_after_archive and archive_path.exists() and archive_path.stat().st_size > 0:
+        source_paths = [v["path"] for v in g.get("versions", []) if v.get("path")]
+        _safe_remove_work_dir(g.get("work_dir"), source_paths)
+        db.delete_group(group_id)
+        removed = True
+
+    return {
+        "group_id": group_id,
+        "archive_path": str(archive_path),
+        "size_bytes": archive_path.stat().st_size,
+        "removed_from_active": removed,
+        "source_files_untouched": True,
+    }
 
 
 @app.post("/api/groups/{group_id}/resume")

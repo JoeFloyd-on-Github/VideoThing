@@ -12,8 +12,10 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -333,9 +335,9 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
         res.stream.has_edit_list_offset = true;
     }
 
-    // Optional NVIDIA NVDEC hardware decoder (*_cuvid) when VIDCLEAN_ENABLE_NVDEC=1.
-    // Default uses multithreaded CPU decode + CUDA sm_61 defect kernels (faster when sampling
-    // because unsampled frames never cross PCIe).
+    // Use NVIDIA NVDEC hardware decoder (*_cuvid) automatically for full-length recordings (>180s)
+    // or when VIDCLEAN_ENABLE_NVDEC=1 (steady-state >430-500 fps on Tesla P40 with near-zero CPU).
+    // Short clips (<180s) use multithreaded CPU decode to avoid ~1.5s NVDEC init overhead.
     AVCodecContext* vctx = nullptr;
 #ifdef VIDCLEAN_HAS_CUDA
     const char* cuvid_name = nullptr;
@@ -348,8 +350,11 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
         case AV_CODEC_ID_VP9:        cuvid_name = "vp9_cuvid";   break;
         default: break;
     }
+    const char* disable_nvdec = std::getenv("VIDCLEAN_DISABLE_NVDEC");
     const char* enable_nvdec = std::getenv("VIDCLEAN_ENABLE_NVDEC");
-    if (cuvid_name && enable_nvdec && enable_nvdec[0] == '1') {
+    bool want_nvdec = (enable_nvdec && enable_nvdec[0] == '1') ||
+                      (res.stream.duration_sec > 180.0 && !(disable_nvdec && disable_nvdec[0] == '1'));
+    if (cuvid_name && want_nvdec) {
         const AVCodec* hw_vdec = avcodec_find_decoder_by_name(cuvid_name);
         if (hw_vdec) {
             AVCodecContext* hw_ctx = avcodec_alloc_context3(hw_vdec);
@@ -372,6 +377,11 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
         vctx = avcodec_alloc_context3(sw_vdec);
         avcodec_parameters_to_context(vctx, vpar);
         vctx->thread_count = 0;
+        // When sampling <= 6 fps, skip non-reference B-frames (2.5-3x faster H.264/MPEG-2 decode
+        // while keeping every I+P frame for exact 4.0 fps commercial/defect/combing coverage).
+        if (sample_fps > 0.0 && sample_fps <= 6.0) {
+            vctx->skip_frame = AVDISCARD_NONREF;
+        }
         if (avcodec_open2(vctx, sw_vdec, nullptr) < 0) {
             avcodec_free_context(&vctx);
             avformat_close_input(&fmt);
@@ -396,7 +406,7 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
             avcodec_parameters_to_context(actx, apar);
             if (avcodec_open2(actx, adec, nullptr) == 0) {
                 AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
-                swr_alloc_set_opts2(&swr, &mono, AV_SAMPLE_FMT_FLT, 16000,
+                swr_alloc_set_opts2(&swr, &mono, AV_SAMPLE_FMT_FLT, 4000,
                                     &actx->ch_layout, actx->sample_fmt, actx->sample_rate, 0, nullptr);
                 swr_init(swr);
             } else {
@@ -406,9 +416,14 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
     }
 
     // Audio energy binned at 50ms resolution for fast alignment to video frames
+    constexpr double BIN_SEC = 0.05;
+    size_t est_audio_bins = (res.stream.duration_sec > 0.0)
+        ? static_cast<size_t>(res.stream.duration_sec / BIN_SEC) + 64
+        : 2048;
     std::vector<double> audio_sq_bins;
     std::vector<int64_t> audio_cnt_bins;
-    constexpr double BIN_SEC = 0.05;
+    audio_sq_bins.reserve(est_audio_bins);
+    audio_cnt_bins.reserve(est_audio_bins);
 
     SwsContext* sws = nullptr;
     AVFrame* frame = av_frame_alloc();
@@ -424,13 +439,52 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
     std::vector<double> gop_durations;
     double next_sample_pts = -1.0;
     double sample_step = (sample_fps > 0.0) ? (1.0 / sample_fps) : 0.0;
+    int64_t est_total_frames = (res.stream.duration_sec > 0.0 && res.stream.fps > 0.0)
+        ? static_cast<int64_t>(std::llround(res.stream.duration_sec * res.stream.fps))
+        : 0;
+    auto scan_start_tp = std::chrono::steady_clock::now();
+    auto last_prog_tp = scan_start_tp;
 #ifdef VIDCLEAN_HAS_CUDA
     CudaBatchPipeline cuda_pipe(64);
 #endif
 
+    double last_pts_sec = 0.0;
+    auto emit_scan_progress = [&](bool force) {
+        auto now = std::chrono::steady_clock::now();
+        double since_last = std::chrono::duration<double>(now - last_prog_tp).count();
+        if (!force && since_last < 0.4) return;
+        last_prog_tp = now;
+        double elapsed = std::max(0.001, std::chrono::duration<double>(now - scan_start_tp).count());
+        // Use media timestamp progress (accurate even when AVDISCARD_NONREF skips B-frames)
+        double frac = (res.stream.duration_sec > 0.1)
+            ? std::clamp(last_pts_sec / res.stream.duration_sec, 0.0, 1.0)
+            : 0.0;
+        int64_t eff_frames = (est_total_frames > 0 && frac > 0.0)
+            ? static_cast<int64_t>(std::llround(frac * static_cast<double>(est_total_frames)))
+            : decoded_frames;
+        double cur_fps = static_cast<double>(eff_frames) / elapsed;
+        double pct = frac * 100.0;
+        double eta = (frac > 0.002 && frac < 1.0)
+            ? (elapsed * (1.0 - frac) / frac)
+            : 0.0;
+        std::fprintf(
+            stderr,
+            "VIDCLEAN_PROGRESS frames=%lld total_frames=%lld sampled=%zu fps=%.2f pct=%.1f eta_sec=%.1f\n",
+            static_cast<long long>(eff_frames),
+            static_cast<long long>(est_total_frames),
+            res.timeline.size(),
+            cur_fps,
+            pct,
+            eta
+        );
+        std::fflush(stderr);
+    };
+
     auto process_video_frame = [&](AVFrame* f) {
         double pts_sec = ts_to_sec(f->best_effort_timestamp, vst->time_base);
+        if (pts_sec > last_pts_sec) last_pts_sec = pts_sec;
         int64_t fidx = decoded_frames++;
+        emit_scan_progress(false);
         if (sample_step > 0.0 && next_sample_pts >= 0.0 && pts_sec < next_sample_pts) {
             return;
         }
@@ -514,14 +568,14 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
                     double apts = ts_to_sec(aframe->best_effort_timestamp, fmt->streams[a_idx]->time_base);
                     int out_samples = static_cast<int>(av_rescale_rnd(
                         swr_get_delay(swr, actx->sample_rate) + aframe->nb_samples,
-                        16000, actx->sample_rate, AV_ROUND_UP));
+                        4000, actx->sample_rate, AV_ROUND_UP));
                     std::vector<float> mono_buf(out_samples);
                     uint8_t* out_ptrs[1] = { reinterpret_cast<uint8_t*>(mono_buf.data()) };
                     int got = swr_convert(swr, out_ptrs, out_samples,
                                           const_cast<const uint8_t**>(aframe->extended_data), aframe->nb_samples);
                     if (got > 0) {
                         for (int i = 0; i < got; ++i) {
-                            double t = apts + static_cast<double>(i) / 16000.0;
+                            double t = apts + static_cast<double>(i) / 4000.0;
                             if (t < 0.0) continue;
                             size_t bin = static_cast<size_t>(t / BIN_SEC);
                             if (bin >= audio_sq_bins.size()) {
@@ -548,6 +602,7 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
 #ifdef VIDCLEAN_HAS_CUDA
     cuda_pipe.flush(res.timeline);
 #endif
+    emit_scan_progress(true);
 
     res.stream.total_video_frames = decoded_frames;
     res.stream.total_keyframes = keyframe_count;

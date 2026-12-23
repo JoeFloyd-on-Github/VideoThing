@@ -286,6 +286,19 @@ export interface GroupState {
   current_stage?: string;
   progress_pct?: number;
   last_error?: string | null;
+  live_telemetry?: {
+    stage: string;
+    stage_label: string;
+    message: string;
+    stage_progress_pct: number;
+    overall_progress_pct: number;
+    frames_processed: number;
+    total_frames: number;
+    fps: number;
+    elapsed_sec: number;
+    eta_sec: number | null;
+    updated_at: number;
+  } | null;
   processing_runs?: Array<{
     run_id: number;
     stage: string;

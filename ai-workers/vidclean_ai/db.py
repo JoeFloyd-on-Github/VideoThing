@@ -642,3 +642,14 @@ class VidCleanDB:
             },
             "processing_runs": self.list_runs(group_id),
         }
+
+    def delete_group(self, group_id: str) -> bool:
+        """Atomically remove a media group and all its DB metadata (never touches source files)."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT 1 FROM media_groups WHERE group_id = ?", (group_id,)).fetchone()
+            if not row:
+                return False
+            for tbl in ("artifacts", "processing_runs", "decisions", "defects", "versions", "media_groups"):
+                conn.execute(f"DELETE FROM {tbl} WHERE group_id = ?", (group_id,))
+            conn.commit()
+            return True
