@@ -70,6 +70,19 @@ class GpuVideoStore:
             lib.vidclean_flush_buffer_to_file.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_double]
             lib.vidclean_flush_buffer_to_file.restype = ctypes.c_int
 
+            lib.vidclean_extract_audio_f32.argtypes = [
+                ctypes.c_int64, ctypes.c_double, ctypes.c_double, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_float), ctypes.c_int64,
+            ]
+            lib.vidclean_extract_audio_f32.restype = ctypes.c_int64
+
+            lib.vidclean_extract_video_bgr24.argtypes = [
+                ctypes.c_int64, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint8), ctypes.c_int,
+            ]
+            lib.vidclean_extract_video_bgr24.restype = ctypes.c_int
+
             lib.vidclean_free_string.argtypes = [ctypes.c_void_p]
             lib.vidclean_free_string.restype = None
 
@@ -175,3 +188,57 @@ class GpuVideoStore:
         if not self._lib:
             return False
         return bool(self._lib.vidclean_flush_buffer_to_file(int(handle), str(out_path).encode("utf-8"), float(audio_offset_ms)))
+
+    def extract_audio_f32(
+        self, handle: int, start_sec: float, duration_sec: float, sample_rate: int = 16000
+    ) -> Any:
+        """Decode mono float32 audio directly from a VRAM-resident buffer (zero ffmpeg subprocesses)."""
+        import numpy as np
+
+        if not self._lib:
+            return np.zeros(0, dtype=np.float32)
+        max_n = int(round(duration_sec * sample_rate)) + sample_rate
+        buf = np.empty(max_n, dtype=np.float32)
+        got = int(
+            self._lib.vidclean_extract_audio_f32(
+                int(handle),
+                float(start_sec),
+                float(duration_sec),
+                int(sample_rate),
+                buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                int(max_n),
+            )
+        )
+        return buf[: max(0, got)].copy()
+
+    def extract_video_bgr24(
+        self,
+        handle: int,
+        start_sec: float,
+        duration_sec: float,
+        target_fps: float = 25.0,
+        width: int = 640,
+        height: int = 360,
+        compute_gpu: int = 0,
+    ) -> Any:
+        """Decode NVDEC + CUDA NV12->BGR24 resized frames directly from a VRAM-resident buffer."""
+        import numpy as np
+
+        if not self._lib:
+            return np.zeros((0, height, width, 3), dtype=np.uint8)
+        max_f = max(1, int(round(duration_sec * target_fps)) + 4)
+        buf = np.empty((max_f, height, width, 3), dtype=np.uint8)
+        got = int(
+            self._lib.vidclean_extract_video_bgr24(
+                int(handle),
+                float(start_sec),
+                float(duration_sec),
+                float(target_fps),
+                int(width),
+                int(height),
+                int(compute_gpu),
+                buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                int(max_f),
+            )
+        )
+        return buf[: max(0, got)].copy()

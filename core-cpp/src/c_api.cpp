@@ -155,6 +155,35 @@ int vidclean_flush_buffer_to_file(int64_t handle, const char* out_path, double a
     return vidclean::flush_tiered_with_resync(*buf, out_path, audio_offset_ms) ? 1 : 0;
 }
 
+int64_t vidclean_extract_audio_f32(
+    int64_t handle,
+    double start_sec,
+    double duration_sec,
+    int sample_rate,
+    float* out_pcm,
+    int64_t max_samples
+) {
+    auto buf = vidclean::TieredVideoStore::instance().get(handle);
+    if (!buf) return 0;
+    return vidclean::extract_audio_f32_tiered(*buf, start_sec, duration_sec, sample_rate, out_pcm, max_samples);
+}
+
+int vidclean_extract_video_bgr24(
+    int64_t handle,
+    double start_sec,
+    double duration_sec,
+    double target_fps,
+    int dst_w,
+    int dst_h,
+    int compute_gpu,
+    uint8_t* out_bgr_buf,
+    int max_frames
+) {
+    auto buf = vidclean::TieredVideoStore::instance().get(handle);
+    if (!buf) return 0;
+    return vidclean::extract_video_bgr24_tiered(*buf, start_sec, duration_sec, target_fps, dst_w, dst_h, compute_gpu, out_bgr_buf, max_frames);
+}
+
 void vidclean_free_string(char* ptr) {
     if (ptr) std::free(ptr);
 }

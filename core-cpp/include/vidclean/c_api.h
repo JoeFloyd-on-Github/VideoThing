@@ -40,6 +40,29 @@ char* vidclean_remaster_handle(
 // by `audio_offset_ms` in memory (if |audio_offset_ms| >= 15 ms). Returns 1 on success, 0 on failure.
 int vidclean_flush_buffer_to_file(int64_t handle, const char* out_path, double audio_offset_ms);
 
+// Extract mono float32 audio directly from a VRAM-resident TieredMemoryBuffer (zero ffmpeg subprocesses).
+int64_t vidclean_extract_audio_f32(
+    int64_t handle,
+    double start_sec,
+    double duration_sec,
+    int sample_rate,
+    float* out_pcm,
+    int64_t max_samples
+);
+
+// Extract resized BGR24 frames at target_fps directly from a VRAM-resident TieredMemoryBuffer via NVDEC + CUDA.
+int vidclean_extract_video_bgr24(
+    int64_t handle,
+    double start_sec,
+    double duration_sec,
+    double target_fps,
+    int dst_w,
+    int dst_h,
+    int compute_gpu,
+    uint8_t* out_bgr_buf,
+    int max_frames
+);
+
 // Free a JSON string allocated by libvidclean_core.so.
 void vidclean_free_string(char* ptr);
 

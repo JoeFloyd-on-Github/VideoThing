@@ -193,4 +193,71 @@ bool CudaNv12RepairEngine::process_nv12_vram(
     return true;
 }
 
+namespace {
+
+// BT.709 limited-range NV12 (VRAM) -> resized BGR24 (VRAM) kernel for zero-subprocess Lip-Sync / VLM extraction
+__global__ void nv12_to_bgr24_resize_kernel(
+    const uint8_t* __restrict__ src_y, int y_stride,
+    const uint8_t* __restrict__ src_uv, int uv_stride,
+    int src_w, int src_h,
+    uint8_t* __restrict__ dst_bgr,
+    int dst_w, int dst_h
+) {
+    int dx = blockIdx.x * blockDim.x + threadIdx.x;
+    int dy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (dx >= dst_w || dy >= dst_h) return;
+
+    int sx = min(src_w - 1, (int)(((float)dx + 0.5f) * ((float)src_w / (float)dst_w)));
+    int sy = min(src_h - 1, (int)(((float)dy + 0.5f) * ((float)src_h / (float)dst_h)));
+
+    float y = (float)src_y[sy * y_stride + sx];
+    int uv_x = (sx & ~1);
+    int uv_y = (sy >> 1);
+    float u = (float)src_uv[uv_y * uv_stride + uv_x] - 128.0f;
+    float v = (float)src_uv[uv_y * uv_stride + uv_x + 1] - 128.0f;
+
+    float c = 1.164383f * (y - 16.0f);
+    int r = (int)lrintf(c + 1.792741f * v);
+    int g = (int)lrintf(c - 0.213249f * u - 0.532909f * v);
+    int b = (int)lrintf(c + 2.112402f * u);
+
+    int off = (dy * dst_w + dx) * 3;
+    dst_bgr[off + 0] = (uint8_t)max(0, min(255, b));
+    dst_bgr[off + 1] = (uint8_t)max(0, min(255, g));
+    dst_bgr[off + 2] = (uint8_t)max(0, min(255, r));
+}
+
+} // namespace
+
+bool nv12_vram_to_bgr24_resize(
+    const uint8_t* d_y, int y_stride,
+    const uint8_t* d_uv, int uv_stride,
+    int src_w, int src_h,
+    uint8_t* h_bgr_dst,
+    int dst_w, int dst_h,
+    int device_id
+) {
+    if (!d_y || !d_uv || !h_bgr_dst || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return false;
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    if (prev_dev != device_id) cudaSetDevice(device_id);
+
+    size_t out_bytes = (size_t)dst_w * (size_t)dst_h * 3;
+    uint8_t* d_bgr = nullptr;
+    if (cudaMalloc(&d_bgr, out_bytes) != cudaSuccess) {
+        if (prev_dev != device_id) cudaSetDevice(prev_dev);
+        return false;
+    }
+
+    dim3 block(16, 16);
+    dim3 grid((dst_w + 15) / 16, (dst_h + 15) / 16);
+    nv12_to_bgr24_resize_kernel<<<grid, block, 0, 0>>>(
+        d_y, y_stride, d_uv, uv_stride, src_w, src_h, d_bgr, dst_w, dst_h
+    );
+    cudaError_t err = cudaMemcpy(h_bgr_dst, d_bgr, out_bytes, cudaMemcpyDeviceToHost);
+    cudaFree(d_bgr);
+    if (prev_dev != device_id) cudaSetDevice(prev_dev);
+    return (err == cudaSuccess);
+}
+
 } // namespace vidclean

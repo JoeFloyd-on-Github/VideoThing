@@ -1404,6 +1404,7 @@ def run_group_pipeline(
         ram_ws = RamWorkspace(group_id, work_dir, estimated_bytes=est_master_bytes)
         ram_master_mp4 = ram_ws.path(master_mp4.name)
 
+        vram_out_handle: int | None = None
         try:
             r4 = db.start_run(
                 group_id,
@@ -1434,10 +1435,9 @@ def run_group_pipeline(
                                 compute_gpu=0,
                                 prefer_storage_gpu=-1,
                             )
-                            out_h = int(rem["output_handle"])
-                            # Flush VRAM output to /dev/shm RAM workspace for Stage 4b lip-sync (zero SSD write!)
-                            flushed = gpu_store.flush_handle_to_file(out_h, str(ram_master_mp4), audio_offset_ms=0.0)
-                            gpu_store.release_handle(out_h)
+                            vram_out_handle = int(rem["output_handle"])
+                            # Also stage a RAM copy only for inspect_recording / A/B previews if needed
+                            flushed = gpu_store.flush_handle_to_file(vram_out_handle, str(ram_master_mp4), audio_offset_ms=0.0)
                             if flushed:
                                 fused_gpu_deinterlace = True
                                 assembly_report = {
@@ -1461,6 +1461,13 @@ def run_group_pipeline(
                                     ],
                                 }
                     except Exception:
+                        if vram_out_handle is not None:
+                            try:
+                                from .gpu_store import GpuVideoStore
+                                GpuVideoStore.instance().release_handle(vram_out_handle)
+                            except Exception:
+                                pass
+                            vram_out_handle = None
                         assembly_report = None
 
                 if assembly_report is None:
@@ -1577,27 +1584,44 @@ def run_group_pipeline(
                 elapsed_sec=0.0,
                 eta_sec=None,
             )
-            r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Face + Speech Lip-Sync Proof & auto-resync across all cuts (in RAM)")
-            lipsync_report = verify_lipsync(
-                str(ram_master_mp4),
-                cut_boundaries_sec=cut_boundaries,
-                threshold_ms=25.0,
-                export_clips_dir=clips_dir,
-            )
-            rec_shift = float(lipsync_report.get("recommended_audio_shift_ms") or 0.0)
-            if abs(rec_shift) >= 25.0:
-                tmp_sync = ram_ws.path(master_mp4.stem + "_resynced.mp4")
-                if apply_lipsync_correction(str(ram_master_mp4), str(tmp_sync), rec_shift):
-                    tmp_sync.replace(ram_master_mp4)
-                    lipsync_report = verify_lipsync(
-                        str(ram_master_mp4),
-                        cut_boundaries_sec=cut_boundaries,
-                        threshold_ms=25.0,
-                        export_clips_dir=clips_dir,
-                    )
-                    lipsync_report["auto_resync_applied_ms"] = rec_shift
-            # Persist ONLY the final verified & resynced master MP4 ONCE to disk, then release RAM!
-            ram_ws.persist_final(ram_master_mp4, master_mp4)
+            r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Face + Speech Lip-Sync Proof & auto-resync across all cuts (in GPU VRAM / RAM)")
+            if vram_out_handle is not None:
+                from .gpu_store import GpuVideoStore
+                gpu_store = GpuVideoStore.instance()
+                lipsync_report = verify_lipsync(
+                    f"vram://{vram_out_handle}",
+                    cut_boundaries_sec=cut_boundaries,
+                    threshold_ms=25.0,
+                    export_clips_dir=None,
+                    duration_override_sec=float(assembly_report.get("output_duration_sec", 0.0)),
+                )
+                rec_shift = float(lipsync_report.get("recommended_audio_shift_ms") or 0.0)
+                applied_shift = rec_shift if abs(rec_shift) >= 15.0 else 0.0
+                # Persist ONLY the final verified & resynced master MP4 ONCE directly from GPU VRAM to disk!
+                gpu_store.flush_handle_to_file(vram_out_handle, str(master_mp4), audio_offset_ms=applied_shift)
+                if applied_shift != 0.0:
+                    lipsync_report["auto_resync_applied_ms"] = applied_shift
+            else:
+                lipsync_report = verify_lipsync(
+                    str(ram_master_mp4),
+                    cut_boundaries_sec=cut_boundaries,
+                    threshold_ms=25.0,
+                    export_clips_dir=clips_dir,
+                )
+                rec_shift = float(lipsync_report.get("recommended_audio_shift_ms") or 0.0)
+                if abs(rec_shift) >= 25.0:
+                    tmp_sync = ram_ws.path(master_mp4.stem + "_resynced.mp4")
+                    if apply_lipsync_correction(str(ram_master_mp4), str(tmp_sync), rec_shift):
+                        tmp_sync.replace(ram_master_mp4)
+                        lipsync_report = verify_lipsync(
+                            str(ram_master_mp4),
+                            cut_boundaries_sec=cut_boundaries,
+                            threshold_ms=25.0,
+                            export_clips_dir=clips_dir,
+                        )
+                        lipsync_report["auto_resync_applied_ms"] = rec_shift
+                # Persist ONLY the final verified & resynced master MP4 ONCE to disk, then release RAM!
+                ram_ws.persist_final(ram_master_mp4, master_mp4)
             lipsync_report["video_path"] = str(master_mp4)
             db.save_artifact(group_id, "lipsync_proof", lipsync_report, file_path=str(master_mp4))
             db.finish_run(r5, "completed", {
@@ -1607,8 +1631,15 @@ def run_group_pipeline(
                 "auto_resync_applied_ms": lipsync_report.get("auto_resync_applied_ms", 0.0),
                 "checkpoints": lipsync_report["checkpoint_count"],
                 "staged_in_ram": ram_ws.in_ram,
+                "vram_resident_lipsync": vram_out_handle is not None,
             })
         finally:
+            if vram_out_handle is not None:
+                try:
+                    from .gpu_store import GpuVideoStore
+                    GpuVideoStore.instance().release_handle(vram_out_handle)
+                except Exception:
+                    pass
             ram_ws.cleanup()
 
         # Single-file mode: if heavy blocking (without already-fused deinterlace) still needs Stage 5,

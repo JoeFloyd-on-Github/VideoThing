@@ -78,4 +78,38 @@ bool flush_tiered_with_resync(
     double audio_offset_ms = 0.0
 );
 
+// GPU NV12 (VRAM) -> resized BGR24 (VRAM -> host dst) helper for Lip-Sync / VLM extraction
+bool nv12_vram_to_bgr24_resize(
+    const uint8_t* d_y, int y_stride,
+    const uint8_t* d_uv, int uv_stride,
+    int src_w, int src_h,
+    uint8_t* h_bgr_dst,
+    int dst_w, int dst_h,
+    int device_id = 0
+);
+
+// Extract mono float32 audio directly from a VRAM-resident TieredMemoryBuffer (zero ffmpeg subprocesses!)
+int64_t extract_audio_f32_tiered(
+    const TieredMemoryBuffer& buf,
+    double start_sec,
+    double duration_sec,
+    int sample_rate,
+    float* out_pcm,
+    int64_t max_samples
+);
+
+// Extract resized BGR24 frames at target_fps directly from a VRAM-resident TieredMemoryBuffer
+// via NVDEC -> CUDA nv12_to_bgr24_resize_kernel (zero ffmpeg subprocesses, zero disk reads!)
+int extract_video_bgr24_tiered(
+    const TieredMemoryBuffer& buf,
+    double start_sec,
+    double duration_sec,
+    double target_fps,
+    int dst_w,
+    int dst_h,
+    int compute_gpu,
+    uint8_t* out_bgr_buf,
+    int max_frames
+);
+
 } // namespace vidclean

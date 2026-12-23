@@ -5,8 +5,10 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
+#include <libswresample/swresample.h>
 }
 
 #include <algorithm>
@@ -414,6 +416,183 @@ bool flush_tiered_with_resync(
     avio_closep(&ofmt->pb);
     avformat_free_context(ofmt);
     return true;
+}
+
+int64_t extract_audio_f32_tiered(
+    const TieredMemoryBuffer& buf,
+    double start_sec,
+    double duration_sec,
+    int sample_rate,
+    float* out_pcm,
+    int64_t max_samples
+) {
+    if (!buf.is_valid() || !out_pcm || max_samples <= 0 || sample_rate <= 0 || duration_sec <= 0.0) return 0;
+
+    TieredAvFormat tav;
+    if (!tav.open(buf)) return 0;
+    AVFormatContext* fmt = tav.fmt;
+    int ast_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    if (ast_idx < 0) return 0;
+
+    AVStream* ast = fmt->streams[ast_idx];
+    const AVCodec* acodec = avcodec_find_decoder(ast->codecpar->codec_id);
+    if (!acodec) return 0;
+    AVCodecContext* adec = avcodec_alloc_context3(acodec);
+    avcodec_parameters_to_context(adec, ast->codecpar);
+    if (avcodec_open2(adec, acodec, nullptr) < 0) {
+        avcodec_free_context(&adec);
+        return 0;
+    }
+
+    SwrContext* swr = nullptr;
+    AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
+    swr_alloc_set_opts2(&swr, &mono, AV_SAMPLE_FMT_FLT, sample_rate,
+                        &adec->ch_layout, adec->sample_fmt, adec->sample_rate, 0, nullptr);
+    if (!swr || swr_init(swr) < 0) {
+        if (swr) swr_free(&swr);
+        avcodec_free_context(&adec);
+        return 0;
+    }
+
+    int64_t seek_ts = (int64_t)(std::max(0.0, start_sec - 0.5) / av_q2d(ast->time_base));
+    av_seek_frame(fmt, ast_idx, seek_ts, AVSEEK_FLAG_BACKWARD);
+    avcodec_flush_buffers(adec);
+
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* fr = av_frame_alloc();
+    std::vector<float> tmp(16384);
+    int64_t total_written = 0;
+    int64_t target_samples = std::min(max_samples, (int64_t)std::llround(duration_sec * sample_rate));
+
+    while (total_written < target_samples && av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == ast_idx) {
+            if (avcodec_send_packet(adec, pkt) == 0) {
+                while (total_written < target_samples && avcodec_receive_frame(adec, fr) == 0) {
+                    int64_t bts = (fr->best_effort_timestamp != AV_NOPTS_VALUE) ? fr->best_effort_timestamp : fr->pts;
+                    double t = ts_sec(bts, ast->time_base);
+                    double fr_dur = (double)fr->nb_samples / (double)std::max(1, adec->sample_rate);
+                    if (t + fr_dur < start_sec) continue;
+                    if (t > start_sec + duration_sec + 0.1) {
+                        av_packet_unref(pkt);
+                        goto done_audio;
+                    }
+                    int max_out = swr_get_out_samples(swr, fr->nb_samples);
+                    if (max_out > (int)tmp.size()) tmp.resize((size_t)max_out + 1024);
+                    uint8_t* op = reinterpret_cast<uint8_t*>(tmp.data());
+                    int n_out = swr_convert(swr, &op, max_out, (const uint8_t**)fr->extended_data, fr->nb_samples);
+                    if (n_out > 0) {
+                        int skip = 0;
+                        if (t < start_sec) {
+                            skip = std::min(n_out, (int)std::llround((start_sec - t) * sample_rate));
+                        }
+                        int take = std::min<int>(n_out - skip, (int)(target_samples - total_written));
+                        if (take > 0) {
+                            std::memcpy(out_pcm + total_written, tmp.data() + skip, (size_t)take * sizeof(float));
+                            total_written += take;
+                        }
+                    }
+                }
+            }
+        }
+        av_packet_unref(pkt);
+    }
+
+done_audio:
+    av_frame_free(&fr);
+    av_packet_free(&pkt);
+    swr_free(&swr);
+    avcodec_free_context(&adec);
+    return total_written;
+}
+
+int extract_video_bgr24_tiered(
+    const TieredMemoryBuffer& buf,
+    double start_sec,
+    double duration_sec,
+    double target_fps,
+    int dst_w,
+    int dst_h,
+    int compute_gpu,
+    uint8_t* out_bgr_buf,
+    int max_frames
+) {
+    if (!buf.is_valid() || !out_bgr_buf || max_frames <= 0 || dst_w <= 0 || dst_h <= 0 || target_fps <= 0.0) return 0;
+
+    TieredAvFormat tav;
+    if (!tav.open(buf)) return 0;
+    AVFormatContext* fmt = tav.fmt;
+    int vst_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (vst_idx < 0) return 0;
+
+    AVStream* vst = fmt->streams[vst_idx];
+    AVBufferRef* hw_dev_ctx = nullptr;
+    AVDictionary* hw_opts = nullptr;
+    av_dict_set(&hw_opts, "primary_ctx", "1", 0);
+    std::string dev_str = std::to_string(compute_gpu);
+    if (av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), hw_opts, 0) < 0) {
+        av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), nullptr, 0);
+    }
+    av_dict_free(&hw_opts);
+
+    const AVCodec* vcodec = avcodec_find_decoder(vst->codecpar->codec_id);
+    AVCodecContext* vdec = avcodec_alloc_context3(vcodec);
+    avcodec_parameters_to_context(vdec, vst->codecpar);
+    if (hw_dev_ctx) {
+        vdec->hw_device_ctx = av_buffer_ref(hw_dev_ctx);
+        vdec->get_format = pick_cuda_fmt;
+    }
+    if (avcodec_open2(vdec, vcodec, nullptr) < 0) {
+        avcodec_free_context(&vdec);
+        if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
+        return 0;
+    }
+
+    int64_t seek_ts = (int64_t)(std::max(0.0, start_sec - 0.8) / av_q2d(vst->time_base));
+    av_seek_frame(fmt, vst_idx, seek_ts, AVSEEK_FLAG_BACKWARD);
+    avcodec_flush_buffers(vdec);
+
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* fr = av_frame_alloc();
+    int frames_written = 0;
+    int target_n = std::min(max_frames, (int)std::floor(duration_sec * target_fps));
+    double step_sec = 1.0 / target_fps;
+    double next_t = start_sec;
+    size_t frame_bytes = (size_t)dst_w * (size_t)dst_h * 3;
+
+    while (frames_written < target_n && av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == vst_idx) {
+            if (avcodec_send_packet(vdec, pkt) == 0) {
+                while (frames_written < target_n && avcodec_receive_frame(vdec, fr) == 0) {
+                    int64_t bts = (fr->best_effort_timestamp != AV_NOPTS_VALUE) ? fr->best_effort_timestamp : fr->pts;
+                    double t = ts_sec(bts, vst->time_base);
+                    if (t < next_t - 0.5 * step_sec) continue;
+                    if (t > start_sec + duration_sec + 0.15) {
+                        av_packet_unref(pkt);
+                        goto done_video;
+                    }
+                    if (fr->format == AV_PIX_FMT_CUDA) {
+                        uint8_t* dst = out_bgr_buf + (size_t)frames_written * frame_bytes;
+                        if (nv12_vram_to_bgr24_resize(
+                                fr->data[0], fr->linesize[0],
+                                fr->data[1], fr->linesize[1],
+                                fr->width, fr->height,
+                                dst, dst_w, dst_h, compute_gpu)) {
+                            frames_written++;
+                            next_t = start_sec + (double)frames_written * step_sec;
+                        }
+                    }
+                }
+            }
+        }
+        av_packet_unref(pkt);
+    }
+
+done_video:
+    av_frame_free(&fr);
+    av_packet_free(&pkt);
+    avcodec_free_context(&vdec);
+    if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
+    return frames_written;
 }
 
 } // namespace vidclean

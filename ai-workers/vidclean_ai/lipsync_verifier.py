@@ -211,6 +211,10 @@ def _compute_mfcc_13(audio_16k: np.ndarray, sr: int = 16000) -> np.ndarray:
 
 
 def _extract_audio_16k(video_path: str, start_sec: float, duration_sec: float) -> np.ndarray:
+    if video_path.startswith("vram://"):
+        from .gpu_store import GpuVideoStore
+        handle = int(video_path[7:])
+        return GpuVideoStore.instance().extract_audio_f32(handle, max(0.0, start_sec), duration_sec, 16000)
     cmd = [
         "ffmpeg", "-y", "-v", "error",
         "-ss", f"{max(0.0, start_sec):.3f}", "-t", f"{duration_sec:.3f}",
@@ -230,6 +234,12 @@ def _extract_bgr_frames_25fps(
     th: int = 360,
 ) -> np.ndarray:
     """Decode BGR uint8 frames at 25.0 fps (SyncNet native rate), scaled to tw x th."""
+    if video_path.startswith("vram://"):
+        from .gpu_store import GpuVideoStore
+        handle = int(video_path[7:])
+        return GpuVideoStore.instance().extract_video_bgr24(
+            handle, max(0.0, start_sec), duration_sec, target_fps=25.0, width=tw, height=th, compute_gpu=0
+        )
     cmd = [
         "ffmpeg", "-y", "-v", "error",
         "-ss", f"{max(0.0, start_sec):.3f}", "-t", f"{duration_sec:.3f}",
@@ -531,6 +541,15 @@ def _extract_av_window(
     Used as synthetic-fixture fallback when no photorealistic human faces are present.
     """
     tw, th = 320, 180
+    if video_path.startswith("vram://"):
+        from .gpu_store import GpuVideoStore
+        handle = int(video_path[7:])
+        bgr = GpuVideoStore.instance().extract_video_bgr24(
+            handle, max(0.0, start_sec), duration_sec, target_fps=fps, width=tw, height=th, compute_gpu=0
+        )
+        frames = np.array([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in bgr], dtype=np.uint8) if len(bgr) > 0 else np.zeros((0, th, tw), dtype=np.uint8)
+        audio = _extract_audio_16k(video_path, start_sec, duration_sec)
+        return frames, audio
     v_cmd = [
         "ffmpeg", "-y", "-v", "error",
         "-ss", f"{start_sec:.3f}", "-t", f"{duration_sec:.3f}",
@@ -642,24 +661,29 @@ def verify_lipsync(
     cut_boundaries_sec: list[float] | None = None,
     threshold_ms: float = 25.0,
     export_clips_dir: str | Path | None = None,
+    duration_override_sec: float | None = None,
 ) -> dict[str, Any]:
     """
     Run Face + Speech Lip-Sync Proof across the full movie/show:
       - Discovers active speech + talking-face windows across every cut/splice boundary and
         spread-out acts (skipping silent logos/opening titles/end credits on real movies).
       - Runs PyTorch SyncNet v2 (CUDA FP32) on tracked 224x224 face crops + 13-dim MFCCs.
+      - Supports both file paths and zero-disk `vram://<handle>` TieredMemoryBuffer handles!
       - Automatically falls back to synthetic mouth-ROI correlation if no photorealistic faces
         exist in the video (e.g., synthetic test fixtures).
       - Exports 4.5-second playable verification clips for every checkpoint in the GUI.
     """
-    probe = subprocess.run(
-        [
-            "ffprobe", "-v", "error", "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1", video_path,
-        ],
-        capture_output=True, text=True, check=True,
-    )
-    duration = float(probe.stdout.strip())
+    if duration_override_sec is not None and duration_override_sec > 0.0:
+        duration = float(duration_override_sec)
+    else:
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", video_path,
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        duration = float(probe.stdout.strip())
     is_long_video = duration > 180.0
 
     # Build target checkpoint regions
