@@ -82,20 +82,17 @@
 
 ---
 
-## 4. Planned Next Steps / Active Implementation Plan
+## 4. Active Plan — VidClean v2 Streamlined Single-File Redesign (`PLAN_SINGLE_FILE_V2.md`)
 
-### GPU-VRAM-First Single-Process Architecture (`libvidclean_core.so` + 3-Tier Store)
-1. **Phase 1 (COMPLETED):** `TieredMemoryBuffer` (`GPU VRAM → Host RAM → Disk`) + `libvidclean_core.so` + VRAM-Backed `comdetect`:
-   - Implemented `TieredMemoryBuffer`, `TieredAvFormat` (custom FFmpeg `AVIOContext`), and `TieredVideoStore` (`core-cpp/include/vidclean/tiered_memory.hpp`, `core-cpp/cuda/tiered_memory.cu`), allocating source bitstreams into **Tier 1 GPU VRAM** (auto-selecting P40 with most free VRAM, keeping `>= 4 GiB` headroom), spilling to **Tier 2 Host RAM**, and falling back to **Tier 3 Disk** only as last resort.
-   - Built `libvidclean_core.so` C ABI (`core-cpp/include/vidclean/c_api.h`, `core-cpp/src/c_api.cpp`) + Python `ctypes` bridge (`ai-workers/vidclean_ai/gpu_store.py`) and wired Stage 2 `commercial_detector.py` to decode directly from the VRAM-resident bitstream.
-   - **Verified on 2-hour 1080p60 *Jingle Around The Clock 2018* (`5.05 GB`):** ingested from disk once into **GPU #1 VRAM (`tier=gpu_vram`) in `3.5s`** (`19.5 GB` free on GPU #1, `23.4 GB` free on GPU #0), ran `nvdec_zerocopy_cuda_sm61_fp32` `comdetect` directly from GPU #1 VRAM (`8/8` breaks, `0.456s` Start MAE, `0.171s` End MAE, `0.313s` overall 16-edge MAE), and cleanly released VRAM (`4,974 MiB → 156 MiB`).
-2. **Phase 2 (COMPLETED): Fused GPU Cut + Artifact Repair + NVENC Remaster in VRAM:**
-   - Extended `TieredMemoryBuffer` / `TieredVideoStore` with `ingest_from_memory` (Tier 1 GPU VRAM → Tier 2 Host RAM → Tier 3 Disk spill) and `flush_to_file`.
-   - Built custom Pascal `sm_61` FP32 NV12 artifact-repair kernel (`core-cpp/cuda/remaster_kernels.cu`: Motion-Adaptive Edge-Directed Decombing `ELA` + Adaptive 8×8 MPEG/H.264 Block-Boundary Deblocking) running directly on NVDEC → NVENC VRAM surfaces with zero host pixel copies.
-   - Built fused in-process remasterer (`core-cpp/src/gpu_remaster.cpp`) + lossless in-memory audio-offset resync (`flush_tiered_with_resync`), exposed via `libvidclean_core.so` (`vidclean_remaster_handle`, `vidclean_flush_buffer_to_file`), `gpu_store.py`, and wired into `pipeline.py` Stage 4.
-   - **Verified on real 1080p60 *Jingle Around The Clock 2018* (2 show acts spanning `ad_1`, 5,907 frames):** **`289.7 fps`** (`20.4s`, **4.8× real-time**), source-matched `6.77 Mbps`, both source (`5.05 GB` GPU #1) and remastered output (`83.2 MB` GPU #0) resident in GPU VRAM simultaneously, lossless `+25ms` resync flush verified via `ffprobe`.
-3. **Phase 3 (COMPLETED): GPU-Resident Lip-Sync & In-Memory Final Resync:**
-   - Added GPU `nv12_to_bgr24_resize_kernel` (`core-cpp/cuda/remaster_kernels.cu`) and zero-subprocess VRAM extractors (`extract_audio_f32_tiered`, `extract_video_bgr24_tiered` in `core-cpp/src/gpu_remaster.cpp`, exposed via `libvidclean_core.so` & `gpu_store.py`).
-   - Added `vram://<handle>` support across `lipsync_verifier.py` (`_extract_audio_16k`, `_extract_bgr_frames_25fps`, `_extract_av_window`, `verify_lipsync`) and wired `pipeline.py` Stage 4 → Stage 4b → single final resynced write (`flush_handle_to_file`) directly from GPU VRAM.
-   - **Verified end-to-end on real 1080p60 *Jingle Around The Clock 2018*:** single-read ingest into GPU #1 VRAM (`2.54s`), fused GPU cut + ELA/Deblock + NVENC remaster at **`292.6 fps`** into GPU #0 VRAM, 7-checkpoint YuNet + SyncNet v2 Lip-Sync Proof directly on `vram://2` (`21.4s`, `mean_offset = -11.1 ms`, zero `ffmpeg` subprocesses), and single final disk flush (`83.2 MB`).
-4. **Backlog:** Parallel dual-P40 Stage 1 scanning for multi-version groups, optional `qwen3-vl:32b` escalation model, one-click Resume button on Overview tab, and production `vidclean.service`.
+**Checkpoint Tag:** `v1.0-pre-singlefile-redesign` (`8db2cd9`) — marks completion of the 3-Tier GPU-VRAM-First core (`TieredMemoryBuffer` + `libvidclean_core.so` + 64-bit chunked AVIO writer + `0.313s` MAE bidirectional commercial detector + `307.7 fps` full 85.3-min GPU remaster).
+
+### Completed Foundation (v1.0)
+- [x] **Phase 1 — 3-Tier GPU-VRAM-First Store (`GPU VRAM → Host RAM → Disk`):** `TieredMemoryBuffer`, `TieredAvFormat`, `libvidclean_core.so`, `gpu_store.py`, VRAM-backed `comdetect` (`5.05 GB` ingested into GPU #1 VRAM in `2.5–3.5s`).
+- [x] **Phase 2 — Fused Zero-Copy GPU Cut + CUDA ELA/Deblock + NVENC Remaster:** `remaster_kernels.cu`, `gpu_remaster.cpp`, 64-bit chunked AVIO writer (>2 GiB movies), verified on full 85.3-min 1080p60 *Jingle Around The Clock 2018* (`307,196` frames @ **`307.7 fps`**, `4.27 GB`).
+- [x] **Phase 3 — GPU-Resident Lip-Sync & Single Final Disk Flush:** `nv12_to_bgr24_resize_kernel`, `vram://<handle>` in `lipsync_verifier.py`, lossless in-memory resync (`flush_tiered_with_resync`).
+
+### Next: VidClean v2 Single-File Redesign Milestones (Detailed in `PLAN_SINGLE_FILE_V2.md`)
+- [ ] **M1 — Backend Speed & Live C++ Telemetry:** Eliminate redundant 96-min CPU Stage 5 & 8-min post-assemble re-scan; wire C-API live progress callbacks (`fps`, `frames`, `current_pts_sec`) + instant VRAM `/frame-at` & `/live-frame` endpoints.
+- [ ] **M2 — Plain-English Source Diagnostics & Same-Frame Processing Comparison Lab:** Test candidate GPU processing methods on a representative 5s source clip and serve **exact same-frame** Original vs. Processed A/B comparisons + metrics.
+- [ ] **M3 — Automated Final Lip-Sync Pre/Post Report:** Run Lip-Sync automatically as the final stage with a clean Pre vs. Post report and no manual approval gate.
+- [ ] **M4 — Streamlined Single-File React/JS Console:** Remove multi-file merge clutter; add always-visible Live Processing + Stream Position Window, interactive mouse-draggable Commercial Timeline, Same-Frame Processing Lab, and Automated Lip-Sync Report.
