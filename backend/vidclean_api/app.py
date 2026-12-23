@@ -1079,15 +1079,16 @@ def create_batch_jobs(body: dict[str, Any]):
         for gid, fpath in zip(created_ids, valid_files):
             try:
                 p = Path(fpath)
-                cs = load_cutsheet_if_present(p)
-                run_full_pipeline(
+                _cs = load_cutsheet_if_present(p)
+                run_group_pipeline(
                     group_id=gid,
                     title=p.stem,
-                    version_paths=[fpath],
+                    recording_paths=[fpath],
                     work_dir=ROOT_DIR / "data" / "groups" / gid,
-                    db=db,
                     assembly_mode="edl_direct_render",
-                    pause_before_master=(mode == "review_then_auto"),
+                    db=db,
+                    resume=False,
+                    pause_before_stage4=True,
                 )
                 if mode == "auto_conservative":
                     # Mode 1: shrink any uncertain commercial boundaries inward, then auto-finish!
@@ -1101,14 +1102,15 @@ def create_batch_jobs(body: dict[str, Any]):
                             float((an.get("stream") or {}).get("duration_sec") or 0.0),
                         )
                         db.save_version_stage1(gid, v0["version_id"], v0["path"], an)
-                    run_full_pipeline(
+                    run_group_pipeline(
                         group_id=gid,
                         title=p.stem,
-                        version_paths=[fpath],
+                        recording_paths=[fpath],
                         work_dir=ROOT_DIR / "data" / "groups" / gid,
-                        db=db,
                         assembly_mode="edl_direct_render",
-                        pause_before_master=False,
+                        db=db,
+                        resume=True,
+                        pause_before_stage4=False,
                     )
                     db.update_group_status(gid, "COMPLETED", "completed", 100.0)
             except Exception as exc:

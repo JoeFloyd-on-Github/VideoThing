@@ -623,6 +623,12 @@ export default function App() {
               </div>
             </div>
 
+            {group.last_error && (
+              <div style={{ padding: '10px 14px', borderRadius: 8, background: 'rgba(239,68,68,0.16)', border: '1px solid rgba(239,68,68,0.45)', color: '#fca5a5', fontSize: 13 }}>
+                <strong>Processing Error:</strong> {group.last_error}
+              </div>
+            )}
+
             {busyMsg && (
               <div style={{ padding: '8px 12px', borderRadius: 8, background: 'rgba(56,189,248,0.12)', color: '#7dd3fc', fontSize: 12.5 }}>
                 {busyMsg}
