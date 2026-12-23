@@ -233,6 +233,7 @@ RemasterResult remaster_tiered_segments(
     }
     ofmt->pb = out_avio;
     ofmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+    ofmt->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL; // Allow broadcast AC3/EAC3 5.1 in MP4
 
     AVStream* out_vst = avformat_new_stream(ofmt, nullptr);
     avcodec_parameters_from_context(out_vst->codecpar, venc);
@@ -247,7 +248,8 @@ RemasterResult remaster_tiered_segments(
     }
 
     AVDictionary* mux_opts = nullptr;
-    av_dict_set(&mux_opts, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
+    av_dict_set(&mux_opts, "movflags", "frag_keyframe+delay_moov+default_base_moof", 0);
+    av_dict_set(&mux_opts, "strict", "experimental", 0);
     if (avformat_write_header(ofmt, &mux_opts) < 0) {
         av_dict_free(&mux_opts);
         if (out_avio->buffer) av_freep(&out_avio->buffer);
@@ -441,6 +443,7 @@ bool flush_tiered_with_resync(
     if (avformat_alloc_output_context2(&ofmt, nullptr, "mp4", out_path.c_str()) < 0 || !ofmt) {
         return false;
     }
+    ofmt->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
 
     std::vector<int> stream_map(ifmt->nb_streams, -1);
     int out_idx = 0;

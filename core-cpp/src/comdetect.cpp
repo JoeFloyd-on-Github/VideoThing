@@ -1019,6 +1019,57 @@ CommDetectResult run_comdetect_on_format(
                 }
             }
         }
+
+        // === PASS F: Reject Commercial-Free Act-Break Phantom Cuts ===
+        // 1) If a transient TV-G / TV-PG rating BUG appears right after start_sec (within +22s)
+        //    and there is no fade-in at end_sec, the program resumed immediately after a fade-to-black
+        //    act break (with delayed corner BUG return ~40-50s later), NOT a commercial break.
+        std::vector<DetectedBreak> filtered;
+        filtered.reserve(result.breaks.size());
+        for (auto& b : result.breaks) {
+            bool rating_at_start = false;
+            for (double t_rating : rating_onsets) {
+                if (t_rating >= b.start_sec - 2.0 && t_rating <= b.start_sec + 22.0) {
+                    rating_at_start = true;
+                    break;
+                }
+            }
+            bool no_end_fade = (b.end_fade_score < 0.12);
+            bool delayed_bug_phantom = has_strong_bug && no_end_fade && b.deep_inspected_end
+                                    && ((rating_at_start && b.duration_sec < 85.0)
+                                        || (b.duration_sec < 65.0 && (b.loudness_delta_db < -1.5 || !b.snapped_end_black_silence)));
+            bool no_bug_scene_fade = (!has_strong_bug)
+                                  && (b.loudness_delta_db < -1.0)
+                                  && (b.start_fade_score < 0.15 || b.end_fade_score < 0.15 || b.cut_rate_per_min < 20.0);
+            if (delayed_bug_phantom || no_bug_scene_fade) {
+                continue;
+            }
+            filtered.push_back(std::move(b));
+        }
+        result.breaks = std::move(filtered);
+        for (size_t idx = 0; idx < result.breaks.size(); ++idx) {
+            result.breaks[idx].id = "ad_" + std::to_string(idx + 1);
+        }
+    } else if (!result.breaks.empty()) {
+        // Still apply delayed-BUG & no-BUG scene-fade rejection when PASS E rating-BUG scan was skipped
+        std::vector<DetectedBreak> filtered;
+        filtered.reserve(result.breaks.size());
+        for (auto& b : result.breaks) {
+            bool no_end_fade = (b.end_fade_score < 0.12);
+            bool delayed_bug_phantom = has_strong_bug && no_end_fade && b.deep_inspected_end
+                                    && (b.duration_sec < 65.0 && (b.loudness_delta_db < -1.5 || !b.snapped_end_black_silence));
+            bool no_bug_scene_fade = (!has_strong_bug)
+                                  && (b.loudness_delta_db < -1.0)
+                                  && (b.start_fade_score < 0.15 || b.end_fade_score < 0.15 || b.cut_rate_per_min < 20.0);
+            if (delayed_bug_phantom || no_bug_scene_fade) {
+                continue;
+            }
+            filtered.push_back(std::move(b));
+        }
+        result.breaks = std::move(filtered);
+        for (size_t idx = 0; idx < result.breaks.size(); ++idx) {
+            result.breaks[idx].id = "ad_" + std::to_string(idx + 1);
+        }
     }
 
     if (swr) swr_free(&swr);

@@ -589,6 +589,7 @@ export default function App() {
   const runProcessingLab = async () => {
     if (!group) return;
     setLabLoading(true);
+    setBusyMsg(null);
     try {
       const sec = Number(labSampleSec) || 120;
       const r = await fetch(`/api/groups/${group.group_id}/compare-methods?sample_sec=${encodeURIComponent(sec)}`, {
@@ -599,7 +600,12 @@ export default function App() {
         setLabData(d);
         setSelectedMethod(d.diagnosis.recommended_method);
         setActiveLabMethodId(d.diagnosis.recommended_method);
+      } else {
+        const errText = await r.text().catch(() => '');
+        setBusyMsg(`A/B Processing Lab failed (HTTP ${r.status}): ${errText.slice(0, 240)}`);
       }
+    } catch (e: unknown) {
+      setBusyMsg(`A/B Processing Lab failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setLabLoading(false);
     }
