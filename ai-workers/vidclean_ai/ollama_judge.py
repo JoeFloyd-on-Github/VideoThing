@@ -124,38 +124,39 @@ class OllamaJudge:
 
     @staticmethod
     def extract_contact_sheet_b64(video_path: str, center_sec: float, offsets: tuple[float, ...] = (-1.0, -0.25, 0.25, 1.0)) -> str | None:
-        """Extract a 2x2 labeled contact sheet around center_sec for single-shot VLM inspection."""
-        with tempfile.TemporaryDirectory() as td:
-            imgs = []
-            for idx, off in enumerate(offsets):
-                ts = max(0.0, center_sec + off)
-                out_jpg = Path(td) / f"f{idx}.jpg"
-                cmd = [
-                    "ffmpeg", "-y", "-v", "error",
-                    "-ss", f"{ts:.3f}", "-i", video_path,
-                    "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4",
-                    str(out_jpg),
-                ]
-                subprocess.run(cmd, check=False)
-                if out_jpg.exists():
-                    imgs.append(out_jpg)
-            if len(imgs) < 2:
-                return None
-            sheet = Path(td) / "sheet.jpg"
-            # Tile into 2x2 grid
-            cmd_tile = [
+        """
+        Extract a 2x2 contact sheet around center_sec 100% in RAM (zero disk writes):
+        decodes frames straight from ffmpeg `pipe:1`, tiles with NumPy/OpenCV in memory,
+        and base64-encodes the resulting JPEG for single-shot VLM inspection.
+        """
+        import cv2
+        import numpy as np
+
+        frames: list[np.ndarray] = []
+        for off in offsets:
+            ts = max(0.0, center_sec + off)
+            cmd = [
                 "ffmpeg", "-y", "-v", "error",
-                "-i", str(imgs[0]),
-                "-i", str(imgs[min(1, len(imgs) - 1)]),
-                "-i", str(imgs[min(2, len(imgs) - 1)]),
-                "-i", str(imgs[min(3, len(imgs) - 1)]),
-                "-filter_complex", "[0:v][1:v]hstack=inputs=2[top];[2:v][3:v]hstack=inputs=2[bot];[top][bot]vstack=inputs=2",
-                "-q:v", "4", str(sheet),
+                "-ss", f"{ts:.3f}", "-i", video_path,
+                "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4",
+                "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
             ]
-            subprocess.run(cmd_tile, check=False)
-            if not sheet.exists():
-                return None
-            return base64.b64encode(sheet.read_bytes()).decode("ascii")
+            res = subprocess.run(cmd, capture_output=True, check=False)
+            if res.returncode == 0 and res.stdout:
+                arr = np.frombuffer(res.stdout, dtype=np.uint8)
+                img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if img is not None and img.size > 0:
+                    frames.append(img)
+        if len(frames) < 2:
+            return None
+        th, tw = frames[0].shape[:2]
+        slots = [frames[min(i, len(frames) - 1)] for i in range(4)]
+        slots = [cv2.resize(f, (tw, th)) if f.shape[:2] != (th, tw) else f for f in slots]
+        grid = np.vstack([np.hstack([slots[0], slots[1]]), np.hstack([slots[2], slots[3]])])
+        ok, enc = cv2.imencode(".jpg", grid, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            return None
+        return base64.b64encode(enc.tobytes()).decode("ascii")
 
     def _call_ollama_vision(self, model: str, prompt: str, img_b64: str, schema: dict[str, Any]) -> dict[str, Any] | None:
         payload = {

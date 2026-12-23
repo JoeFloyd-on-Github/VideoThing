@@ -25,6 +25,7 @@ from .commercial_detector import detect_commercials
 from .db import DEFAULT_DB_PATH, VidCleanDB, fast_file_fingerprint
 from .lipsync_verifier import apply_lipsync_correction, verify_lipsync
 from .ollama_judge import OllamaJudge
+from .ram_staging import RamWorkspace, cleanup_group_ram
 from .restorer import PRESETS, generate_p40_vapoursynth_script, probe_nvenc_rate_args, restore_video
 from .version_aligner import plan_best_master_splice
 
@@ -216,6 +217,7 @@ def cancel_group_processing(group_id: str, db: VidCleanDB | None = None) -> dict
             if g.get("status") not in ("READY_FOR_SIGNOFF", "NEEDS_REVIEW", "SIGNED_OFF"):
                 db.update_group_status(group_id, "CANCELLED", "cancelled", g.get("progress_pct", 0.0), last_error="Stopped by user")
     clear_live_telemetry(group_id)
+    cleanup_group_ram(group_id)
 
     return {"group_id": group_id, "cancelled": True, "killed_processes": killed}
 
@@ -565,6 +567,8 @@ def run_group_pipeline(
             db.update_group_status(group_id, "ASSEMBLING", "stage5_restore", 20.0)
 
             out_mp4 = work_dir / f"{group_id}_repaired_master.mp4"
+            ram_ws_direct = RamWorkspace(group_id, work_dir, estimated_bytes=fsize)
+            ram_out_mp4 = ram_ws_direct.path(out_mp4.name)
             r_rep = db.start_run(group_id, "stage5_restore", vid, f"Direct GPU Artifact Repair ({chosen_preset}) on {p.name}")
 
             def _on_restore_prog(frames_done: int, est_total: int, cur_fps: float, pct: float, elapsed: float, eta: float | None) -> None:
@@ -612,7 +616,7 @@ def run_group_pipeline(
             try:
                 rep = restore_video(
                     str(p),
-                    str(out_mp4),
+                    str(ram_out_mp4),
                     chosen_preset,
                     core_binary=CORE_BIN,
                     progress_cb=_on_restore_prog,
@@ -620,16 +624,17 @@ def run_group_pipeline(
                     before_analysis_data=cached_before,
                     group_id=group_id,
                 )
-                dur_sec = _probe_duration_sec(str(out_mp4)) or _probe_duration_sec(str(p)) or 30.0
+                dur_sec = _probe_duration_sec(str(ram_out_mp4)) or _probe_duration_sec(str(p)) or 30.0
                 ab_pairs = []
                 for ts_idx, frac in enumerate((0.15, 0.45, 0.75)):
                     ts = max(0.5, min(dur_sec - 0.5, dur_sec * frac))
                     b_jpg = f"restore_direct_before_{ts_idx}.jpg"
                     a_jpg = f"restore_direct_after_{ts_idx}.jpg"
                     _extract_frame(str(p), ts, frames_dir / b_jpg)
-                    _extract_frame(str(out_mp4), ts, frames_dir / a_jpg)
+                    _extract_frame(str(ram_out_mp4), ts, frames_dir / a_jpg)
                     if (frames_dir / b_jpg).exists() and (frames_dir / a_jpg).exists():
                         ab_pairs.append({"timestamp_sec": round(ts, 2), "before_img": b_jpg, "after_img": a_jpg})
+                rep["output_path"] = str(out_mp4)
                 rep["target_version"] = "lossless_master"
                 rep["ab_previews"] = ab_pairs
                 db.finish_run(r_rep, "completed", {
@@ -638,8 +643,10 @@ def run_group_pipeline(
                     "block_reduction_pct": rep["block_reduction_pct"],
                     "before_score": rep["before"]["overall_score"],
                     "after_score": rep["after"]["overall_score"],
+                    "staged_in_ram": ram_ws_direct.in_ram,
                 })
             except Exception as exc:
+                ram_ws_direct.cleanup()
                 db.finish_run(r_rep, "failed", error_text=str(exc))
                 raise
 
@@ -772,25 +779,31 @@ def run_group_pipeline(
                 elapsed_sec=0.0,
                 eta_sec=None,
             )
-            r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Face+Speech Lip-Sync Proof & auto-resync on repaired video")
-            lipsync_report = verify_lipsync(
-                str(out_mp4),
-                cut_boundaries_sec=[],
-                threshold_ms=25.0,
-                export_clips_dir=clips_dir,
-            )
-            rec_shift = float(lipsync_report.get("recommended_audio_shift_ms") or 0.0)
-            if abs(rec_shift) >= 25.0:
-                tmp_sync = out_mp4.with_name(out_mp4.stem + "_resynced.mp4")
-                if apply_lipsync_correction(str(out_mp4), str(tmp_sync), rec_shift):
-                    tmp_sync.replace(out_mp4)
-                    lipsync_report = verify_lipsync(
-                        str(out_mp4),
-                        cut_boundaries_sec=[],
-                        threshold_ms=25.0,
-                        export_clips_dir=clips_dir,
-                    )
-                    lipsync_report["auto_resync_applied_ms"] = rec_shift
+            r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Face+Speech Lip-Sync Proof & auto-resync on repaired video (in RAM)")
+            try:
+                lipsync_report = verify_lipsync(
+                    str(ram_out_mp4),
+                    cut_boundaries_sec=[],
+                    threshold_ms=25.0,
+                    export_clips_dir=clips_dir,
+                )
+                rec_shift = float(lipsync_report.get("recommended_audio_shift_ms") or 0.0)
+                if abs(rec_shift) >= 25.0:
+                    tmp_sync = ram_ws_direct.path(out_mp4.stem + "_resynced.mp4")
+                    if apply_lipsync_correction(str(ram_out_mp4), str(tmp_sync), rec_shift):
+                        tmp_sync.replace(ram_out_mp4)
+                        lipsync_report = verify_lipsync(
+                            str(ram_out_mp4),
+                            cut_boundaries_sec=[],
+                            threshold_ms=25.0,
+                            export_clips_dir=clips_dir,
+                        )
+                        lipsync_report["auto_resync_applied_ms"] = rec_shift
+                # Persist ONLY the final verified & resynced MP4 once to disk, then free RAM!
+                ram_ws_direct.persist_final(ram_out_mp4, out_mp4)
+                lipsync_report["video_path"] = str(out_mp4)
+            finally:
+                ram_ws_direct.cleanup()
             db.save_artifact(group_id, "lipsync_proof", lipsync_report, file_path=str(out_mp4))
             db.finish_run(r5, "completed", {
                 "overall_passed": lipsync_report["overall_passed"],
@@ -1093,156 +1106,173 @@ def run_group_pipeline(
         master_mp4 = work_dir / f"{group_id}_lossless_master.mp4"
         report_path = work_dir / "assembly_report.json"
 
-        r4 = db.start_run(
-            group_id,
-            "stage4_assemble",
-            "master",
-            f"Master assembly ({assembly_mode}{' + fused GPU bwdif_cuda' if fused_gpu_deinterlace else ''}) across {len(splice_plan['edl']['segments'])} EDL segments",
-        )
-        if assembly_mode == "smart_cut_lossless":
-            subprocess.run(
-                [CORE_BIN, "smartcut", "--edl", str(edl_path), "--out", str(master_mp4), "--report", str(report_path)],
-                check=True,
+        # Stage intermediate video in System RAM (/dev/shm/vidclean/<group_id>) so Stage 4 ->
+        # Master Inspect -> Lip-Sync Proof -> Auto-Resync never read/write intermediate video on SSD!
+        base_src_path = next((v["path"] for v in versions if v["version_id"] == base_vid), versions[0]["path"])
+        est_master_bytes = Path(base_src_path).stat().st_size if Path(base_src_path).exists() else 0
+        ram_ws = RamWorkspace(group_id, work_dir, estimated_bytes=est_master_bytes)
+        ram_master_mp4 = ram_ws.path(master_mp4.name)
+
+        try:
+            r4 = db.start_run(
+                group_id,
+                "stage4_assemble",
+                "master",
+                f"Master assembly ({assembly_mode}{' + fused GPU bwdif_cuda' if fused_gpu_deinterlace else ''}{' [in RAM]' if ram_ws.in_ram else ''}) across {len(splice_plan['edl']['segments'])} EDL segments",
             )
-            assembly_report = json.loads(report_path.read_text())
-        else:
-            assembly_report = execute_edl_direct_render(
-                splice_plan["edl"], master_mp4, video_filter=fused_vf, group_id=group_id
-            )
-            report_path.write_text(json.dumps(assembly_report, indent=2))
-
-        master_sample_fps = 2.0 if float(assembly_report.get("output_duration_sec", 0.0)) > 600.0 else 6.0
-        master_analysis = inspect_recording(
-            str(master_mp4),
-            work_dir / "master_analysis.json",
-            sample_fps=master_sample_fps,
-            group_id=group_id,
-            stage_label="Stage 4: Verifying Assembled Master",
-        )
-        cut_boundaries = []
-        acc = 0.0
-        for c in assembly_report["cuts"][:-1]:
-            acc += (c["actual_end_sec"] - c["actual_start_sec"])
-            cut_boundaries.append(round(acc, 2))
-
-        master_artifact = {
-            "path": str(master_mp4),
-            "assembly_report": assembly_report,
-            "quality": master_analysis["quality"],
-            "deinterlace": master_analysis["deinterlace"],
-            "defects": master_analysis["defects"],
-            "static_bugs": master_analysis.get("static_bugs", []),
-            "cut_boundaries_sec": cut_boundaries,
-        }
-        db.save_artifact(group_id, "assembled_master", master_artifact, file_path=str(master_mp4))
-        db.finish_run(r4, "completed", {
-            "mode": assembly_mode,
-            "fused_gpu_deinterlace": fused_gpu_deinterlace,
-            "master_quality": round(master_analysis["quality"]["overall_score"], 1),
-            "dropouts": master_analysis["quality"]["baked_dropout_count"],
-            "banners": master_analysis["quality"]["transient_banner_count"],
-            "static_bugs": len(master_analysis.get("static_bugs", [])),
-            "duration_sec": assembly_report["output_duration_sec"],
-        })
-
-        # If GPU deinterlacing was fused directly into Stage 4's single GPU pass, record the
-        # before-vs-after restoration metrics immediately (zero extra disk write!).
-        if fused_gpu_deinterlace:
-            b_data = versions[0]["analysis"]
-            a_data = master_analysis
-            b_comb = float(b_data["deinterlace"]["mean_comb_score"])
-            a_comb = float(a_data["deinterlace"]["mean_comb_score"])
-            b_block = float(b_data["deinterlace"]["mean_block_score"])
-            a_block = float(a_data["deinterlace"]["mean_block_score"])
-            comb_red = round(100.0 * (b_comb - a_comb) / max(b_comb, 1e-6), 1) if b_comb > 0.001 else 0.0
-            block_red = round(100.0 * (b_block - a_block) / max(b_block, 1e-6), 1) if b_block > 0.001 else 0.0
-            vpy_path = master_mp4.with_suffix(".vpy")
-            generate_p40_vapoursynth_script(versions[0]["path"], fused_preset_key, vpy_path)
-            preset_meta = PRESETS.get(fused_preset_key, PRESETS["decomb_qtgmc_or_ivtc"])
-            ab_pairs = []
-            dur_m = float(assembly_report.get("output_duration_sec", 20.0))
-            for idx_ab, frac in enumerate((0.15, 0.45, 0.75)):
-                ts_ab = max(0.5, min(dur_m - 0.5, dur_m * frac))
-                b_jpg = f"restore_fused_before_{idx_ab}.jpg"
-                a_jpg = f"restore_fused_after_{idx_ab}.jpg"
-                _extract_frame(versions[0]["path"], ts_ab, frames_dir / b_jpg)
-                _extract_frame(str(master_mp4), ts_ab, frames_dir / a_jpg)
-                if (frames_dir / b_jpg).exists() and (frames_dir / a_jpg).exists():
-                    ab_pairs.append({"timestamp_sec": round(ts_ab, 2), "before_img": b_jpg, "after_img": a_jpg})
-            fused_rep = {
-                "input_path": versions[0]["path"],
-                "output_path": str(master_mp4),
-                "vapoursynth_p40_script": str(vpy_path),
-                "preset_key": fused_preset_key,
-                "preset_name": f"{preset_meta['name']} (Fused Single-Pass GPU)",
-                "p40_chain": preset_meta["p40_vapoursynth_chain"],
-                "before": {
-                    "overall_score": round(b_data["quality"]["overall_score"], 1),
-                    "deinterlace_score": round(b_data["quality"]["deinterlace_score"], 1),
-                    "compression_score": round(b_data["quality"]["compression_score"], 1),
-                    "mean_comb_score": round(b_comb, 5),
-                    "mean_block_score": round(b_block, 5),
-                    "classification": b_data["deinterlace"]["classification"],
-                },
-                "after": {
-                    "overall_score": round(a_data["quality"]["overall_score"], 1),
-                    "deinterlace_score": round(a_data["quality"]["deinterlace_score"], 1),
-                    "compression_score": round(a_data["quality"]["compression_score"], 1),
-                    "mean_comb_score": round(a_comb, 5),
-                    "mean_block_score": round(a_block, 5),
-                    "classification": a_data["deinterlace"]["classification"],
-                },
-                "comb_reduction_pct": comb_red,
-                "block_reduction_pct": block_red,
-                "target_version": "lossless_master",
-                "ab_previews": ab_pairs,
-            }
-            db.save_artifact(group_id, "restoration_master", fused_rep, file_path=str(master_mp4))
-            db.save_artifact(group_id, "restoration", fused_rep, file_path=str(master_mp4))
-
-        # === STAGE 4b: Automated Face + Speech Lip-Sync Proof & Automatic Lossless Resync ===
-        emit("stage4_lipsync", "Running Face + Speech Lip-Sync Proof & auto-resync across cut boundaries...", 88.0)
-        db.update_group_status(group_id, "VERIFYING_SYNC", "stage4_lipsync", 88.0)
-        update_live_telemetry(
-            group_id,
-            stage="stage4_lipsync",
-            stage_label="Lip-Sync Proof (Face + Speech SyncNet v2)",
-            message=f"Verifying talking-face A/V sync on {master_mp4.name}...",
-            stage_progress_pct=0.0,
-            overall_progress_pct=88.0,
-            frames_processed=0,
-            total_frames=6,
-            fps=0.0,
-            elapsed_sec=0.0,
-            eta_sec=None,
-        )
-        r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Face + Speech Lip-Sync Proof & auto-resync across all cuts")
-        lipsync_report = verify_lipsync(
-            str(master_mp4),
-            cut_boundaries_sec=cut_boundaries,
-            threshold_ms=25.0,
-            export_clips_dir=clips_dir,
-        )
-        rec_shift = float(lipsync_report.get("recommended_audio_shift_ms") or 0.0)
-        if abs(rec_shift) >= 25.0:
-            tmp_sync = master_mp4.with_name(master_mp4.stem + "_resynced.mp4")
-            if apply_lipsync_correction(str(master_mp4), str(tmp_sync), rec_shift):
-                tmp_sync.replace(master_mp4)
-                lipsync_report = verify_lipsync(
-                    str(master_mp4),
-                    cut_boundaries_sec=cut_boundaries,
-                    threshold_ms=25.0,
-                    export_clips_dir=clips_dir,
+            if assembly_mode == "smart_cut_lossless":
+                subprocess.run(
+                    [CORE_BIN, "smartcut", "--edl", str(edl_path), "--out", str(ram_master_mp4), "--report", str(report_path)],
+                    check=True,
                 )
-                lipsync_report["auto_resync_applied_ms"] = rec_shift
-        db.save_artifact(group_id, "lipsync_proof", lipsync_report, file_path=str(master_mp4))
-        db.finish_run(r5, "completed", {
-            "overall_passed": lipsync_report["overall_passed"],
-            "mean_offset_ms": lipsync_report["mean_offset_ms"],
-            "max_abs_offset_ms": lipsync_report["max_abs_offset_ms"],
-            "auto_resync_applied_ms": lipsync_report.get("auto_resync_applied_ms", 0.0),
-            "checkpoints": lipsync_report["checkpoint_count"],
-        })
+                assembly_report = json.loads(report_path.read_text())
+            else:
+                assembly_report = execute_edl_direct_render(
+                    splice_plan["edl"], ram_master_mp4, video_filter=fused_vf, group_id=group_id
+                )
+                assembly_report["output_path"] = str(master_mp4)
+                assembly_report["staged_in_ram"] = ram_ws.in_ram
+                report_path.write_text(json.dumps(assembly_report, indent=2))
+
+            master_sample_fps = 2.0 if float(assembly_report.get("output_duration_sec", 0.0)) > 600.0 else 6.0
+            master_analysis = inspect_recording(
+                str(ram_master_mp4),
+                work_dir / "master_analysis.json",
+                sample_fps=master_sample_fps,
+                group_id=group_id,
+                stage_label="Stage 4: Verifying Assembled Master (in RAM)",
+            )
+            cut_boundaries = []
+            acc = 0.0
+            for c in assembly_report["cuts"][:-1]:
+                acc += (c["actual_end_sec"] - c["actual_start_sec"])
+                cut_boundaries.append(round(acc, 2))
+
+            master_artifact = {
+                "path": str(master_mp4),
+                "assembly_report": assembly_report,
+                "quality": master_analysis["quality"],
+                "deinterlace": master_analysis["deinterlace"],
+                "defects": master_analysis["defects"],
+                "static_bugs": master_analysis.get("static_bugs", []),
+                "cut_boundaries_sec": cut_boundaries,
+            }
+            db.save_artifact(group_id, "assembled_master", master_artifact, file_path=str(master_mp4))
+            db.finish_run(r4, "completed", {
+                "mode": assembly_mode,
+                "fused_gpu_deinterlace": fused_gpu_deinterlace,
+                "staged_in_ram": ram_ws.in_ram,
+                "master_quality": round(master_analysis["quality"]["overall_score"], 1),
+                "dropouts": master_analysis["quality"]["baked_dropout_count"],
+                "banners": master_analysis["quality"]["transient_banner_count"],
+                "static_bugs": len(master_analysis.get("static_bugs", [])),
+                "duration_sec": assembly_report["output_duration_sec"],
+            })
+
+            # If GPU deinterlacing was fused directly into Stage 4's single GPU pass, record the
+            # before-vs-after restoration metrics immediately (zero extra disk write!).
+            if fused_gpu_deinterlace:
+                b_data = versions[0]["analysis"]
+                a_data = master_analysis
+                b_comb = float(b_data["deinterlace"]["mean_comb_score"])
+                a_comb = float(a_data["deinterlace"]["mean_comb_score"])
+                b_block = float(b_data["deinterlace"]["mean_block_score"])
+                a_block = float(a_data["deinterlace"]["mean_block_score"])
+                comb_red = round(100.0 * (b_comb - a_comb) / max(b_comb, 1e-6), 1) if b_comb > 0.001 else 0.0
+                block_red = round(100.0 * (b_block - a_block) / max(b_block, 1e-6), 1) if b_block > 0.001 else 0.0
+                vpy_path = master_mp4.with_suffix(".vpy")
+                generate_p40_vapoursynth_script(versions[0]["path"], fused_preset_key, vpy_path)
+                preset_meta = PRESETS.get(fused_preset_key, PRESETS["decomb_qtgmc_or_ivtc"])
+                ab_pairs = []
+                dur_m = float(assembly_report.get("output_duration_sec", 20.0))
+                for idx_ab, frac in enumerate((0.15, 0.45, 0.75)):
+                    ts_ab = max(0.5, min(dur_m - 0.5, dur_m * frac))
+                    b_jpg = f"restore_fused_before_{idx_ab}.jpg"
+                    a_jpg = f"restore_fused_after_{idx_ab}.jpg"
+                    _extract_frame(versions[0]["path"], ts_ab, frames_dir / b_jpg)
+                    _extract_frame(str(ram_master_mp4), ts_ab, frames_dir / a_jpg)
+                    if (frames_dir / b_jpg).exists() and (frames_dir / a_jpg).exists():
+                        ab_pairs.append({"timestamp_sec": round(ts_ab, 2), "before_img": b_jpg, "after_img": a_jpg})
+                fused_rep = {
+                    "input_path": versions[0]["path"],
+                    "output_path": str(master_mp4),
+                    "vapoursynth_p40_script": str(vpy_path),
+                    "preset_key": fused_preset_key,
+                    "preset_name": f"{preset_meta['name']} (Fused Single-Pass GPU)",
+                    "p40_chain": preset_meta["p40_vapoursynth_chain"],
+                    "before": {
+                        "overall_score": round(b_data["quality"]["overall_score"], 1),
+                        "deinterlace_score": round(b_data["quality"]["deinterlace_score"], 1),
+                        "compression_score": round(b_data["quality"]["compression_score"], 1),
+                        "mean_comb_score": round(b_comb, 5),
+                        "mean_block_score": round(b_block, 5),
+                        "classification": b_data["deinterlace"]["classification"],
+                    },
+                    "after": {
+                        "overall_score": round(a_data["quality"]["overall_score"], 1),
+                        "deinterlace_score": round(a_data["quality"]["deinterlace_score"], 1),
+                        "compression_score": round(a_data["quality"]["compression_score"], 1),
+                        "mean_comb_score": round(a_comb, 5),
+                        "mean_block_score": round(a_block, 5),
+                        "classification": a_data["deinterlace"]["classification"],
+                    },
+                    "comb_reduction_pct": comb_red,
+                    "block_reduction_pct": block_red,
+                    "target_version": "lossless_master",
+                    "ab_previews": ab_pairs,
+                }
+                db.save_artifact(group_id, "restoration_master", fused_rep, file_path=str(master_mp4))
+                db.save_artifact(group_id, "restoration", fused_rep, file_path=str(master_mp4))
+
+            # === STAGE 4b: Automated Face + Speech Lip-Sync Proof & Automatic Lossless Resync (in RAM) ===
+            emit("stage4_lipsync", "Running Face + Speech Lip-Sync Proof & auto-resync in RAM...", 88.0)
+            db.update_group_status(group_id, "VERIFYING_SYNC", "stage4_lipsync", 88.0)
+            update_live_telemetry(
+                group_id,
+                stage="stage4_lipsync",
+                stage_label="Lip-Sync Proof (Face + Speech SyncNet v2)",
+                message=f"Verifying talking-face A/V sync on {master_mp4.name} (in RAM)...",
+                stage_progress_pct=0.0,
+                overall_progress_pct=88.0,
+                frames_processed=0,
+                total_frames=6,
+                fps=0.0,
+                elapsed_sec=0.0,
+                eta_sec=None,
+            )
+            r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Face + Speech Lip-Sync Proof & auto-resync across all cuts (in RAM)")
+            lipsync_report = verify_lipsync(
+                str(ram_master_mp4),
+                cut_boundaries_sec=cut_boundaries,
+                threshold_ms=25.0,
+                export_clips_dir=clips_dir,
+            )
+            rec_shift = float(lipsync_report.get("recommended_audio_shift_ms") or 0.0)
+            if abs(rec_shift) >= 25.0:
+                tmp_sync = ram_ws.path(master_mp4.stem + "_resynced.mp4")
+                if apply_lipsync_correction(str(ram_master_mp4), str(tmp_sync), rec_shift):
+                    tmp_sync.replace(ram_master_mp4)
+                    lipsync_report = verify_lipsync(
+                        str(ram_master_mp4),
+                        cut_boundaries_sec=cut_boundaries,
+                        threshold_ms=25.0,
+                        export_clips_dir=clips_dir,
+                    )
+                    lipsync_report["auto_resync_applied_ms"] = rec_shift
+            # Persist ONLY the final verified & resynced master MP4 ONCE to disk, then release RAM!
+            ram_ws.persist_final(ram_master_mp4, master_mp4)
+            lipsync_report["video_path"] = str(master_mp4)
+            db.save_artifact(group_id, "lipsync_proof", lipsync_report, file_path=str(master_mp4))
+            db.finish_run(r5, "completed", {
+                "overall_passed": lipsync_report["overall_passed"],
+                "mean_offset_ms": lipsync_report["mean_offset_ms"],
+                "max_abs_offset_ms": lipsync_report["max_abs_offset_ms"],
+                "auto_resync_applied_ms": lipsync_report.get("auto_resync_applied_ms", 0.0),
+                "checkpoints": lipsync_report["checkpoint_count"],
+                "staged_in_ram": ram_ws.in_ram,
+            })
+        finally:
+            ram_ws.cleanup()
 
         # Single-file mode: if heavy blocking (without already-fused deinterlace) still needs Stage 5,
         # run Stage 5 and re-verify lip-sync.

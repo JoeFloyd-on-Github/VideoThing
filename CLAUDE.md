@@ -57,6 +57,7 @@ This project runs locally on **Ubuntu 26.04 LTS (Resolute)** with **2× NVIDIA T
    - **Native `720p60` (including `720p60 → 1080i60 → 1080p` round-tripped broadcasts):** Identify as **60 Hz (`59.94p`)** sources and restore full `59.94p` progressive output, eliminating interline twitter, bob aliasing, and baked combing without crushing motion to `29.97p`.
    - **Native `1080i` (`59.94` fields/sec true interlaced video):** Per EBU Tech 3285/R 103, SMPTE, and QTGMC archival consensus, native `1080i` is a **60 Hz (`59.94` instants/sec)** source — deinterlace at **double-rate (`1080p59.94`)** via motion-compensated field reconstruction to preserve all 59.94 real camera instants (never drop half the temporal resolution to `29.97p`).
    - **Native `29.97p` / `30p` (PsF):** Pass through / weave at native `29.97p` untouched.
+7. **RAM-First / Zero-Intermediate-Disk-I/O Principle:** Once video is read into RAM (System RAM `/dev/shm` / `os.memfd_create` + `mmap` or GPU VRAM), intermediate video frames, contact sheets, and Stage 4→4b→5 master files must stay strictly in RAM until the single final verified & resynced output MP4 is persisted once to disk (`ai-workers/vidclean_ai/ram_staging.py`). Only lightweight metadata (JSON/SQLite) touches disk mid-pipeline.
 
 ---
 
