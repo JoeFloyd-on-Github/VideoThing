@@ -997,28 +997,18 @@ def compare_processing_methods(group_id: str, sample_sec: float | None = None):
         raise HTTPException(status_code=400, detail="No source video in group")
     src = versions[0]
     from vidclean_ai.processing_lab import run_same_frame_processing_lab
-    analysis = dict(src.get("analysis") or {})
-    if not analysis.get("stream"):
-        # Load full stage1 analysis JSON from work_dir if present, or synthesize from version row
-        wf = Path(g["work_dir"]) / f"analysis_{src.get('version_id', 'v1')}.json"
+    analysis = {
+        "stream": src.get("stream") or (src.get("analysis") or {}).get("stream") or {},
+        "deinterlace": src.get("deinterlace") or (src.get("analysis") or {}).get("deinterlace") or {},
+        "quality": src.get("quality") or (src.get("analysis") or {}).get("quality") or {},
+    }
+    if not analysis["stream"]:
+        wf = Path(g["work_dir"]) / f"{src.get('version_id', 'v1')}_analysis.json"
         if wf.exists():
             try:
                 analysis = json.loads(wf.read_text())
             except Exception:
                 pass
-    if not analysis.get("stream"):
-        analysis["stream"] = {
-            "duration_sec": float(src.get("duration_sec") or 0.0),
-            "fps": float(src.get("fps") or 30.0),
-            "width": int(src.get("width") or 1920),
-            "height": int(src.get("height") or 1080),
-        }
-    if not analysis.get("deinterlace"):
-        analysis["deinterlace"] = {
-            "classification": src.get("deinterlace_class") or "clean_progressive",
-            "mean_comb_score": float(src.get("comb_score") or 0.0),
-            "mean_block_score": float(src.get("block_score") or 0.0),
-        }
     res = run_same_frame_processing_lab(src["path"], analysis, sample_sec=sample_sec)
     db.save_artifact(group_id, "processing_lab", res)
     return res

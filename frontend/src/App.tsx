@@ -95,6 +95,8 @@ interface FullGroup {
     width?: number;
     height?: number;
     deinterlace_class?: string;
+    stream?: { duration_sec?: number; fps?: number; width?: number; height?: number };
+    commercials?: CommercialBreak[];
     analysis?: {
       stream?: { duration_sec?: number; fps?: number; width?: number; height?: number };
       commercials?: CommercialBreak[];
@@ -235,16 +237,19 @@ export default function App() {
 
   const v0 = group?.versions?.[0];
   const durationSec =
+    v0?.stream?.duration_sec ||
     v0?.analysis?.stream?.duration_sec ||
     v0?.duration_sec ||
     group?.live_telemetry?.stream_duration_sec ||
     3600;
 
-  // Derive commercial breaks from splice_plan or version analysis
+  // Derive commercial breaks directly from v0.commercials (or splice_plan fallback)
   const commercials: CommercialBreak[] =
-    (group?.splice_plan?.commercials && group.splice_plan.commercials.length > 0
-      ? group.splice_plan.commercials
-      : v0?.analysis?.commercials) || [];
+    (v0?.commercials && v0.commercials.length > 0
+      ? v0.commercials
+      : group?.splice_plan?.commercials && group.splice_plan.commercials.length > 0
+        ? group.splice_plan.commercials
+        : v0?.analysis?.commercials) || [];
 
   useEffect(() => {
     if (commercials.length > 0) {
