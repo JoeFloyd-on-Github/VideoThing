@@ -48,7 +48,17 @@
 - [x] Implemented unbiased **3-pass jittered VLM consensus voting** in `ollama_judge.py` (`VIDCLEAN_VLM_JITTER_PASSES=3`) for difficult/uncertain commercial boundaries and defect checks (eliminating single-frame selection bias).
 - [x] Added immediate **`stage1_done` SQLite checkpointing** (`save_version_stage1`), live per-VLM-call Stage 2 FPS/ETA telemetry, top-12 severity defect VLM prioritization, async `POST /api/groups/{id}/resume`, and **Resume from Checkpoint** GUI button (so stopping during Stage 2 resumes directly at Stage 2 with zero Stage 1 recomputation).
 - [x] Fixed sidebar lip-sync badge to show neutral **`Sync Pending`** until Stage 4b runs instead of `Sync Fail`.
-- [x] Added single-file **Direct Artifact Repair** bypass option (`bypass_commercial_defect_detection`) in `AddGroupModal.tsx`, `app.py`, `pipeline.py`, and `restorer.py` — skips commercial/defect detection and goes straight to zero-copy `bwdif_cuda` → `h264_nvenc` (with live FPS/ETA) + Lip-Sync Proof (`-94.5%` combing, `±14.0 ms` lip-sync in 17.8s).
+- [x] Added single-file **Direct Artifact Repair** bypass option (`bypass_commercial_defect_detection`) in `AddGroupModal.tsx`, `app.py`, `pipeline.py`, and `restorer.py` — skips commercial/defect detection and goes straight to zero-copy `bwdif_cuda` → `h264_nvenc` (with live FPS/ETA) + Lip-Sync Proof (`-94.5%` combing, `±14.0 ms` lip-sync in 17.8s; verified on real 90-min 1080p *Jingle Around the Clock* at **274.9 fps**, raising `deinterlace_score` **5.0 → 98.3** and `overall_score` **57.0 → 84.6**).
+- [x] Fixed Direct Artifact Repair React render crash on missing `vfull.stream.avg_gop_sec` (`App.tsx`) and upgraded `restorer.py` + `pipeline.py` to stream live FPS/ETA telemetry during post-repair verification scans & Lip-Sync Proof and reuse cached Stage 1 `before` metrics when available.
+
+### Phase D — SOTA Multi-Frame GPU Restoration Research (`research/`)
+- [x] Conducted full state-of-the-art survey of open-source, academic, and broadcast-archival multi-frame video restoration techniques tailored to Dual Tesla P40 (`sm_61`, 48 GB VRAM, FP32 / INT8 `dp4a`) and authored 6 engineering blueprints in `research/`:
+  - `research/README.md` (phased 4-step CUDA implementation roadmap + shared optical flow architecture)
+  - `research/01_deinterlacing_and_combing.md` (QTGMC, NNEDI3, `vs_deepdeinterlace`, custom 5-frame MC-CUDA decomber, `720p60 → 1080i60 → 1080p` round-trip handling)
+  - `research/02_judder_and_cadence_recovery.md` (Source-Authentic Frame-Rate Decision Matrix: native `23.976p` film with no HFR/soap-opera effect, `720p60` / `720p60→1080i→1080p` as 60 Hz, native `1080i` → `1080p59.94` double-rate MC deinterlace per EBU/SMPTE/QTGMC consensus, native `29.97p` PsF passthrough, NeuFlow v2 / RIFE / surgical flow warper)
+  - `research/03_compression_artifact_removal.md` (MFQE 2.0, STDF, BasicVSR++, RVRT, keyframe-anchored CUDA V-BM3D + ordered debanding)
+  - `research/04_bug_removal_and_inpainting.md` (Multi-frame inverse alpha matting, 64-frame ROI flow pixel harvester, ProPainter FP32)
+  - `research/05_cuda_sm61_gpu_pipeline_architecture.md` (Zero-copy `AV_PIX_FMT_CUDA` NVDEC → 64-frame VRAM ring buffer → NVENC architecture & 48 GB VRAM budget)
 
 ---
 

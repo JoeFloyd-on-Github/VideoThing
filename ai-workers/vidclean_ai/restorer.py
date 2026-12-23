@@ -97,6 +97,8 @@ def restore_video(
     preset_key: str,
     core_binary: str = _DEFAULT_CORE_BIN,
     progress_cb: Any = None,
+    verify_progress_cb: Any = None,
+    before_analysis_data: dict[str, Any] | None = None,
     group_id: str | None = None,
 ) -> dict[str, Any]:
     """
@@ -220,12 +222,59 @@ def restore_video(
     verify_fps = "2.0" if est_frames > 18000 else "6"
     before_json = out_p.with_suffix(".before.json")
     after_json = out_p.with_suffix(".after.json")
-    subprocess.run([core_binary, "inspect", input_path, "--out", str(before_json), "--sample-fps", verify_fps], check=True)
-    subprocess.run([core_binary, "inspect", str(out_p), "--out", str(after_json), "--sample-fps", verify_fps], check=True)
 
-    b_data = json.loads(before_json.read_text())
-    a_data = json.loads(after_json.read_text())
-    before_json.unlink(missing_ok=True)
+    def _run_inspect(vpath: str, out_json: Path, phase_label: str) -> dict[str, Any]:
+        cmd_i = [core_binary, "inspect", vpath, "--out", str(out_json), "--sample-fps", verify_fps]
+        if verify_progress_cb is None:
+            subprocess.run(cmd_i, check=True)
+            return json.loads(out_json.read_text())
+        t_start = time.time()
+        proc = subprocess.Popen(cmd_i, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stderr_tail: list[str] = []
+        if proc.stderr is not None:
+            for raw in iter(proc.stderr.readline, b""):
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line.startswith("VIDCLEAN_PROGRESS "):
+                    try:
+                        p = json.loads(line[len("VIDCLEAN_PROGRESS "):])
+                        frames_done = int(p.get("frames_decoded", 0))
+                        total_f = int(p.get("total_frames", 0))
+                        cur_fps = float(p.get("fps", 0.0))
+                        pct = float(p.get("pct", 0.0))
+                        elapsed = float(p.get("elapsed_sec", max(0.001, time.time() - t_start)))
+                        eta = p.get("eta_sec")
+                        verify_progress_cb(
+                            phase_label,
+                            frames_done,
+                            total_f,
+                            cur_fps,
+                            pct,
+                            elapsed,
+                            float(eta) if eta is not None else None,
+                        )
+                    except Exception:
+                        pass
+                elif line:
+                    stderr_tail.append(line)
+                    if len(stderr_tail) > 20:
+                        stderr_tail.pop(0)
+        rc = proc.wait()
+        if rc != 0 or not out_json.exists():
+            raise RuntimeError(f"vidclean-core inspect failed (rc={rc}): {' | '.join(stderr_tail[-4:])}")
+        return json.loads(out_json.read_text())
+
+    if (
+        before_analysis_data
+        and isinstance(before_analysis_data.get("deinterlace"), dict)
+        and isinstance(before_analysis_data.get("quality"), dict)
+        and "mean_comb_score" in before_analysis_data["deinterlace"]
+    ):
+        b_data = before_analysis_data
+    else:
+        b_data = _run_inspect(input_path, before_json, "Verifying Baseline Quality (Before)")
+        before_json.unlink(missing_ok=True)
+
+    a_data = _run_inspect(str(out_p), after_json, "Verifying Repaired Quality (After)")
     after_json.unlink(missing_ok=True)
 
     b_comb = b_data["deinterlace"]["mean_comb_score"]
@@ -243,6 +292,7 @@ def restore_video(
         "preset_key": preset_key,
         "preset_name": preset["name"],
         "p40_chain": preset["p40_vapoursynth_chain"],
+        "before_stream": b_data.get("stream") if isinstance(b_data.get("stream"), dict) else None,
         "before": {
             "overall_score": round(b_data["quality"]["overall_score"], 1),
             "deinterlace_score": round(b_data["quality"]["deinterlace_score"], 1),

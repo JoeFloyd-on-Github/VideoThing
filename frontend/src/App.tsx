@@ -775,8 +775,16 @@ export default function App() {
                               {isMismatch && <span className="badge badge-err">NOT IN SET</span>}
                             </div>
                             <div className="panel-desc mono">
-                              {vfull?.stream.video_codec.toUpperCase()} {vfull?.stream.width}×{vfull?.stream.height} · GOP{' '}
-                              {vfull?.stream.avg_gop_sec.toFixed(1)}s · {vfull?.stream.bitstream_decode_errors} bitstream errs
+                              {(vfull?.stream?.video_codec || 'video').toUpperCase()}{' '}
+                              {vfull?.stream?.width && vfull?.stream?.height
+                                ? `${vfull.stream.width}×${vfull.stream.height}`
+                                : 'Direct Repair'}
+                              {typeof vfull?.stream?.avg_gop_sec === 'number'
+                                ? ` · GOP ${vfull.stream.avg_gop_sec.toFixed(1)}s`
+                                : ''}
+                              {typeof vfull?.stream?.bitstream_decode_errors === 'number'
+                                ? ` · ${vfull.stream.bitstream_decode_errors} bitstream errs`
+                                : ''}
                             </div>
                           </td>
                           <td className="mono">{vr.overall_quality.toFixed(1)}</td>

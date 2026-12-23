@@ -549,13 +549,39 @@ def run_group_pipeline(
                     stage_label=f"Direct Artifact Repair ({chosen_preset})",
                     message=f"GPU repairing {p.name} (bwdif_cuda / h264_nvenc)",
                     stage_progress_pct=pct,
-                    overall_progress_pct=15.0 + 0.65 * pct,
+                    overall_progress_pct=15.0 + 0.50 * pct,
                     frames_processed=frames_done,
                     total_frames=est_total,
                     fps=cur_fps,
                     elapsed_sec=elapsed,
                     eta_sec=eta,
                 )
+
+            def _on_verify_prog(phase_label: str, frames_done: int, est_total: int, cur_fps: float, pct: float, elapsed: float, eta: float | None) -> None:
+                _check_cancelled(group_id)
+                is_after = "After" in phase_label
+                base_overall = 76.0 if is_after else 65.0
+                update_live_telemetry(
+                    group_id,
+                    stage="stage5_verify",
+                    stage_label=phase_label,
+                    message=f"{phase_label} on {p.name}...",
+                    stage_progress_pct=pct,
+                    overall_progress_pct=base_overall + 0.11 * pct,
+                    frames_processed=frames_done,
+                    total_frames=est_total,
+                    fps=cur_fps,
+                    elapsed_sec=elapsed,
+                    eta_sec=eta,
+                )
+
+            cached_before = None
+            v1_cached_path = work_dir / "v1_analysis.json"
+            if v1_cached_path.exists():
+                try:
+                    cached_before = json.loads(v1_cached_path.read_text())
+                except Exception:
+                    cached_before = None
 
             try:
                 rep = restore_video(
@@ -564,6 +590,8 @@ def run_group_pipeline(
                     chosen_preset,
                     core_binary=CORE_BIN,
                     progress_cb=_on_restore_prog,
+                    verify_progress_cb=_on_verify_prog,
+                    before_analysis_data=cached_before,
                     group_id=group_id,
                 )
                 dur_sec = _probe_duration_sec(str(out_mp4)) or _probe_duration_sec(str(p)) or 30.0
@@ -629,8 +657,17 @@ def run_group_pipeline(
                 "recommended_preset": chosen_preset,
                 "explanation": f"Repaired with {rep['preset_name']} (-{rep['comb_reduction_pct']}% combing).",
             }
+            b_stream = rep.get("before_stream") or {}
             stub_analysis = {
-                "stream": {"duration_sec": dur_sec, "video_codec": "h264", "width": 0, "height": 0, "fps": 30.0},
+                "stream": {
+                    "duration_sec": float(b_stream.get("duration_sec") or dur_sec),
+                    "video_codec": str(b_stream.get("video_codec") or "h264"),
+                    "width": int(b_stream.get("width") or 0),
+                    "height": int(b_stream.get("height") or 0),
+                    "fps": float(b_stream.get("fps") or 30.0),
+                    "avg_gop_sec": float(b_stream.get("avg_gop_sec") or 0.0),
+                    "bitstream_decode_errors": int(b_stream.get("bitstream_decode_errors") or 0),
+                },
                 "quality": before_q,
                 "deinterlace": before_deint,
                 "static_bugs": [],
@@ -696,6 +733,19 @@ def run_group_pipeline(
             # Lip-Sync Proof on the repaired output!
             emit("stage4_lipsync", "Running automated Lip-Sync Proof across repaired video checkpoints...", 88.0)
             db.update_group_status(group_id, "VERIFYING_SYNC", "stage4_lipsync", 88.0)
+            update_live_telemetry(
+                group_id,
+                stage="stage4_lipsync",
+                stage_label="Lip-Sync Proof Verification",
+                message=f"Verifying audio/video sync checkpoints on {out_mp4.name}...",
+                stage_progress_pct=0.0,
+                overall_progress_pct=88.0,
+                frames_processed=0,
+                total_frames=6,
+                fps=0.0,
+                elapsed_sec=0.0,
+                eta_sec=None,
+            )
             r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Lip-Sync Proof on repaired video")
             lipsync_report = verify_lipsync(
                 str(out_mp4),
@@ -1114,18 +1164,59 @@ def run_stage5_restoration(
         src_path = state["lossless_master"]["path"]
         default_preset = state["lossless_master"]["deinterlace"]["recommended_preset"]
         out_name = f"{group_id}_restored_master.mp4"
+        cached_before = state["lossless_master"]
     else:
         vobj = next(v for v in state["versions"] if v["version_id"] == target_version)
         src_path = vobj["path"]
         default_preset = vobj["deinterlace"]["recommended_preset"]
         out_name = f"{group_id}_{target_version}_restored.mp4"
+        cached_before = vobj
 
     chosen_preset = preset_key or default_preset
     out_mp4 = work_dir / out_name
 
+    def _on_s5_prog(frames_done: int, est_total: int, cur_fps: float, pct: float, elapsed: float, eta: float | None) -> None:
+        update_live_telemetry(
+            group_id,
+            stage="stage5_restore",
+            stage_label=f"Stage 5 Restoration ({chosen_preset})",
+            message=f"GPU restoring {Path(src_path).name}...",
+            stage_progress_pct=pct,
+            overall_progress_pct=90.0 + 0.06 * pct,
+            frames_processed=frames_done,
+            total_frames=est_total,
+            fps=cur_fps,
+            elapsed_sec=elapsed,
+            eta_sec=eta,
+        )
+
+    def _on_s5_verify(phase_label: str, frames_done: int, est_total: int, cur_fps: float, pct: float, elapsed: float, eta: float | None) -> None:
+        update_live_telemetry(
+            group_id,
+            stage="stage5_verify",
+            stage_label=phase_label,
+            message=f"{phase_label} on {out_mp4.name}...",
+            stage_progress_pct=pct,
+            overall_progress_pct=96.0 + 0.04 * pct,
+            frames_processed=frames_done,
+            total_frames=est_total,
+            fps=cur_fps,
+            elapsed_sec=elapsed,
+            eta_sec=eta,
+        )
+
     run_id = db.start_run(group_id, "stage5_restore", target_version, f"Stage 5 Restoration ({chosen_preset}) on {target_version}")
     try:
-        rep = restore_video(src_path, str(out_mp4), chosen_preset, core_binary=CORE_BIN)
+        rep = restore_video(
+            src_path,
+            str(out_mp4),
+            chosen_preset,
+            core_binary=CORE_BIN,
+            progress_cb=_on_s5_prog,
+            verify_progress_cb=_on_s5_verify,
+            before_analysis_data=cached_before,
+            group_id=group_id,
+        )
 
         ab_pairs = []
         for idx, ts in enumerate([4.0, 10.0, 18.0]):
@@ -1154,6 +1245,8 @@ def run_stage5_restoration(
     except Exception as exc:
         db.finish_run(run_id, "failed", error_text=str(exc))
         raise
+    finally:
+        clear_live_telemetry(group_id)
 
 
 def _extract_frame(video_path: str, ts_sec: float, out_jpg: Path) -> None:

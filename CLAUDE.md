@@ -52,6 +52,11 @@ This project runs locally on **Ubuntu 26.04 LTS (Resolute)** with **2× NVIDIA T
 3. **Single-File Mode Scope:** When only 1 file is provided, multi-version alignment and cross-version rescue splicing are skipped; processing is limited to **commercial detection & removal**, **lip-sync verification**, **compression artifact removal**, and **interlacing artifact removal**. Users can also check **Bypass commercial & defect detection** (`bypass_commercial_defect_detection=True`) to proceed directly to GPU interlacing/compression artifact repair + Lip-Sync Proof.
 4. **Per-Group Process Cancellation & Stage-Level Resume:** Any running scan/AI/render process started for a group can be stopped on demand via `POST /api/groups/{group_id}/cancel` and the GUI **Stop Processing** button. Stage 1 checkpoints immediately (`stage1_done`) so stopping during Stage 2 allows resuming directly at Stage 2 via **Resume from Checkpoint** without recomputing Stage 1.
 5. **Unbiased Multi-Pass VLM Consensus:** Difficult or low-confidence VLM calls in `ollama_judge.py` automatically run 3 passes (`VIDCLEAN_VLM_JITTER_PASSES=3`) with pseudo-random uniform frame-offset jitter and consensus voting.
+6. **Source-Authentic Cadence & Frame-Rate Preservation (Preserve Original Look):**
+   - **Film (`23.976p` / `24p`, including 3:2 telecine in `1080i`/`1080p` or 3:2 frame-repeated `720p60`):** Strictly preserve native film cadence (`23.976p`/`24p`, or `25p` for PAL film). **Never** interpolate film to HFR/60fps ("soap opera effect"); only remove combing, tearing, field-blending, 3:2 duplicates, and genuinely dropped frames.
+   - **Native `720p60` (including `720p60 → 1080i60 → 1080p` round-tripped broadcasts):** Identify as **60 Hz (`59.94p`)** sources and restore full `59.94p` progressive output, eliminating interline twitter, bob aliasing, and baked combing without crushing motion to `29.97p`.
+   - **Native `1080i` (`59.94` fields/sec true interlaced video):** Per EBU Tech 3285/R 103, SMPTE, and QTGMC archival consensus, native `1080i` is a **60 Hz (`59.94` instants/sec)** source — deinterlace at **double-rate (`1080p59.94`)** via motion-compensated field reconstruction to preserve all 59.94 real camera instants (never drop half the temporal resolution to `29.97p`).
+   - **Native `29.97p` / `30p` (PsF):** Pass through / weave at native `29.97p` untouched.
 
 ---
 
