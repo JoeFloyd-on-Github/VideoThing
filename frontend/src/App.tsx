@@ -8,12 +8,14 @@ import {
   Layers,
   Lock,
   Play,
+  Plus,
   RefreshCw,
   ShieldCheck,
   Sliders,
   Sparkles,
   XCircle,
 } from 'lucide-react';
+import AddGroupModal from './AddGroupModal';
 import type { GroupState, GroupSummary, SystemStatus } from './types';
 
 type TabKey = 'overview' | 'timeline' | 'compare' | 'lipsync' | 'audit';
@@ -42,6 +44,7 @@ export default function App() {
   const [signoffAction, setSignoffAction] = useState<'quarantine' | 'keep_all'>('quarantine');
   const [assemblyMode, setAssemblyMode] = useState<'edl_direct_render' | 'smart_cut_lossless'>('edl_direct_render');
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
+  const [showAddModal, setShowAddModal] = useState<boolean>(false);
 
   const loadAll = async (keepGroupId?: string) => {
     const [sRes, gRes] = await Promise.all([
@@ -62,7 +65,7 @@ export default function App() {
         if (!selectedDjId && det.difficult_judgments.length > 0) {
           setSelectedDjId(det.difficult_judgments[0].id);
         }
-        if (!activeClip && det.lipsync_proof.checkpoints[0]?.clip_filename) {
+        if (!activeClip && det.lipsync_proof?.checkpoints?.[0]?.clip_filename) {
           setActiveClip(det.lipsync_proof.checkpoints[0].clip_filename);
         }
       }
@@ -72,6 +75,16 @@ export default function App() {
   useEffect(() => {
     loadAll();
   }, []);
+
+  const isProcessing = !!group && ['SCANNING', 'AI_JUDGING', 'ALIGNED', 'ASSEMBLING', 'VERIFYING'].includes(group.status);
+
+  useEffect(() => {
+    if (!isProcessing || !group?.group_id) return;
+    const timer = window.setInterval(() => {
+      loadAll(group.group_id);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [isProcessing, group?.group_id]);
 
   const handleResolveJudgment = async (djId: string, decision: string, nudgeSec = 0) => {
     if (!group) return;
@@ -200,12 +213,21 @@ export default function App() {
             </div>
           </div>
 
-          <div className="sidebar-section-label">Media Groups</div>
+          <div className="sidebar-section-header">
+            <div className="sidebar-section-label" style={{ margin: 0 }}>Media Groups</div>
+            <button
+              id="add-group-btn"
+              className="btn btn-primary btn-sm"
+              onClick={() => setShowAddModal(true)}
+            >
+              <Plus size={13} /> Add Group
+            </button>
+          </div>
           {groups.map((g) => (
             <button
               key={g.group_id}
               id={`group-btn-${g.group_id}`}
-              className="group-item"
+              className={`group-item ${g.group_id === activeId ? 'active' : ''}`}
               onClick={() => loadAll(g.group_id)}
             >
               <div className="group-item-title">{g.title}</div>
@@ -268,7 +290,7 @@ export default function App() {
             <h1>{group?.title || 'Loading Media Group...'}</h1>
             <div className="topbar-sub">
               Engine: <span className="mono">{group?.compute_backend || 'cpu_cpp20'}</span> · Base:{' '}
-              <span className="mono">{group?.splice_plan.base_label}</span> · Sources remain immutable until explicit Sign-Off
+              <span className="mono">{group?.splice_plan?.base_label || (isProcessing ? 'Scanning...' : '—')}</span> · Sources remain immutable until explicit Sign-Off
             </div>
           </div>
           <div className="btn-row">
@@ -292,7 +314,7 @@ export default function App() {
         </header>
 
         {/* Stage Progression Rail */}
-        {group && (
+        {group && group.lossless_master?.assembly_report && (
           <div className="stage-rail">
             <div className="stage-step done">
               <CheckCircle2 size={12} /> 1. Defect Scan
@@ -303,15 +325,15 @@ export default function App() {
             </div>
             <span className="stage-sep">→</span>
             <div className="stage-step done">
-              <CheckCircle2 size={12} /> 3. Splice ({group.splice_plan.rescue_splices.length})
+              <CheckCircle2 size={12} /> 3. Splice ({group.splice_plan?.rescue_splices?.length ?? 0})
             </div>
             <span className="stage-sep">→</span>
             <div className="stage-step done">
               <CheckCircle2 size={12} /> 4. Smart-Cut ({group.lossless_master.assembly_report.lossless_packet_pct.toFixed(1)}%)
             </div>
             <span className="stage-sep">→</span>
-            <div className={`stage-step ${group.lipsync_proof.overall_passed ? 'done' : 'attention'}`}>
-              <CheckCircle2 size={12} /> 5. Lip-Sync (±{group.lipsync_proof.max_abs_offset_ms}ms)
+            <div className={`stage-step ${group.lipsync_proof?.overall_passed ? 'done' : 'attention'}`}>
+              <CheckCircle2 size={12} /> 5. Lip-Sync (±{group.lipsync_proof?.max_abs_offset_ms ?? 0}ms)
             </div>
             <span className="stage-sep">→</span>
             <div className={`stage-step ${group.signoff.signed_off ? 'done' : 'attention'}`}>
@@ -358,7 +380,30 @@ export default function App() {
             </div>
           )}
 
-          {group && tab === 'overview' && (
+          {group && tab === 'overview' && !group.lossless_master?.assembly_report && (
+            <section className="panel" style={{ padding: 24 }}>
+              <div className="panel-title" style={{ marginBottom: 8 }}>
+                {group.status === 'FAILED' ? 'Processing Failed' : `Processing Media Group (${group.current_stage || group.status})...`}
+              </div>
+              {group.status === 'FAILED' ? (
+                <div style={{ color: 'var(--accent-crimson)' }}>{group.last_error || 'An error occurred during processing.'}</div>
+              ) : (
+                <>
+                  <div className="panel-desc" style={{ marginBottom: 12 }}>
+                    Running C++20 defect scan, local Ollama VLM adjudication, multi-version alignment, and master rendering. This view refreshes automatically.
+                  </div>
+                  <div className="meter-track" style={{ height: 10 }}>
+                    <div className="meter-fill" style={{ width: `${Math.max(5, group.progress_pct || 5)}%` }} />
+                  </div>
+                  <div className="mono" style={{ marginTop: 8, fontSize: 12 }}>
+                    Status: {group.status} · Stage: {group.current_stage || 'starting'} · {Math.round(group.progress_pct || 0)}%
+                  </div>
+                </>
+              )}
+            </section>
+          )}
+
+          {group && tab === 'overview' && group.lossless_master?.assembly_report && (
             <>
               {/* Top KPI Strip */}
               <div className="kpi-strip">
@@ -452,12 +497,16 @@ export default function App() {
                     {group.splice_plan.version_rankings.map((vr) => {
                       const vfull = group.versions.find((x) => x.version_id === vr.version_id);
                       const isBase = vr.version_id === group.splice_plan.base_version_id;
+                      const isMismatch = (group.splice_plan.mismatched_versions || []).some(
+                        (m) => m.version_id === vr.version_id
+                      );
                       return (
                         <tr key={vr.version_id}>
                           <td>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                               <strong>{vr.label}</strong>
                               {isBase && <span className="badge badge-teal">Base Source</span>}
+                              {isMismatch && <span className="badge badge-err">NOT IN SET</span>}
                             </div>
                             <div className="panel-desc mono">
                               {vfull?.stream.video_codec.toUpperCase()} {vfull?.stream.width}×{vfull?.stream.height} · GOP{' '}
@@ -1217,6 +1266,17 @@ export default function App() {
           )}
         </div>
       </main>
+      {showAddModal && (
+        <AddGroupModal
+          onClose={() => setShowAddModal(false)}
+          onCreated={(newGroupId) => {
+            setShowAddModal(false);
+            setTab('overview');
+            setBannerMsg(`Created media group "${newGroupId}". Processing in background...`);
+            loadAll(newGroupId);
+          }}
+        />
+      )}
     </div>
   );
 }

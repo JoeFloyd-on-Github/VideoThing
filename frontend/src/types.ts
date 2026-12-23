@@ -186,6 +186,14 @@ export interface GroupState {
       similarity_pct: number;
       lossless_splice_compatible: boolean;
     }>;
+    mismatched_versions?: Array<{
+      version_id: string;
+      label: string;
+      path: string;
+      similarity_pct: number;
+      mean_hamming: number;
+      reason: string;
+    }>;
     rescue_splices: Array<{
       id: string;
       show_start: number;
@@ -289,4 +297,33 @@ export interface GroupState {
     metrics: Record<string, unknown> | null;
     error_text: string | null;
   }>;
+}
+
+export interface FsBrowseResult {
+  current_path: string;
+  parent_path: string | null;
+  bookmarks: Array<{ label: string; path: string }>;
+  directories: Array<{ name: string; path: string }>;
+  files: Array<{ name: string; path: string; size_bytes: number; ext: string }>;
+}
+
+export interface SetValidationFile {
+  path: string;
+  filename: string;
+  status: 'match' | 'mismatch' | 'invalid';
+  in_set: boolean;
+  similarity_pct: number;
+  mean_hamming: number;
+  duration_sec: number;
+  resolution: string;
+  codec: string;
+  reason: string;
+}
+
+export interface SetValidationResult {
+  all_matched: boolean;
+  matched_count: number;
+  mismatched_count: number;
+  files: SetValidationFile[];
+  summary: string;
 }

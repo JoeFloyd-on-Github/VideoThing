@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import datetime
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,9 @@ from vidclean_ai.db import DEFAULT_DB_PATH, VidCleanDB
 from vidclean_ai.ollama_judge import OllamaJudge
 from vidclean_ai.pipeline import run_group_pipeline, run_stage5_restoration
 from vidclean_ai.restorer import PRESETS
+from vidclean_ai.version_aligner import validate_recording_set
+
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".ts", ".m2ts", ".mpg", ".mpeg", ".mov", ".avi", ".webm", ".wmv", ".m4v"}
 
 DATA_DIR = ROOT_DIR / "data"
 QUARANTINE_DIR = DATA_DIR / "_quarantine"
@@ -113,6 +118,157 @@ class SignOffRequest(BaseModel):
 
 class ResumeRequest(BaseModel):
     assembly_mode: str = "edl_direct_render"
+
+
+class ValidateSetRequest(BaseModel):
+    recording_paths: list[str]
+
+
+class CreateGroupRequest(BaseModel):
+    title: str = ""
+    recording_paths: list[str]
+    assembly_mode: str = "edl_direct_render"
+    allow_mismatched: bool = False
+
+
+def _slugify_group_id(title: str) -> str:
+    base = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")[:40] or "media_group"
+    existing = {g["group_id"] for g in db.list_groups()}
+    if base not in existing:
+        return base
+    ts = datetime.datetime.now().strftime("%H%M%S")
+    cand = f"{base}_{ts}"
+    idx = 1
+    while cand in existing:
+        cand = f"{base}_{ts}_{idx}"
+        idx += 1
+    return cand
+
+
+@app.get("/api/fs/browse")
+def browse_filesystem(path: str | None = None) -> dict[str, Any]:
+    """Browse local directories and video files (including /mnt/RAID2, /mnt/RAID, samples, home)."""
+    candidates = [
+        ("Samples", ROOT_DIR / "samples"),
+        ("RAID2", Path("/mnt/RAID2")),
+        ("RAID", Path("/mnt/RAID")),
+        ("Home", Path.home()),
+    ]
+    bookmarks = [{"label": lbl, "path": str(p)} for lbl, p in candidates if p.exists() and p.is_dir()]
+
+    if path:
+        target = Path(path).expanduser()
+    else:
+        target = Path(bookmarks[0]["path"]) if bookmarks else Path.home()
+
+    if not target.exists() or not target.is_dir():
+        raise HTTPException(status_code=404, detail=f"Directory not found: {target}")
+
+    dirs: list[dict[str, Any]] = []
+    files: list[dict[str, Any]] = []
+    try:
+        for entry in sorted(target.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_dir():
+                    dirs.append({"name": entry.name, "path": str(entry)})
+                elif entry.is_file() and entry.suffix.lower() in VIDEO_EXTENSIONS:
+                    files.append({
+                        "name": entry.name,
+                        "path": str(entry),
+                        "size_bytes": entry.stat().st_size,
+                        "ext": entry.suffix.lower(),
+                    })
+            except OSError:
+                continue
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=f"Permission denied: {exc}")
+
+    parent = str(target.parent) if target.parent != target else None
+    return {
+        "current_path": str(target),
+        "parent_path": parent,
+        "bookmarks": bookmarks,
+        "directories": dirs[:200],
+        "files": files[:300],
+    }
+
+
+@app.post("/api/groups/validate")
+def validate_group_files(body: ValidateSetRequest) -> dict[str, Any]:
+    """Pre-flight check verifying all selected files are readable videos belonging to the same set."""
+    paths = [p.strip() for p in body.recording_paths if p and p.strip()]
+    if not paths:
+        raise HTTPException(status_code=400, detail="Select at least one video file to validate.")
+    return validate_recording_set(paths)
+
+
+@app.post("/api/groups")
+def create_and_process_group(body: CreateGroupRequest) -> dict[str, Any]:
+    """
+    Create a new Media Group from selected local video files and kick off background processing.
+    Refuses with HTTP 422 if any file does not visually belong to the set (unless allow_mismatched=True).
+    """
+    seen: set[str] = set()
+    paths: list[str] = []
+    for raw in body.recording_paths:
+        p = raw.strip()
+        if p and p not in seen:
+            seen.add(p)
+            paths.append(p)
+    if not paths:
+        raise HTTPException(status_code=400, detail="At least one video file is required.")
+
+    validation = validate_recording_set(paths)
+    if not validation["all_matched"] and not body.allow_mismatched:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "message": validation["summary"],
+                "validation": validation,
+            },
+        )
+
+    title = body.title.strip() or Path(paths[0]).stem
+    group_id = _slugify_group_id(title)
+    work_dir = DATA_DIR / "groups" / group_id
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    judge = OllamaJudge()
+    db.upsert_group(
+        group_id=group_id,
+        title=title,
+        work_dir=str(work_dir),
+        status="SCANNING",
+        current_stage="stage1_scan",
+        progress_pct=2.0,
+        assembly_mode=body.assembly_mode,
+        ollama_online=judge.check_available(),
+        last_error=None,
+    )
+
+    def _worker() -> None:
+        try:
+            run_group_pipeline(
+                group_id=group_id,
+                title=title,
+                recording_paths=paths,
+                work_dir=work_dir,
+                assembly_mode=body.assembly_mode,
+                db=db,
+                resume=False,
+            )
+        except Exception as exc:
+            db.update_group_status(group_id, "FAILED", "failed", 0.0, last_error=str(exc))
+
+    threading.Thread(target=_worker, name=f"vidclean-{group_id}", daemon=True).start()
+    return {
+        "group_id": group_id,
+        "title": title,
+        "status": "SCANNING",
+        "validation": validation,
+    }
 
 
 @app.get("/api/system/status")
@@ -228,9 +384,15 @@ def signoff_group(group_id: str, body: SignOffRequest) -> dict[str, Any]:
 
     run_id = db.start_run(group_id, "signoff", group_id, f"User committed Sign-Off ({body.action})")
     quarantined = []
+    mismatched_vids = {
+        mv.get("version_id")
+        for mv in (g.get("splice_plan") or {}).get("mismatched_versions", [])
+    }
     if body.action == "quarantine":
         QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
         for v in g.get("versions", []):
+            if v.get("version_id") in mismatched_vids:
+                continue  # Never quarantine files flagged as not part of the set
             src = Path(v["path"])
             if src.exists():
                 dst = QUARANTINE_DIR / src.name

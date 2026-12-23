@@ -314,8 +314,20 @@ def run_group_pipeline(
         base_vid = splice_plan["base_version_id"]
 
         filtered_difficult = [dj for dj in all_difficult if dj.get("version_id") == base_vid]
-        for sp_idx, dj in enumerate(splice_plan["difficult_judgments"]):
-            sp = splice_plan["rescue_splices"][sp_idx]
+        sp_cursor = 0
+        for dj in splice_plan["difficult_judgments"]:
+            if dj.get("category") == "set_mismatch":
+                mv_obj = next((v for v in versions if v["version_id"] == dj.get("version_id")), None)
+                if mv_obj is not None:
+                    mid_t = 0.25 * float(mv_obj["analysis"]["stream"].get("duration_sec", 10.0))
+                    mv_jpg = f"{dj['id']}.jpg"
+                    _extract_frame(mv_obj["path"], mid_t, frames_dir / mv_jpg)
+                    dj["thumbnail"] = mv_jpg
+                filtered_difficult.append(dj)
+                continue
+            sp = splice_plan["rescue_splices"][sp_cursor]
+            sp_idx = sp_cursor
+            sp_cursor += 1
             mid_show = 0.5 * (sp["show_start"] + sp["show_end"])
             base_obj = next(v for v in versions if v["version_id"] == base_vid)
             donor_obj = next(v for v in versions if v["version_id"] == sp["donor_version_id"])
