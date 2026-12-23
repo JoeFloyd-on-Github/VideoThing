@@ -295,6 +295,7 @@ def create_and_process_group(body: CreateGroupRequest) -> dict[str, Any]:
                 resume=False,
                 bypass_commercial_defect_detection=body.bypass_commercial_defect_detection and len(paths) == 1,
                 restore_preset=body.restore_preset,
+                pause_before_stage4=True,
             )
         except Exception as exc:
             db.update_group_status(group_id, "FAILED", "failed", 0.0, last_error=str(exc))
@@ -439,12 +440,59 @@ def resume_group(group_id: str, body: ResumeRequest) -> dict[str, Any]:
                 assembly_mode=body.assembly_mode,
                 db=db,
                 resume=True,
+                pause_before_stage4=True,
             )
         except Exception as exc:
             db.update_group_status(group_id, "FAILED", "failed", 0.0, last_error=str(exc))
 
     threading.Thread(target=_worker, name=f"vidclean-resume-{group_id}", daemon=True).start()
     return {"group_id": group_id, "status": "SCANNING", "resumed": True}
+
+
+@app.post("/api/groups/{group_id}/build-master")
+def build_master_stage4(group_id: str, body: ResumeRequest) -> dict[str, Any]:
+    """
+    Trigger Stage 4 (Master Assembly in RAM) -> Stage 4b (Face+Speech Lip-Sync Proof & Auto-Resync)
+    ONLY after all Difficult Judgments / commercial cuts have been reviewed and approved.
+    """
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
+    pending_djs = [dj["id"] for dj in g.get("difficult_judgments", []) if dj.get("status") == "pending"]
+    if pending_djs:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{len(pending_djs)} cut(s) still pending review/approval before building the master.",
+        )
+    rec_paths = [v["path"] for v in g["versions"] if v.get("path")]
+    if not rec_paths:
+        raise HTTPException(status_code=400, detail="No source recordings registered in group")
+
+    from vidclean_ai.pipeline import _CANCEL_EVENTS, _JOB_LOCK
+    with _JOB_LOCK:
+        ev = _CANCEL_EVENTS.get(group_id)
+        if ev is not None:
+            ev.clear()
+
+    db.update_group_status(group_id, "ASSEMBLING", "stage4_assemble", 70.0, last_error=None)
+
+    def _worker() -> None:
+        try:
+            run_group_pipeline(
+                group_id=group_id,
+                title=g["title"],
+                recording_paths=rec_paths,
+                work_dir=Path(g["work_dir"]),
+                assembly_mode=body.assembly_mode,
+                db=db,
+                resume=True,
+                pause_before_stage4=False,
+            )
+        except Exception as exc:
+            db.update_group_status(group_id, "FAILED", "failed", 0.0, last_error=str(exc))
+
+    threading.Thread(target=_worker, name=f"vidclean-build-{group_id}", daemon=True).start()
+    return {"group_id": group_id, "status": "ASSEMBLING", "started": True}
 
 
 @app.post("/api/groups/{group_id}/judgments/{dj_id}")
@@ -463,7 +511,13 @@ def resolve_judgment(group_id: str, dj_id: str, body: JudgmentResolution) -> dic
     refreshed = db.load_full_group_state(group_id)
     assert refreshed is not None
     pending = sum(1 for dj in refreshed["difficult_judgments"] if dj["status"] == "pending")
-    new_status = "READY_FOR_SIGNOFF" if (pending == 0 and refreshed.get("lipsync_proof", {}).get("overall_passed")) else "NEEDS_REVIEW"
+    has_master = bool((refreshed.get("lossless_master") or {}).get("assembly_report"))
+    if not has_master:
+        new_status = "AWAITING_CUT_REVIEW"
+    elif pending == 0 and refreshed.get("lipsync_proof", {}).get("overall_passed"):
+        new_status = "READY_FOR_SIGNOFF"
+    else:
+        new_status = "NEEDS_REVIEW"
     db.update_group_status(group_id, new_status)
     return {"judgment": updated, "pending_remaining": pending, "group_status": new_status}
 

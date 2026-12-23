@@ -143,6 +143,27 @@ export default function App() {
     }
   };
 
+  const handleBuildMaster = async () => {
+    if (!group) return;
+    setBusy(`Starting Stage 4 Master Assembly (in RAM) for "${group.title}"...`);
+    setBannerMsg(null);
+    try {
+      const res = await fetch(`/api/groups/${group.group_id}/build-master`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assembly_mode: assemblyMode }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to start Stage 4 Master Assembly');
+      await loadAll(group.group_id);
+      setBannerMsg('Stage 4 Master Assembly + Lip-Sync Proof started in RAM with all approved/nudged cuts.');
+    } catch (err) {
+      setBannerMsg(`Build Master failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleDeleteGroup = async (target: { group_id: string; title: string }) => {
     setBusy(`Removing "${target.title}" and cleaning processing artifacts...`);
     setBannerMsg(null);
@@ -360,7 +381,7 @@ export default function App() {
                   )}
                   {g.lipsync_passed ? (
                     <span className="badge badge-ok">Sync OK</span>
-                  ) : ['SCANNING', 'AI_JUDGING', 'ALIGNED', 'ASSEMBLING', 'VERIFYING_SYNC', 'CANCELLED', 'FAILED'].includes(g.status) ? (
+                  ) : ['SCANNING', 'AI_JUDGING', 'ALIGNED', 'AWAITING_CUT_REVIEW', 'ASSEMBLING', 'VERIFYING_SYNC', 'CANCELLED', 'FAILED'].includes(g.status) ? (
                     <span className="badge badge-muted">Sync Pending</span>
                   ) : (
                     <span className="badge badge-err">Sync Fail</span>
@@ -441,6 +462,21 @@ export default function App() {
               <span className="badge badge-teal" style={{ padding: '6px 12px', fontSize: 12 }}>
                 <CheckCircle2 size={14} /> Ready for Sign-Off
               </span>
+            )}
+            {group?.status === 'AWAITING_CUT_REVIEW' && !isProcessing && (
+              <button
+                id="topbar-build-master-btn"
+                className="btn btn-primary"
+                onClick={handleBuildMaster}
+                disabled={pendingDjs > 0 || !!busy}
+                title={
+                  pendingDjs > 0
+                    ? `Approve or nudge the remaining ${pendingDjs} cut(s) in Timeline & Commercials first`
+                    : 'Build commercial-skipped master in RAM + run Face/Speech Lip-Sync Proof'
+                }
+              >
+                <Play size={14} /> Build Master (Stage 4)
+              </button>
             )}
             {isProcessing && (
               <button
@@ -600,13 +636,34 @@ export default function App() {
                     ? 'Processing Failed'
                     : group.status === 'CANCELLED'
                       ? 'Processing Stopped'
-                      : `Processing Media Group (${group.current_stage || group.status})...`}
+                      : group.status === 'AWAITING_CUT_REVIEW'
+                        ? pendingDjs > 0
+                          ? `Paused Before Stage 4 — ${pendingDjs} Commercial Cut(s) Need Review`
+                          : 'All Cuts Approved — Ready to Build Master (Stage 4)'
+                        : `Processing Media Group (${group.current_stage || group.status})...`}
                 </div>
+                {group.status === 'AWAITING_CUT_REVIEW' && !isProcessing && (
+                  <div className="btn-row">
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => setTab('timeline')}
+                    >
+                      <Sliders size={13} /> Review Cuts ({pendingDjs} pending)
+                    </button>
+                    <button
+                      id="overview-build-master-btn"
+                      className="btn btn-primary btn-sm"
+                      onClick={handleBuildMaster}
+                      disabled={pendingDjs > 0 || !!busy}
+                    >
+                      <Play size={13} /> Build Master (Stage 4)
+                    </button>
+                  </div>
+                )}
                 {isProcessing && (
                   <button
                     className="btn btn-danger btn-sm"
                     onClick={handleCancelGroup}
-                    disabled={!!busy}
                   >
                     <XCircle size={13} /> Stop Processing
                   </button>
@@ -621,7 +678,13 @@ export default function App() {
                   </button>
                 )}
               </div>
-              {group.status === 'FAILED' || group.status === 'CANCELLED' ? (
+              {group.status === 'AWAITING_CUT_REVIEW' ? (
+                <div className="panel-desc">
+                  {pendingDjs > 0
+                    ? `Commercial scanning & 13-step AI bisecting search finished. Master rendering (Stage 4) is paused until you review, nudge, and approve the ${pendingDjs} flagged cut(s) in the Timeline & Commercials tab.`
+                    : 'All commercial cuts are set and approved! Click "Build Master (Stage 4)" to assemble the commercial-skipped master in RAM and run Face + Speech Lip-Sync Proof & auto-resync.'}
+                </div>
+              ) : group.status === 'FAILED' || group.status === 'CANCELLED' ? (
                 <div style={{ color: group.status === 'FAILED' ? 'var(--accent-crimson)' : 'var(--accent-amber)' }}>
                   {group.last_error || (group.status === 'CANCELLED' ? 'Processing was stopped by the user.' : 'An error occurred during processing.')}
                 </div>
@@ -1000,15 +1063,30 @@ export default function App() {
                   );
                 })}
 
-                {/* Assembled Master Track */}
+                {/* Assembled / Planned Master Track */}
                 <div className="track-row" style={{ marginTop: 14, marginBottom: 0 }}>
                   <div className="track-label" style={{ color: 'var(--accent-teal)' }}>
-                    Assembled Master
+                    {group.lossless_master?.assembly_report ? 'Assembled Master' : 'Planned Master'}
                   </div>
                   <div className="track-bar">
                     {(() => {
-                      const mdur = Math.max(1, group.lossless_master.assembly_report.output_duration_sec);
-                      return group.splice_plan.edl.segments.map((seg, i) => (
+                      const edlSegs = group.splice_plan?.edl?.segments || [];
+                      const plannedDur = edlSegs.reduce(
+                        (acc, seg) => Math.max(acc, Number(seg.show_end || 0)),
+                        1
+                      );
+                      const mdur = Math.max(
+                        1,
+                        group.lossless_master?.assembly_report?.output_duration_sec || plannedDur
+                      );
+                      if (edlSegs.length === 0) {
+                        return (
+                          <div className="panel-desc" style={{ padding: '4px 10px', fontSize: 12 }}>
+                            Waiting for Stage 2/3 commercial cut plan...
+                          </div>
+                        );
+                      }
+                      return edlSegs.map((seg, i) => (
                         <div
                           key={i}
                           className={`seg-block ${seg.is_rescue_splice ? 'seg-rescue' : 'seg-show'}`}
@@ -1035,11 +1113,24 @@ export default function App() {
                       Every low-confidence boundary, network bumper, mid-GOP smart-cut, and cross-version splice is surfaced with visual proof and AI rationale.
                     </div>
                   </div>
-                  {pendingDjs > 0 && (
-                    <button id="approve-all-dj-btn" className="btn btn-primary" onClick={handleApproveAllJudgments} disabled={!!busy}>
-                      <CheckCircle2 size={14} /> Approve All Reviewed ({pendingDjs})
-                    </button>
-                  )}
+                  <div className="btn-row">
+                    {pendingDjs > 0 && (
+                      <button id="approve-all-dj-btn" className="btn btn-primary" onClick={handleApproveAllJudgments} disabled={!!busy}>
+                        <CheckCircle2 size={14} /> Approve All Reviewed ({pendingDjs})
+                      </button>
+                    )}
+                    {group.status === 'AWAITING_CUT_REVIEW' && (
+                      <button
+                        id="dj-build-master-btn"
+                        className="btn btn-success"
+                        onClick={handleBuildMaster}
+                        disabled={pendingDjs > 0 || !!busy}
+                        title={pendingDjs > 0 ? 'Approve all pending cuts first' : 'Build commercial-skipped master in RAM'}
+                      >
+                        <Play size={14} /> Build Master (Stage 4)
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="triage-grid">

@@ -467,6 +467,51 @@ def execute_edl_direct_render(
     }
 
 
+def _apply_user_nudges_to_edl(
+    splice_plan: dict[str, Any],
+    decisions: list[dict[str, Any]],
+) -> None:
+    """
+    Apply any user-nudged commercial cut timestamps from resolved Difficult Judgments directly
+    onto `splice_plan['edl']['segments']` before Stage 4 renders the commercial-skipped master.
+    """
+    segs = (splice_plan.get("edl") or {}).get("segments") or []
+    if not segs or not decisions:
+        return
+    for dj in decisions:
+        status = dj.get("status")
+        nudge = float(dj.get("user_nudge_sec") or 0.0)
+        if status != "nudged" or abs(nudge) < 1e-4:
+            continue
+        ts_orig = float(dj.get("timestamp_sec") or 0.0)
+        dj_id = str(dj.get("id") or "")
+        is_start = "_start" in dj_id
+        is_end = "_end" in dj_id
+        # Find the EDL segment boundary closest to `ts_orig`
+        best_seg = None
+        best_edge = None
+        best_dist = 2.5
+        for s in segs:
+            if not is_end:
+                d_end = abs(float(s["end_sec"]) - ts_orig)
+                if d_end < best_dist:
+                    best_dist = d_end
+                    best_seg = s
+                    best_edge = "end_sec"
+            if not is_start:
+                d_start = abs(float(s["start_sec"]) - ts_orig)
+                if d_start < best_dist:
+                    best_dist = d_start
+                    best_seg = s
+                    best_edge = "start_sec"
+        if best_seg is not None and best_edge is not None:
+            new_val = max(0.0, round(float(best_seg[best_edge]) + nudge, 3))
+            if best_edge == "end_sec" and new_val > float(best_seg["start_sec"]) + 0.5:
+                best_seg["end_sec"] = new_val
+            elif best_edge == "start_sec" and new_val < float(best_seg["end_sec"]) - 0.5:
+                best_seg["start_sec"] = new_val
+
+
 def run_group_pipeline(
     group_id: str,
     title: str,
@@ -481,6 +526,7 @@ def run_group_pipeline(
     progress_cb: Callable[[str, str, float], None] | None = None,
     bypass_commercial_defect_detection: bool = False,
     restore_preset: str = "auto",
+    pause_before_stage4: bool = False,
 ) -> dict[str, Any]:
     """
     Execute Stages 1-4 on a group of recordings with SQLite checkpointing & automatic crash resume.
@@ -1081,6 +1127,33 @@ def run_group_pipeline(
             "rescue_splices": len(splice_plan["rescue_splices"]),
             "donors": [s["donor_version_id"] for s in splice_plan["rescue_splices"]],
         })
+
+        # Check saved decisions (including any user-resolved nudges from earlier review)
+        cur_after_s3 = db.load_full_group_state(group_id)
+        saved_djs = (cur_after_s3 or {}).get("difficult_judgments", [])
+        pending_after_s3 = sum(1 for d in saved_djs if d.get("status") == "pending")
+
+        # Never waste GPU/FFmpeg time building the master while uncertain cuts still need review!
+        if pause_before_stage4 and pending_after_s3 > 0:
+            db.update_group_status(
+                group_id,
+                "AWAITING_CUT_REVIEW",
+                "stage3_review",
+                65.0,
+                base_version_id=base_vid,
+                last_error=None,
+            )
+            emit(
+                "stage3_review",
+                f"Paused before Stage 4: {pending_after_s3} cut(s) need review/approval before building the master.",
+                65.0,
+            )
+            clear_live_telemetry(group_id)
+            return db.load_full_group_state(group_id)  # type: ignore[return-value]
+
+        # Apply any user-nudged commercial cut boundaries directly onto the EDL before Stage 4 renders!
+        _apply_user_nudges_to_edl(splice_plan, saved_djs)
+        db.save_artifact(group_id, "splice_plan", splice_plan)
 
         # === STAGE 4: Master Assembly (Fused GPU-Resident Single-Pass EDL + Deinterlace when needed) ===
         fused_gpu_deinterlace = False
