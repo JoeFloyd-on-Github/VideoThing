@@ -716,6 +716,9 @@ class VidCleanDB:
         rest = self.get_artifact(group_id, "restoration")
         rest_m = self.get_artifact(group_id, "restoration_master")
         so = self.get_artifact(group_id, "signoff")
+        pl = self.get_artifact(group_id, "processing_lab")
+        pc = self.get_artifact(group_id, "processing_choice")
+        bm = self.get_artifact(group_id, "batch_mode")
 
         return {
             "group_id": g["group_id"],
@@ -724,6 +727,9 @@ class VidCleanDB:
             "current_stage": g["current_stage"],
             "progress_pct": g["progress_pct"],
             "assembly_mode": g["assembly_mode"],
+            "batch_mode": (bm["metadata"].get("mode") if bm and isinstance(bm.get("metadata"), dict) else "single"),
+            "processing_lab_done": bool(pl),
+            "processing_choice": pc["metadata"] if pc else None,
             "ollama_online": bool(g["ollama_online"]),
             "compute_backend": g["compute_backend"],
             "work_dir": g["work_dir"],

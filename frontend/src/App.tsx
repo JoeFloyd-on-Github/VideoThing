@@ -87,6 +87,9 @@ interface FullGroup {
   status: string;
   current_stage: string;
   progress_pct: number;
+  batch_mode?: string;
+  processing_lab_done?: boolean;
+  processing_choice?: { method?: string } | null;
   last_error?: string | null;
   live_telemetry?: LiveTelemetry | null;
   versions?: Array<{
@@ -385,6 +388,7 @@ export default function App() {
   const [selectedMethod, setSelectedMethod] = useState<string>('cuda_ela_decomb_deblock');
   const [activeLabMethodId, setActiveLabMethodId] = useState<string>('cuda_ela_decomb_deblock');
   const [sliderPct, setSliderPct] = useState<number>(50);
+  const [skipAbOverride, setSkipAbOverride] = useState<boolean>(false);
 
   // Live stream preview tick & fullscreen live monitor
   const [liveTick, setLiveTick] = useState<number>(0);
@@ -406,7 +410,10 @@ export default function App() {
       if (!r.ok) return;
       const list: GroupSummary[] = await r.json();
       setGroups(list);
-      if (!selectedId && list.length > 0) setSelectedId(list[0].group_id);
+      setSelectedId((prev) => {
+        if (prev && list.some((g) => g.group_id === prev)) return prev;
+        return list.length > 0 ? list[0].group_id : '';
+      });
     } catch {
       /* ignore transient poll error */
     }
@@ -419,6 +426,9 @@ export default function App() {
       if (!r.ok) return;
       const d: FullGroup = await r.json();
       setGroup(d);
+      if (d.processing_choice?.method) {
+        setSelectedMethod(d.processing_choice.method);
+      }
     } catch {
       /* ignore */
     }
@@ -433,6 +443,7 @@ export default function App() {
   useEffect(() => {
     if (!selectedId) return;
     setLabData(null);
+    setSkipAbOverride(false);
     fetchGroupDetail(selectedId);
     const t = setInterval(() => {
       fetchGroupDetail(selectedId);
@@ -559,8 +570,28 @@ export default function App() {
     await fetchGroupDetail(group.group_id);
   };
 
+  const isSingleFile = !group?.batch_mode || group.batch_mode === 'single';
+  const abCompleted = Boolean(labData || group?.processing_lab_done);
+  const abRequiredAndMissing = isSingleFile && !abCompleted && !skipAbOverride;
+
+  const continueToProcessingLab = async () => {
+    if (!group) return;
+    if (activeBreak) {
+      await saveCurrentBreak();
+    }
+    setTab('processing');
+    if (!labData && !labLoading) {
+      await runProcessingLab();
+    }
+  };
+
   const releaseForAutoRemaster = async () => {
     if (!group) return;
+    if (abRequiredAndMissing) {
+      setBusyMsg('A/B Processing Lab test is required for single-file mastering. Redirecting to Tab 2...');
+      setTab('processing');
+      return;
+    }
     setBusyMsg('Starting GPU VRAM Remaster & Auto Lip-Sync...');
     try {
       await fetch(`/api/groups/${group.group_id}/select-method`, {
@@ -918,13 +949,23 @@ export default function App() {
                       <button className="btn btn-ghost" onClick={addNewBreak} style={{ fontSize: 12 }}>
                         <Plus size={13} /> Add Break
                       </button>
-                      <button
-                        className="btn btn-primary"
-                        onClick={releaseForAutoRemaster}
-                        style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}
-                      >
-                        <Play size={13} /> Approve Cuts &amp; Auto-Finish ({selectedMethod})
-                      </button>
+                      {isSingleFile ? (
+                        <button
+                          className="btn btn-primary"
+                          onClick={continueToProcessingLab}
+                          style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}
+                        >
+                          <Sliders size={13} /> Continue to 2. Processing Lab (A/B) →
+                        </button>
+                      ) : (
+                        <button
+                          className="btn btn-primary"
+                          onClick={releaseForAutoRemaster}
+                          style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}
+                        >
+                          <Play size={13} /> Approve Cuts &amp; Auto-Finish ({selectedMethod})
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -1118,6 +1159,26 @@ export default function App() {
                       {labLoading ? <Loader2 size={14} className="spin" /> : <Layers size={14} />}
                       {labLoading ? 'Testing in GPU VRAM...' : 'Run Same-Frame A/B Test'}
                     </button>
+                    {abCompleted && (
+                      <button
+                        className="btn"
+                        onClick={async () => {
+                          await chooseMethod(selectedMethod);
+                          setTab('output');
+                        }}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          background: 'rgba(16,185,129,0.2)',
+                          border: '1px solid #34d399',
+                          color: '#6ee7b7',
+                          fontWeight: 700,
+                        }}
+                      >
+                        <Play size={13} /> Proceed to 3. Remaster &amp; Output →
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1249,10 +1310,52 @@ export default function App() {
                       Original {fmtTime(durationSec)} − {fmtTime(totalRemovedSec)} commercials → Expected Output <strong style={{ color: '#34d399' }}>{fmtTime(expectedRuntimeSec)}</strong> · Method: <strong style={{ color: '#38bdf8' }}>{selectedMethod}</strong>
                     </div>
                   </div>
-                  <button className="btn btn-primary" onClick={releaseForAutoRemaster} disabled={isProcessing}>
+                  <button
+                    className="btn btn-primary"
+                    onClick={releaseForAutoRemaster}
+                    disabled={isProcessing || abRequiredAndMissing}
+                    title={abRequiredAndMissing ? 'Run the A/B Processing Lab test first (required by default for single files)' : undefined}
+                  >
                     <Play size={14} /> Run GPU Remaster + Auto Lip-Sync
                   </button>
                 </div>
+
+                {abRequiredAndMissing && (
+                  <div
+                    style={{
+                      padding: '12px 16px',
+                      borderRadius: 8,
+                      background: 'rgba(245,158,11,0.12)',
+                      border: '1px solid rgba(245,158,11,0.45)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 12,
+                    }}
+                  >
+                    <div style={{ fontSize: 13, color: '#fde68a' }}>
+                      <strong>A/B Processing Test Required (Single-File Default):</strong> Run the Same-Frame A/B Test in Tab 2 to verify Original vs. Processed quality and pick a GPU method before mastering.
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                      <button
+                        className="btn btn-primary"
+                        onClick={continueToProcessingLab}
+                        style={{ fontSize: 12.5 }}
+                      >
+                        <Sliders size={13} /> Open 2. Processing Lab (A/B)
+                      </button>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#cbd5e1', cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={skipAbOverride}
+                          onChange={(e) => setSkipAbOverride(e.target.checked)}
+                        />
+                        Bypass A/B test
+                      </label>
+                    </div>
+                  </div>
+                )}
 
                 {/* Live Output File Position Monitor while mastering is active */}
                 {isProcessing && (
