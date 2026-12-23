@@ -1,0 +1,68 @@
+# Progress.md — VidClean Local Migration, AI Setup & GPU Acceleration Tracker
+
+**Last Updated:** 2026-12-22
+**Target Host:** Ubuntu 26.04 LTS · 20 CPU threads · 2× NVIDIA Tesla P40 (48 GB VRAM, Pascal `sm_61`, R580 closed driver, CUDA 12.8)
+
+---
+
+## 1. Key Requirements & Architectural Decisions
+
+| Area | Requirement / Constraint | Decision & Rationale |
+|---|---|---|
+| **CUDA 12.8 + glibc 2.43** | Ubuntu 26.04 glibc 2.43 C23 math headers collide with CUDA 12.8 `crt/math_functions.h` | Added non-invasive repo-local shim `core-cpp/cuda/compat/bits/libc-header-start.h` wired into `core-cpp/CMakeLists.txt` (zero system header edits). |
+| **Python & PyTorch on Pascal `sm_61`** | Ubuntu 26.04 ships Python 3.14; PyTorch 2.7+/cu128 dropped `sm_61` | Provision standalone **Python 3.12** via `uv` and pin **`torch==2.6.0+cu124`** (native `sm_60`/`sm_61` support, compatible with R580 + CUDA 12.8) + **VapourSynth R82**. Updated `deploy/ubuntu2604/setup_p40_vm.sh` for reproducibility. |
+| **Local VLM on Tesla P40** | Must avoid BF16/FP16 bottlenecks on GP102 and fit comfortably in VRAM | Installed Ollama (`0.40.25`) as a user systemd service with **`qwen3.5:9b` (`Q4_K_M`)** (uses INT8 `dp4a` + FP32, no BF16). Pinned **`num_ctx=8192`** (measured 629 tokens per 2×2 contact sheet; cuts VRAM from 16 GB → 5.8 GB with zero quality loss). |
+| **Set-Coherence & Partial Recordings** | Catch non-matching videos without discarding partial recordings at arbitrary timeline offsets; must work on real 90-min vs. 120-min commercial broadcasts | Built a parallel **Hybrid Audio Constellation (4 kHz PyTorch CUDA STFT + offset-histogram voting) + Sliding-Window Visual Subsequence (dHash + RGB)** validator and upgraded `align_versions` to full-timeline coarse-to-fine alignment. |
+| **Single-File Mode** | When 1 file is provided, skip multi-version splicing and focus on commercial removal, lip-sync, compression & interlacing removal | Added explicit `single_file_mode` in `version_aligner.py`, automatic Stage 5 restoration + post-restore lip-sync in `pipeline.py`, and dedicated Single-File UI in `AddGroupModal.tsx` & `App.tsx`. |
+| **GPU-Resident Pipelining** | Maximize P40 VRAM & throughput without repeated CPU↔GPU round-trips | Implemented 64-frame double-buffered GPU ring buffer (`CudaBatchPipeline`) in `core-cpp/`, zero-copy `bwdif_cuda` → `h264_nvenc` in Stage 5 (`restorer.py`), and `h264_nvenc` in Stage 4 (`pipeline.py`). |
+| **Job Control** | Must be able to stop any running process started for a group from the GUI | Added thread-safe subprocess registry + `POST /api/groups/{id}/cancel` + red **Stop Processing** button in the GUI topbar and in-progress card. |
+
+---
+
+## 2. Completed Achievements
+
+### Phase A — Cloud-to-Local Migration & Reproducible Environment
+- [x] Migrated repository from cloud sandbox to `/home/jfloyd/GitHub/VideoThing` and updated ground-truth sample paths (`86e1ecd`).
+- [x] Resolved Ubuntu 26.04 glibc 2.43 / CUDA 12.8 build conflict via `core-cpp/cuda/compat/bits/libc-header-start.h`.
+- [x] Built C++20 + CUDA `sm_61` `vidclean-core` and React `frontend/dist/`.
+- [x] Replaced Python 3.14 `.venv` (7.4 GB) with standalone **Python 3.12.16 + PyTorch `2.6.0+cu124` + VapourSynth R82** (5.6 GB), verified FP32 CUDA matmul on **both** Tesla P40 GPUs with zero warnings.
+- [x] Installed local **Ollama `0.40.25`** (`~/.config/systemd/user/ollama.service`), pulled `qwen3.5:9b` (`Q4_K_M`), benchmarked **308.6 tok/s prompt / 33.7 tok/s gen** at 100% GPU, and pinned `num_ctx=8192` (`eefa8b9`).
+- [x] Updated `deploy/ubuntu2604/setup_p40_vm.sh` and `deploy/ubuntu2604/README.md` so the Python 3.12 + PyTorch `cu124` + CUDA 12.8 setup is fully reproducible.
+
+### Phase B — GUI Media Group Ingestion, Set-Mismatch Detection & Single-File Mode
+- [x] Added `/api/fs/browse` (with quick bookmarks for `Samples`, `RAID2`, `RAID`, `Home`), `/api/groups/validate`, and background `POST /api/groups` (`d97a126`).
+- [x] Built centered dark-theme **Add Media Group** modal (`AddGroupModal.tsx`) with live **`Match`**, **`Partial Match`**, and red **`NOT IN SET`** badges plus one-click **`Remove Mismatched`**.
+- [x] Updated `tests/generate_samples.py` to generate both a mid-show partial recording (`Starlight_S01E01_AiringD_PartialAct2Act3.mp4`) and an unrelated show (`Unrelated_GalacticChef_S04E09.mp4`) (`af50c42`).
+- [x] Verified hybrid audio constellation matcher on real full-length broadcast movies:
+  - *Jingle Around the Clock* 2018 (90 min, 5.1 AC3) vs. 2020 (120 min, 2.0 AC3): **`21,239` landmark hits (`732.4×` SNR) across 8 aligned act offsets → `99.9%` Match**.
+  - Mixed with `Unrelated_GalacticChef_S04E09.mp4`: unrelated file cleanly caught as **`mismatch` (28.0%, 7 noise hits)**.
+- [x] Implemented **Single-File Mode** with automatic Stage 5 restoration & post-restore lip-sync proof (`-95.9%` combing, `±4.0 ms` lip-sync).
+
+### Phase C — GPU-Resident Pipelining & Per-Group Cancellation
+- [x] Rewrote `defect_kernels.cu` with warp-shuffle + shared-memory block reductions and a **64-frame double-buffered GPU ring buffer** (`CudaBatchPipeline`) with write-combined pinned host staging and 2 async CUDA streams.
+- [x] Eliminated redundant CPU pixel loops in `analyzer.cpp` and added opt-in CUVID hardware decode (`VIDCLEAN_ENABLE_NVDEC=1`); benchmarked **23.4× real-time** on 1080p @ 4.0 fps with identical quality/defect scores.
+- [x] Enabled **zero-copy `bwdif_cuda` → `h264_nvenc`** in Stage 5 (`restorer.py`) and **`h264_nvenc`** in Stage 4 (`pipeline.py`), cutting single-file end-to-end test runtime from 68.3s → 52.4s.
+- [x] Added thread-safe subprocess tracking, `POST /api/groups/{group_id}/cancel`, and the red **Stop Processing** button in the GUI.
+
+---
+
+## 3. Verified Test Suite Status
+
+| Test Suite | Status | Key Verified Metrics |
+|---|---|---|
+| `tests/test_set_validation.py` | **PASSED (2/2)** | Partial Act 2–3 kept (`94.7%`), unrelated show rejected (`HTTP 422`), single-file auto-restore (`-95.9%` combing, `±4.0 ms` lip-sync) |
+| `tests/test_db_crash_recovery.py` | **PASSED** | SQLite WAL checkpoint resume verified with live `qwen3.5:9b` Ollama VLM |
+| `tests/test_4version_1080p_benchmark.py` | **PASSED** | 1080p spliced master score `99.8`, `0` defects/BUGs, lip-sync `-12.22 ms`, decomb `-88.9%` |
+| `tests/test_end_to_end.py` | **PASSED** | Spliced master score `96.1`, lip-sync `-5.75 ms`, decomb `-93.8%` |
+| `tests/test_api_safety_gate.py` | **PASSED** | Dual Tesla P40 telemetry verified; Sign-Off Gate blocks until judgments & lip-sync pass |
+
+---
+
+## 4. Planned Next Steps / Backlog
+
+1. **Real Full-Length Movie End-to-End Run:** Process the two *Jingle Around the Clock* recordings (2018 + 2020) end-to-end with the new 64-frame batched CUDA engine + `h264_nvenc` + live `qwen3.5:9b` VLM and inspect the resulting commercial cuts, rescue splices, and lip-sync proof in the GUI.
+2. **Parallel Multi-Version Stage 1 Scanning:** Run Stage 1 `vidclean-core inspect` concurrently on **both** Tesla P40s (GPU `#0` and GPU `#1` simultaneously via a 2-worker pool) when a group has 2+ versions.
+3. **Move Remaining Sub-Sampled Metrics to GPU:** Port the 64×36 scene diff, 64-bit dHash, and 4×32×32 corner BUG accumulators into the same batched GPU pass so CPU never touches pixel buffers after decode.
+4. **Heavy VLM Escalation Model (`qwen3-vl:32b`):** Optionally point `OLLAMA_MODELS=/mnt/RAID2/ollama-models` in `ollama.service` and pull `qwen3-vl:32b` (~20 GB) for low-confidence difficult-judgment escalation across the 48 GB VRAM.
+5. **One-Click Resume Button for Cancelled/Failed Groups:** Add a **Resume Processing** button right next to the Stopped/Failed banner on the Overview tab (in addition to the existing Resume button in the DB Processing Log tab).
+6. **Production Systemd Service:** Install `/etc/systemd/system/vidclean.service` once local dev iteration stabilizes.

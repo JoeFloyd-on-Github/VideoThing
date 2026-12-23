@@ -153,6 +153,9 @@ AssemblyReport execute_smartcut(const SmartCutPlan& plan, const std::string& out
 
 #ifdef VIDCLEAN_HAS_CUDA
 struct CudaFrameMetrics {
+    float luma_mean;
+    float luma_std;
+    float black_score;
     float comb_score;
     float block_score;
     float chroma_anomaly;
@@ -163,8 +166,36 @@ bool cuda_compute_frame_metrics(
     const uint8_t* u_plane, int u_stride,
     const uint8_t* v_plane, int v_stride,
     int width, int height,
-    CudaFrameMetrics& out_metrics
+    CudaFrameMetrics& out_metrics,
+    bool is_nv12 = false
 );
+
+// Double-buffered 64-frame batched GPU pipeline (overlaps CPU decode with P40 CUDA execution)
+class CudaBatchPipeline {
+public:
+    explicit CudaBatchPipeline(int batch_size = 64);
+    ~CudaBatchPipeline();
+    CudaBatchPipeline(const CudaBatchPipeline&) = delete;
+    CudaBatchPipeline& operator=(const CudaBatchPipeline&) = delete;
+
+    // Enqueue one frame (returns false if CUDA is unavailable -> caller falls back to CPU)
+    bool enqueue(
+        size_t timeline_idx,
+        const uint8_t* y_plane, int y_stride,
+        const uint8_t* u_plane, int u_stride,
+        const uint8_t* v_plane, int v_stride,
+        int width, int height,
+        bool is_nv12,
+        std::vector<FrameTelemetry>& timeline
+    );
+
+    // Flush all in-flight GPU batches and populate remaining timeline metrics
+    void flush(std::vector<FrameTelemetry>& timeline);
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
 #endif
 
 } // namespace vidclean

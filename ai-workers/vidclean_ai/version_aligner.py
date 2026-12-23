@@ -216,38 +216,72 @@ def _extract_audio_landmarks(
     if n_frames < 20:
         return {}
 
-    # Compute STFT in chunks to keep peak RAM low even on 4-hour movies
+    # Compute STFT & spectral peak detection on PyTorch CUDA FP32 (Tesla P40) when available,
+    # with transparent NumPy CPU fallback.
     b0, b1 = 30, 245  # ~234 Hz .. 1914 Hz at 4 kHz / 512 FFT
     band_edges = [0, 35, 85, 145, b1 - b0]
-    win = np.hanning(n_fft).astype(np.float32)
     peaks: list[tuple[int, int]] = []
-    chunk_frames = 16384
 
-    for f_start in range(0, n_frames, chunk_frames):
-        f_end = min(n_frames, f_start + chunk_frames)
-        cnt = f_end - f_start
-        if cnt < 6:
-            break
-        idx = np.arange(n_fft)[None, :] + (np.arange(f_start, f_end)[:, None] * hop)
-        spec = np.abs(np.fft.rfft(pcm[idx] * win, axis=1))
-        sub = np.log1p(spec[:, b0:b1] * 100.0)
-        frame_thresh = sub.mean(axis=1) + 0.50 * sub.std(axis=1)
+    used_gpu = False
+    try:
+        import torch
+        if torch.cuda.is_available():
+            dev = torch.device("cuda:0")
+            with torch.no_grad():
+                wav = torch.from_numpy(pcm).to(dev)
+                window = torch.hann_window(n_fft, device=dev, dtype=torch.float32)
+                stft = torch.stft(wav, n_fft=n_fft, hop_length=hop, window=window, center=False, return_complex=True)
+                # stft shape: (freq, time) -> transpose to (time, freq)
+                sub = torch.log1p(stft[b0:b1, :].abs().transpose(0, 1) * 100.0)
+                t_len = sub.shape[0]
+                if t_len >= 6:
+                    frame_thresh = sub.mean(dim=1) + 0.50 * sub.std(dim=1)
+                    for bi in range(4):
+                        s, e = band_edges[bi], band_edges[bi + 1]
+                        seg = sub[:, s:e]
+                        local_val, local_idx = seg.max(dim=1)
+                        is_tmax = torch.ones(t_len, dtype=torch.bool, device=dev)
+                        for d in (-2, -1, 1, 2):
+                            is_tmax &= (local_val >= torch.roll(local_val, d))
+                        is_tmax[:2] = False
+                        is_tmax[-2:] = False
+                        keep = is_tmax & (local_val > frame_thresh) & (local_val > 0.30)
+                        ts = torch.nonzero(keep, as_tuple=False).squeeze(1)
+                        fs = (local_idx[ts] + s) // 2
+                        for t_i, f_i in zip(ts.cpu().tolist(), fs.cpu().tolist()):
+                            peaks.append((t_i, f_i))
+                    used_gpu = True
+    except Exception:
+        used_gpu = False
 
-        for bi in range(4):
-            s, e = band_edges[bi], band_edges[bi + 1]
-            seg = sub[:, s:e]
-            local_idx = np.argmax(seg, axis=1)
-            local_val = seg[np.arange(cnt), local_idx]
-            is_tmax = np.ones(cnt, dtype=bool)
-            for d in (-2, -1, 1, 2):
-                is_tmax &= (local_val >= np.roll(local_val, d))
-            is_tmax[:2] = False
-            is_tmax[-2:] = False
-            keep = is_tmax & (local_val > frame_thresh) & (local_val > 0.30)
-            ts = np.nonzero(keep)[0]
-            fs = (local_idx[ts] + s) // 2  # ~108 bins (7 bits)
-            for t_rel, f_i in zip(ts.tolist(), fs.tolist()):
-                peaks.append((f_start + t_rel, f_i))
+    if not used_gpu:
+        win = np.hanning(n_fft).astype(np.float32)
+        chunk_frames = 16384
+        for f_start in range(0, n_frames, chunk_frames):
+            f_end = min(n_frames, f_start + chunk_frames)
+            cnt = f_end - f_start
+            if cnt < 6:
+                break
+            idx = np.arange(n_fft)[None, :] + (np.arange(f_start, f_end)[:, None] * hop)
+            spec = np.abs(np.fft.rfft(pcm[idx] * win, axis=1))
+            sub = np.log1p(spec[:, b0:b1] * 100.0)
+            frame_thresh = sub.mean(axis=1) + 0.50 * sub.std(axis=1)
+
+            for bi in range(4):
+                s, e = band_edges[bi], band_edges[bi + 1]
+                seg = sub[:, s:e]
+                local_idx = np.argmax(seg, axis=1)
+                local_val = seg[np.arange(cnt), local_idx]
+                is_tmax = np.ones(cnt, dtype=bool)
+                for d in (-2, -1, 1, 2):
+                    is_tmax &= (local_val >= np.roll(local_val, d))
+                is_tmax[:2] = False
+                is_tmax[-2:] = False
+                keep = is_tmax & (local_val > frame_thresh) & (local_val > 0.30)
+                ts = np.nonzero(keep)[0]
+                fs = (local_idx[ts] + s) // 2  # ~108 bins (7 bits)
+                for t_rel, f_i in zip(ts.tolist(), fs.tolist()):
+                    peaks.append((f_start + t_rel, f_i))
 
     peaks.sort()
     hashes: dict[int, list[int]] = defaultdict(list)

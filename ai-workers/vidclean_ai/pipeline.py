@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,13 +31,123 @@ from .version_aligner import plan_best_master_splice
 _REPO_ROOT = Path(os.environ.get("VIDCLEAN_ROOT", Path(__file__).resolve().parents[2]))
 CORE_BIN = str(_REPO_ROOT / "core-cpp" / "build" / "vidclean-core")
 
+_JOB_LOCK = threading.Lock()
+_CANCEL_EVENTS: dict[str, threading.Event] = {}
+_ACTIVE_PROCS: dict[str, set[subprocess.Popen[Any]]] = {}
 
-def inspect_recording(video_path: str, out_json: Path, sample_fps: float = 0.0) -> dict[str, Any]:
+
+class PipelineCancelled(RuntimeError):
+    """Raised when a user explicitly stops processing for a media group."""
+
+
+def _reset_cancel_flag(group_id: str) -> threading.Event:
+    with _JOB_LOCK:
+        ev = threading.Event()
+        _CANCEL_EVENTS[group_id] = ev
+        _ACTIVE_PROCS.setdefault(group_id, set())
+        return ev
+
+
+def is_group_cancelled(group_id: str | None) -> bool:
+    if not group_id:
+        return False
+    with _JOB_LOCK:
+        ev = _CANCEL_EVENTS.get(group_id)
+        return bool(ev and ev.is_set())
+
+
+def _check_cancelled(group_id: str | None) -> None:
+    if is_group_cancelled(group_id):
+        raise PipelineCancelled(f"Processing stopped by user for group '{group_id}'")
+
+
+def run_managed_subprocess(
+    cmd: list[str],
+    group_id: str | None = None,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a child process while registering it so cancel_group_processing() can terminate it immediately."""
+    _check_cancelled(group_id)
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if group_id:
+        with _JOB_LOCK:
+            _ACTIVE_PROCS.setdefault(group_id, set()).add(proc)
+    try:
+        out, err = proc.communicate()
+    finally:
+        if group_id:
+            with _JOB_LOCK:
+                _ACTIVE_PROCS.get(group_id, set()).discard(proc)
+    _check_cancelled(group_id)
+    if check and proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=out, stderr=err)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=out, stderr=err)
+
+
+def cancel_group_processing(group_id: str, db: VidCleanDB | None = None) -> dict[str, Any]:
+    """Immediately stop all running subprocesses and background stages for `group_id`."""
+    killed = 0
+    with _JOB_LOCK:
+        ev = _CANCEL_EVENTS.get(group_id)
+        if ev is None:
+            ev = threading.Event()
+            _CANCEL_EVENTS[group_id] = ev
+        ev.set()
+        procs = list(_ACTIVE_PROCS.get(group_id, set()))
+
+    for p in procs:
+        try:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                killed += 1
+        except Exception:
+            pass
+
+    if db is not None:
+        db.mark_interrupted_runs(group_id)
+        g = db.load_full_group_state(group_id)
+        if g and g.get("status") not in ("READY_FOR_SIGNOFF", "NEEDS_REVIEW", "SIGNED_OFF"):
+            db.update_group_status(group_id, "CANCELLED", "cancelled", g.get("progress_pct", 0.0), last_error="Stopped by user")
+
+    return {"group_id": group_id, "cancelled": True, "killed_processes": killed}
+
+
+def _probe_duration_sec(video_path: str) -> float:
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(video_path)],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+        return float(out) if out else 0.0
+    except Exception:
+        return 0.0
+
+
+def inspect_recording(
+    video_path: str,
+    out_json: Path,
+    sample_fps: float = 0.0,
+    cuda_device: int = 0,
+    group_id: str | None = None,
+) -> dict[str, Any]:
     out_json.parent.mkdir(parents=True, exist_ok=True)
+    # Smart auto-sampling for full-length movies/episodes (>5 min) when caller didn't pin sample_fps:
+    # 4.0 fps (every 0.25s) preserves full commercial, dropout, freeze, banner, BUG, and combing accuracy
+    # while running ~7.5x faster than analyzing every single frame of a 2-hour 30fps broadcast.
+    effective_fps = sample_fps
+    if effective_fps <= 0.0 and _probe_duration_sec(video_path) > 300.0:
+        effective_fps = 4.0
     cmd = [CORE_BIN, "inspect", str(video_path), "--out", str(out_json)]
-    if sample_fps > 0.0:
-        cmd.extend(["--sample-fps", str(sample_fps)])
-    subprocess.run(cmd, check=True)
+    if effective_fps > 0.0:
+        cmd.extend(["--sample-fps", str(effective_fps)])
+    env = os.environ.copy()
+    env["VIDCLEAN_CUDA_DEVICE"] = str(cuda_device)
+    run_managed_subprocess(cmd, group_id=group_id, env=env, check=True)
     return json.loads(out_json.read_text())
 
 
@@ -44,6 +155,7 @@ def execute_edl_direct_render(
     edl: dict[str, Any],
     output_path: Path,
     video_filter: str | None = None,
+    group_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Frame-accurate & sample-accurate Direct EDL -> Single-Pass Render.
@@ -121,15 +233,25 @@ def execute_edl_direct_render(
     else:
         v_map = "[vcat]"
 
-    cmd.extend([
+    nvenc_cmd = list(cmd) + [
         "-filter_complex", ";".join(filter_parts),
         "-map", v_map, "-map", "[acat]",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "18", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart",
         str(output_path),
-    ])
-    subprocess.run(cmd, check=True)
+    ]
+    nv_res = run_managed_subprocess(nvenc_cmd, group_id=group_id, check=False)
+    if nv_res.returncode != 0 or not output_path.exists() or output_path.stat().st_size == 0:
+        cpu_cmd = list(cmd) + [
+            "-filter_complex", ";".join(filter_parts),
+            "-map", v_map, "-map", "[acat]",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            "-movflags", "+faststart",
+            str(output_path),
+        ]
+        run_managed_subprocess(cpu_cmd, group_id=group_id, check=True)
 
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(output_path)],
@@ -178,8 +300,9 @@ def run_group_pipeline(
         if progress_cb:
             progress_cb(stage, msg, pct)
 
-    # Recover any leftover 'running' rows from a previous crash/kill
+    # Recover any leftover 'running' rows from a previous crash/kill and reset cancel flag
     db.mark_interrupted_runs(group_id)
+    _reset_cancel_flag(group_id)
 
     judge = OllamaJudge(host=ollama_host)
     ollama_online = judge.check_available()
@@ -237,10 +360,10 @@ def run_group_pipeline(
                     {"quality": analysis["quality"]["overall_score"], "commercials": len(comm["commercials"])},
                 )
             else:
-                emit("stage1_scan", f"Scanning {p.name} with C++20 libav pixel-domain engine...", 8.0 + idx * 12.0)
-                r1 = db.start_run(group_id, "stage1_scan", vid, f"C++20 pixel-domain & GOP scan on {p.name}")
+                emit("stage1_scan", f"Scanning {p.name} with C++20 + CUDA sm_61 batched GPU engine (GPU #{idx % 2})...", 8.0 + idx * 12.0)
+                r1 = db.start_run(group_id, "stage1_scan", vid, f"C++20 + CUDA sm_61 batched GPU scan on {p.name} (GPU #{idx % 2})")
                 try:
-                    analysis = inspect_recording(str(p), analysis_json_path, sample_fps=inspect_sample_fps)
+                    analysis = inspect_recording(str(p), analysis_json_path, sample_fps=inspect_sample_fps, cuda_device=idx % 2, group_id=group_id)
                     db.finish_run(r1, "completed", {
                         "overall_score": round(analysis["quality"]["overall_score"], 1),
                         "deinterlace": analysis["deinterlace"]["classification"],
@@ -378,7 +501,7 @@ def run_group_pipeline(
             )
             assembly_report = json.loads(report_path.read_text())
         else:
-            assembly_report = execute_edl_direct_render(splice_plan["edl"], master_mp4)
+            assembly_report = execute_edl_direct_render(splice_plan["edl"], master_mp4, group_id=group_id)
             report_path.write_text(json.dumps(assembly_report, indent=2))
 
         master_analysis = inspect_recording(str(master_mp4), work_dir / "master_analysis.json", sample_fps=6.0)
@@ -464,6 +587,10 @@ def run_group_pipeline(
 
         return db.load_full_group_state(group_id)  # type: ignore[return-value]
 
+    except PipelineCancelled:
+        db.mark_interrupted_runs(group_id)
+        db.update_group_status(group_id, "CANCELLED", "cancelled", 0.0, last_error="Stopped by user")
+        return db.load_full_group_state(group_id)  # type: ignore[return-value]
     except Exception as exc:
         db.mark_interrupted_runs(group_id)
         db.update_group_status(group_id, "FAILED", last_error=str(exc))

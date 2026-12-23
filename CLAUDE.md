@@ -1,0 +1,90 @@
+# CLAUDE.md — VidClean (VideoThing) Project Guide
+
+This file is the primary engineering reference for working on **VidClean** (`/home/jfloyd/GitHub/VideoThing`), a local AI-assisted broadcast commercial removal, multi-version rescue splicing, lip-sync verification, and 1080i/1080p restoration console.
+
+---
+
+## 1. Hardware & Local Environment Constraints (Critical)
+
+This project runs locally on **Ubuntu 26.04 LTS (Resolute)** with **2× NVIDIA Tesla P40 (Pascal GP102, `sm_61`, 24 GB VRAM each = 48 GB total)**.
+
+- **NVIDIA Driver:** Closed proprietary R580 branch (`nvidia-driver-580`, **never** `-open`, which is Turing+ only).
+- **CUDA Toolkit:** **CUDA 12.8** (`/usr/local/cuda-12.8`) with `g++-14` and `-DCMAKE_CUDA_ARCHITECTURES=61`.
+  - CUDA 13.x dropped Pascal (`sm_61`).
+  - Ubuntu 26.04 ships glibc 2.43 (C23 `cospi`/`sinpi`/`rsqrt` `noexcept(true)` declarations collide with CUDA 12.8's `crt/math_functions.h`). This is resolved non-invasively via `core-cpp/cuda/compat/bits/libc-header-start.h`, automatically included by `core-cpp/CMakeLists.txt`.
+- **Precision Mode:** Strictly **FP32 / INT8 (`dp4a`)** on GP102 — **never FP16** (1:64 throughput on Pascal) and **never BF16** (unsupported on Pascal).
+- **Python & PyTorch:** **Python 3.12** (provisioned via `uv` in `.venv`, since Ubuntu 26.04's system Python is 3.14) with **`torch==2.6.0+cu124`**, `torchvision==0.21.0+cu124`, `torchaudio==2.6.0+cu124`, and **VapourSynth R82**.
+  - PyTorch 2.7+ (`cu128`) dropped `sm_61` kernels; `2.6.0+cu124` retains native `sm_60`/`sm_61` support and runs cleanly on the R580 driver alongside CUDA 12.8.
+- **Local Ollama VLM:** Installed in user space (`~/.local/bin/ollama`, systemd user service `~/.config/systemd/user/ollama.service`) at `http://127.0.0.1:11434`.
+  - Fast VLM: **`qwen3.5:9b`** (`Q4_K_M` 4-bit K-quant — uses Pascal INT8 `dp4a` + FP32, **no BF16**; ~309 tok/s prompt, ~34 tok/s gen, 5.8 GB VRAM at `num_ctx=8192`).
+  - Context length is pinned to **`8192`** (`OLLAMA_CONTEXT_LENGTH=8192` + `VIDCLEAN_VLM_NUM_CTX=8192` in `ollama_judge.py`) — >10× headroom over the ~630-token 2×2 contact sheet requests while saving >10 GB VRAM vs. the 262k default.
+
+---
+
+## 2. Repository Architecture
+
+- `core-cpp/` — C++20 + CUDA `sm_61` engine (`vidclean-core`):
+  - `cuda/defect_kernels.cu`: 64-frame double-buffered GPU ring buffer (`CudaBatchPipeline`), pinned host staging (`cudaHostAlloc`), 2 async CUDA streams, and 3D-grid warp-shuffle + shared-memory block reduction kernels for luma/black, combing, 8×8 blocking, lower-third banner energy, and planar YUV420P / native NV12 chroma dropout detection.
+  - `src/analyzer.cpp`: Multithreaded `libavformat`/`libavcodec` GOP/keyframe & pixel-domain scanner (opt-in CUVID hardware decode via `VIDCLEAN_ENABLE_NVDEC=1`; default 20-thread CPU decode + batched CUDA `sm_61`).
+  - `src/smartcutter.cpp`: Optional zero-re-encode stream copy + boundary-only smart-cut engine.
+- `ai-workers/vidclean_ai/` — Python workers & SQLite WAL state machine:
+  - `db.py`: Single-file SQLite WAL database (`data/vidclean.db`) with crash/interruption recovery and per-version fingerprint checkpointing.
+  - `version_aligner.py`:
+    - `validate_recording_set`: Parallel hybrid **Shazam-style 4 kHz audio constellation fingerprinter** (PyTorch CUDA FP32 STFT + offset-histogram voting across arbitrary commercial breaks & 5.1/2.0 downmixes) + **sliding-window visual dHash/RGB subsequence matcher** (for short/silent clips). Preserves **partial recordings** (`partial_match`) at arbitrary timeline offsets while catching unrelated videos (`mismatch`).
+    - `align_versions` & `plan_best_master_splice`: Full-timeline coarse-to-fine subsequence aligner, anti-BUG cross-version rescue splice planner, `mismatched_versions` tracking, and explicit `single_file_mode`.
+  - `commercial_detector.py` & `ollama_judge.py`: Pre-roll/post-roll trimmer, multi-signal commercial detector, 2×2 contact-sheet Ollama VLM judge, and Difficult Judgments triage queue.
+  - `pipeline.py`: End-to-end orchestrator with `h264_nvenc` Direct EDL render (automatic `libx264` fallback), smart `4.0 fps` auto-sampling for >5 min recordings, dual-P40 GPU assignment (`VIDCLEAN_CUDA_DEVICE`), automatic Stage 5 restoration & post-restore lip-sync in single-file mode, and thread-safe per-group subprocess tracking & cancellation (`cancel_group_processing`).
+  - `restorer.py`: Zero-copy GPU-resident Stage 5 deinterlacing (`-hwaccel cuda -hwaccel_output_format cuda` → `bwdif_cuda` → `h264_nvenc`, with `libx264` fallback) + Dual-P40 FP32 VapourSynth `.vpy` generator.
+  - `lipsync_verifier.py`: Cut/splice boundary lip-sync proof (`±25 ms` limit) with playable 4.5s verification clips.
+- `backend/vidclean_api/app.py` — FastAPI backend serving the React console, `/api/fs/browse`, `/api/groups/validate`, `POST /api/groups`, `POST /api/groups/{id}/cancel`, `/resume`, `/judgments`, `/restore`, `/signoff`, and media streams.
+- `frontend/` — React + TypeScript + Vite Web Mastering Console (`App.tsx`, `AddGroupModal.tsx`, `types.ts`, `index.css`).
+- `deploy/ubuntu2604/` — Reproducible Ubuntu 26.04 + Dual Tesla P40 provisioning script (`setup_p40_vm.sh`).
+- `tests/` — Synthetic corpus generators (`generate_samples.py`, `generate_1080p_benchmark.py`) and pytest verification suites.
+
+---
+
+## 3. Core Engineering Requirements & Invariants
+
+1. **Zero-Deletion Hard Safety Gate:** Source recordings are strictly read-only and never modified or quarantined until all Difficult Judgments are resolved, Lip-Sync Proof passes (`±25 ms`), and the user explicitly checks the Sign-Off confirmation. Files flagged as `mismatched_versions` are **never** quarantined.
+2. **Set Coherence & Partial Recording Preservation:**
+   - Non-matching videos must be detected and excluded (`HTTP 422` on `POST /api/groups` unless overridden; surfaced as `NOT IN SET` in the UI).
+   - Partial recordings (e.g., DVR started late and only captured Act 2–3 at a different timeline offset) must **not** be discarded — they are classified as `partial_match` and kept as rescue donors.
+3. **Single-File Mode Scope:** When only 1 file is provided, multi-version alignment and cross-version rescue splicing are skipped; processing is limited to **commercial detection & removal**, **lip-sync verification**, **compression artifact removal**, and **interlacing artifact removal**.
+4. **Per-Group Process Cancellation:** Any running scan/AI/render process started for a group must be stoppable on demand via `POST /api/groups/{group_id}/cancel` and the GUI **Stop Processing** button.
+
+---
+
+## 4. Common Commands
+
+### Build C++20 + CUDA `sm_61` Core
+```bash
+cmake -S core-cpp -B core-cpp/build \
+  -DVIDCLEAN_ENABLE_CUDA=ON \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+  -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-14 \
+  -DCMAKE_CXX_COMPILER=/usr/bin/g++-14 \
+  -DCMAKE_CUDA_ARCHITECTURES=61
+cmake --build core-cpp/build -j"$(nproc)"
+```
+
+### Build React Frontend
+```bash
+cd frontend && npm install && npm run build
+```
+
+### Run Local Dev Server (FastAPI + Web Console)
+```bash
+VIDCLEAN_ROOT="$PWD" \
+PYTHONPATH="$PWD/backend:$PWD/ai-workers" \
+OLLAMA_HOST="http://127.0.0.1:11434" \
+CUDA_VISIBLE_DEVICES=0,1 \
+.venv/bin/uvicorn vidclean_api.app:app --host 0.0.0.0 --port 8787 --reload
+```
+
+### Generate Test Samples & Run Verification Suites
+```bash
+.venv/bin/python tests/generate_samples.py
+.venv/bin/python tests/generate_1080p_benchmark.py
+VIDCLEAN_ROOT="$PWD" PYTHONPATH="$PWD/backend:$PWD/ai-workers" \
+  .venv/bin/pytest -s -v tests/test_set_validation.py tests/test_db_crash_recovery.py tests/test_end_to_end.py tests/test_4version_1080p_benchmark.py tests/test_api_safety_gate.py
+```

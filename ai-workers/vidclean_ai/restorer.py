@@ -109,18 +109,51 @@ def restore_video(
     vpy_path = out_p.with_suffix(".vpy")
     generate_p40_vapoursynth_script(input_path, preset_key, vpy_path)
 
-    cmd = [
-        "ffmpeg", "-y", "-v", "error",
-        "-i", input_path,
-        "-vf", preset["ffmpeg_vf"],
-        "-fps_mode", "passthrough",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "copy",  # Preserve original audio bit-exact as Track 1!
-        "-movflags", "+faststart",
-        str(out_p),
-    ]
-    subprocess.run(cmd, check=True)
+    # Zero-copy GPU-resident CUDA pipeline for deinterlacing (decode -> bwdif_cuda -> h264_nvenc in VRAM),
+    # NVENC hardware encoding for CPU filter chains, with automatic libx264 fallback.
+    gpu_ok = False
+    if preset_key == "decomb_qtgmc_or_ivtc":
+        gpu_cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+            "-i", input_path,
+            "-vf", "bwdif_cuda=mode=send_frame:parity=auto:deint=all",
+            "-fps_mode", "passthrough",
+            "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "18",
+            "-c:a", "copy",
+            "-movflags", "+faststart",
+            str(out_p),
+        ]
+        res = subprocess.run(gpu_cmd, capture_output=True)
+        gpu_ok = (res.returncode == 0 and out_p.exists() and out_p.stat().st_size > 0)
+    else:
+        nvenc_cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", input_path,
+            "-vf", preset["ffmpeg_vf"],
+            "-fps_mode", "passthrough",
+            "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "18",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "copy",
+            "-movflags", "+faststart",
+            str(out_p),
+        ]
+        res = subprocess.run(nvenc_cmd, capture_output=True)
+        gpu_ok = (res.returncode == 0 and out_p.exists() and out_p.stat().st_size > 0)
+
+    if not gpu_ok:
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", input_path,
+            "-vf", preset["ffmpeg_vf"],
+            "-fps_mode", "passthrough",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "copy",  # Preserve original audio bit-exact as Track 1!
+            "-movflags", "+faststart",
+            str(out_p),
+        ]
+        subprocess.run(cmd, check=True)
 
     # Measure before vs. after metrics using vidclean-core inspect
     before_json = out_p.with_suffix(".before.json")

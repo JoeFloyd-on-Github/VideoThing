@@ -81,7 +81,24 @@ export default function App() {
     loadAll();
   }, []);
 
-  const isProcessing = !!group && ['SCANNING', 'AI_JUDGING', 'ALIGNED', 'ASSEMBLING', 'VERIFYING'].includes(group.status);
+  const isProcessing = !!group && ['SCANNING', 'AI_JUDGING', 'ALIGNED', 'ASSEMBLING', 'VERIFYING_SYNC', 'VERIFYING'].includes(group.status);
+
+  const handleCancelGroup = async () => {
+    if (!group) return;
+    setBusy(`Stopping all processes for "${group.title}"...`);
+    setBannerMsg(null);
+    try {
+      const res = await fetch(`/api/groups/${group.group_id}/cancel`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to stop processing');
+      await loadAll(group.group_id);
+      setBannerMsg(`Stopped processing for "${group.title}" (terminated ${data.killed_processes ?? 0} active process(es)).`);
+    } catch (err) {
+      setBannerMsg(`Stop failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
 
   useEffect(() => {
     if (!isProcessing || !group?.group_id) return;
@@ -313,6 +330,17 @@ export default function App() {
                 <CheckCircle2 size={14} /> Ready for Sign-Off
               </span>
             )}
+            {isProcessing && (
+              <button
+                id="stop-group-btn"
+                className="btn btn-danger"
+                onClick={handleCancelGroup}
+                disabled={!!busy}
+                title="Immediately stop all active scan/AI/render processes for this group"
+              >
+                <XCircle size={14} /> Stop Processing
+              </button>
+            )}
             <button id="refresh-btn" className="btn" onClick={() => loadAll(group?.group_id)} disabled={!!busy}>
               <RefreshCw size={14} /> Refresh
             </button>
@@ -388,15 +416,32 @@ export default function App() {
 
           {group && tab === 'overview' && !group.lossless_master?.assembly_report && (
             <section className="panel" style={{ padding: 24 }}>
-              <div className="panel-title" style={{ marginBottom: 8 }}>
-                {group.status === 'FAILED' ? 'Processing Failed' : `Processing Media Group (${group.current_stage || group.status})...`}
+              <div className="panel-header" style={{ marginBottom: 10 }}>
+                <div className="panel-title">
+                  {group.status === 'FAILED'
+                    ? 'Processing Failed'
+                    : group.status === 'CANCELLED'
+                      ? 'Processing Stopped'
+                      : `Processing Media Group (${group.current_stage || group.status})...`}
+                </div>
+                {isProcessing && (
+                  <button
+                    className="btn btn-danger btn-sm"
+                    onClick={handleCancelGroup}
+                    disabled={!!busy}
+                  >
+                    <XCircle size={13} /> Stop Processing
+                  </button>
+                )}
               </div>
-              {group.status === 'FAILED' ? (
-                <div style={{ color: 'var(--accent-crimson)' }}>{group.last_error || 'An error occurred during processing.'}</div>
+              {group.status === 'FAILED' || group.status === 'CANCELLED' ? (
+                <div style={{ color: group.status === 'FAILED' ? 'var(--accent-crimson)' : 'var(--accent-amber)' }}>
+                  {group.last_error || (group.status === 'CANCELLED' ? 'Processing was stopped by the user.' : 'An error occurred during processing.')}
+                </div>
               ) : (
                 <>
                   <div className="panel-desc" style={{ marginBottom: 12 }}>
-                    Running C++20 defect scan, local Ollama VLM adjudication, multi-version alignment, and master rendering. This view refreshes automatically.
+                    Running C++20 + CUDA sm_61 defect scan, local Ollama VLM adjudication, multi-version alignment, and master rendering. This view refreshes automatically.
                   </div>
                   <div className="meter-track" style={{ height: 10 }}>
                     <div className="meter-fill" style={{ width: `${Math.max(5, group.progress_pct || 5)}%` }} />

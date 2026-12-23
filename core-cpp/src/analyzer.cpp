@@ -80,8 +80,10 @@ void compute_frame_metrics_cpu(
     int w, int h,
     FrameTelemetry& ft,
     CornerAccum& corners,
-    std::vector<uint8_t>& prev_thumb
+    std::vector<uint8_t>& prev_thumb,
+    bool skip_heavy_loops = false
 ) {
+    if (!skip_heavy_loops) {
     // 1. Luma stats, combing, 8x8 blocking, and lower-third banner edge energy
     double luma_sum = 0.0, luma_sq = 0.0;
     int64_t luma_cnt = 0;
@@ -196,6 +198,7 @@ void compute_frame_metrics_cpu(
     ft.chroma_anomaly = (neon_ratio > 0.015 && jump_ratio > 0.002)
         ? static_cast<float>(neon_ratio * 8.0 + jump_ratio * 25.0)
         : 0.0f;
+    } // end if (!skip_heavy_loops)
 
     // 3. Static corner BUG persistence accumulation (4 corners: 16% x 14% zones downsampled to 32x32)
     int zone_w = std::max(32, static_cast<int>(w * 0.16));
@@ -301,12 +304,12 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
     AVStream* vst = fmt->streams[v_idx];
     AVCodecParameters* vpar = vst->codecpar;
     res.stream.container_format = fmt->iformat ? fmt->iformat->name : "unknown";
-    const AVCodec* vdec = avcodec_find_decoder(vpar->codec_id);
-    if (!vdec) {
+    const AVCodec* sw_vdec = avcodec_find_decoder(vpar->codec_id);
+    if (!sw_vdec) {
         avformat_close_input(&fmt);
         throw std::runtime_error("Unsupported video codec in: " + path);
     }
-    res.stream.video_codec = vdec->name ? vdec->name : "unknown";
+    res.stream.video_codec = sw_vdec->name ? sw_vdec->name : "unknown";
     const char* prof = avcodec_profile_name(vpar->codec_id, vpar->profile);
     res.stream.video_profile = prof ? prof : "unknown";
     res.stream.width = vpar->width;
@@ -330,13 +333,50 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
         res.stream.has_edit_list_offset = true;
     }
 
-    AVCodecContext* vctx = avcodec_alloc_context3(vdec);
-    avcodec_parameters_to_context(vctx, vpar);
-    vctx->thread_count = 0;
-    if (avcodec_open2(vctx, vdec, nullptr) < 0) {
-        avcodec_free_context(&vctx);
-        avformat_close_input(&fmt);
-        throw std::runtime_error("Failed to open video decoder");
+    // Optional NVIDIA NVDEC hardware decoder (*_cuvid) when VIDCLEAN_ENABLE_NVDEC=1.
+    // Default uses multithreaded CPU decode + CUDA sm_61 defect kernels (faster when sampling
+    // because unsampled frames never cross PCIe).
+    AVCodecContext* vctx = nullptr;
+#ifdef VIDCLEAN_HAS_CUDA
+    const char* cuvid_name = nullptr;
+    switch (vpar->codec_id) {
+        case AV_CODEC_ID_H264:       cuvid_name = "h264_cuvid";  break;
+        case AV_CODEC_ID_HEVC:       cuvid_name = "hevc_cuvid";  break;
+        case AV_CODEC_ID_MPEG2VIDEO: cuvid_name = "mpeg2_cuvid"; break;
+        case AV_CODEC_ID_MPEG4:      cuvid_name = "mpeg4_cuvid"; break;
+        case AV_CODEC_ID_VC1:        cuvid_name = "vc1_cuvid";   break;
+        case AV_CODEC_ID_VP9:        cuvid_name = "vp9_cuvid";   break;
+        default: break;
+    }
+    const char* enable_nvdec = std::getenv("VIDCLEAN_ENABLE_NVDEC");
+    if (cuvid_name && enable_nvdec && enable_nvdec[0] == '1') {
+        const AVCodec* hw_vdec = avcodec_find_decoder_by_name(cuvid_name);
+        if (hw_vdec) {
+            AVCodecContext* hw_ctx = avcodec_alloc_context3(hw_vdec);
+            avcodec_parameters_to_context(hw_ctx, vpar);
+            hw_ctx->pkt_timebase = vst->time_base;
+            AVDictionary* opts = nullptr;
+            const char* dev_env = std::getenv("VIDCLEAN_CUDA_DEVICE");
+            av_dict_set(&opts, "gpu", dev_env ? dev_env : "0", 0);
+            if (avcodec_open2(hw_ctx, hw_vdec, &opts) == 0) {
+                vctx = hw_ctx;
+                res.compute_backend = "cuda_sm61_nvdec";
+            } else {
+                avcodec_free_context(&hw_ctx);
+            }
+            av_dict_free(&opts);
+        }
+    }
+#endif
+    if (!vctx) {
+        vctx = avcodec_alloc_context3(sw_vdec);
+        avcodec_parameters_to_context(vctx, vpar);
+        vctx->thread_count = 0;
+        if (avcodec_open2(vctx, sw_vdec, nullptr) < 0) {
+            avcodec_free_context(&vctx);
+            avformat_close_input(&fmt);
+            throw std::runtime_error("Failed to open video decoder");
+        }
     }
 
     // Optional audio decoder for per-frame RMS dBFS
@@ -384,6 +424,9 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
     std::vector<double> gop_durations;
     double next_sample_pts = -1.0;
     double sample_step = (sample_fps > 0.0) ? (1.0 / sample_fps) : 0.0;
+#ifdef VIDCLEAN_HAS_CUDA
+    CudaBatchPipeline cuda_pipe(64);
+#endif
 
     auto process_video_frame = [&](AVFrame* f) {
         double pts_sec = ts_to_sec(f->best_effort_timestamp, vst->time_base);
@@ -394,7 +437,13 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
         if (sample_step > 0.0) next_sample_pts = pts_sec + sample_step;
 
         AVFrame* src = f;
-        if (f->format != AV_PIX_FMT_YUV420P) {
+        bool is_nv12 = (f->format == AV_PIX_FMT_NV12);
+#ifdef VIDCLEAN_HAS_CUDA
+        bool can_direct = (f->format == AV_PIX_FMT_YUV420P || is_nv12);
+#else
+        bool can_direct = (f->format == AV_PIX_FMT_YUV420P);
+#endif
+        if (!can_direct) {
             if (!sws) {
                 sws = sws_getContext(f->width, f->height, static_cast<AVPixelFormat>(f->format),
                                      f->width, f->height, AV_PIX_FMT_YUV420P,
@@ -406,6 +455,7 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
             }
             sws_scale(sws, f->data, f->linesize, 0, f->height, yuv_frame->data, yuv_frame->linesize);
             src = yuv_frame;
+            is_nv12 = false;
         }
 
         FrameTelemetry ft;
@@ -414,28 +464,28 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
         ft.is_keyframe = (f->flags & AV_FRAME_FLAG_KEY) != 0;
         ft.pict_type = av_get_picture_type_char(f->pict_type);
 
+        size_t tidx = res.timeline.size();
+        res.timeline.push_back(ft);
+
+        bool cuda_queued = false;
+#ifdef VIDCLEAN_HAS_CUDA
+        cuda_queued = cuda_pipe.enqueue(
+            tidx,
+            src->data[0], src->linesize[0],
+            src->data[1], src->linesize[1],
+            is_nv12 ? nullptr : src->data[2], is_nv12 ? 0 : src->linesize[2],
+            src->width, src->height, is_nv12,
+            res.timeline
+        );
+#endif
         compute_frame_metrics_cpu(
             src->data[0], src->linesize[0],
             src->data[1], src->linesize[1],
-            src->data[2], src->linesize[2],
+            is_nv12 ? nullptr : src->data[2], is_nv12 ? 0 : src->linesize[2],
             src->width, src->height,
-            ft, corners, prev_thumb
+            res.timeline[tidx], corners, prev_thumb,
+            cuda_queued
         );
-
-#ifdef VIDCLEAN_HAS_CUDA
-        CudaFrameMetrics cm{};
-        if (cuda_compute_frame_metrics(
-                src->data[0], src->linesize[0],
-                src->data[1], src->linesize[1],
-                src->data[2], src->linesize[2],
-                src->width, src->height, cm)) {
-            ft.comb_score = cm.comb_score;
-            ft.block_score = cm.block_score;
-            ft.chroma_anomaly = cm.chroma_anomaly;
-            ft.banner_energy = cm.banner_energy;
-        }
-#endif
-        res.timeline.push_back(ft);
     };
 
     while (av_read_frame(fmt, pkt) >= 0) {
@@ -495,6 +545,9 @@ AnalysisResult analyze_video(const std::string& path, double sample_fps) {
         process_video_frame(frame);
         av_frame_unref(frame);
     }
+#ifdef VIDCLEAN_HAS_CUDA
+    cuda_pipe.flush(res.timeline);
+#endif
 
     res.stream.total_video_frames = decoded_frames;
     res.stream.total_keyframes = keyframe_count;

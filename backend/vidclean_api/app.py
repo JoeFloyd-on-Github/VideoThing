@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT_DIR / "ai-workers"))
 
 from vidclean_ai.db import DEFAULT_DB_PATH, VidCleanDB
 from vidclean_ai.ollama_judge import OllamaJudge
-from vidclean_ai.pipeline import run_group_pipeline, run_stage5_restoration
+from vidclean_ai.pipeline import cancel_group_processing, run_group_pipeline, run_stage5_restoration
 from vidclean_ai.restorer import PRESETS
 from vidclean_ai.version_aligner import validate_recording_set
 
@@ -305,6 +305,15 @@ def get_group(group_id: str) -> dict[str, Any]:
 @app.get("/api/groups/{group_id}/runs")
 def get_group_runs(group_id: str) -> list[dict[str, Any]]:
     return db.list_runs(group_id)
+
+
+@app.post("/api/groups/{group_id}/cancel")
+def cancel_group(group_id: str) -> dict[str, Any]:
+    """Immediately stop all active worker processes started for `group_id`."""
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
+    return cancel_group_processing(group_id, db=db)
 
 
 @app.post("/api/groups/{group_id}/resume")
