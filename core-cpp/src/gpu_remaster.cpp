@@ -9,12 +9,14 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
 }
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 
 namespace vidclean {
@@ -608,18 +610,32 @@ int extract_video_bgr24_tiered(
     if (vst_idx < 0) return 0;
 
     AVStream* vst = fmt->streams[vst_idx];
+    // For single/small thumbnail requests (/live-frame, /frame-at, /frame-strip), avoid spinning up
+    // a new CUDA/CUVID hardware context every 2 seconds while a GPU scan or remaster is active on
+    // the same GPU (prevents CUVID/CUDA context contention & segfaults). Still reads 100% from the
+    // Tiered GPU VRAM / Host RAM buffer with zero disk I/O.
+    const bool use_hw_cuda = (max_frames > 16);
+    static std::mutex s_cuda_extract_mu;
+    std::unique_lock<std::mutex> cuda_lk(s_cuda_extract_mu, std::defer_lock);
+    if (use_hw_cuda) cuda_lk.lock();
+
     AVBufferRef* hw_dev_ctx = nullptr;
-    AVDictionary* hw_opts = nullptr;
-    av_dict_set(&hw_opts, "primary_ctx", "1", 0);
-    std::string dev_str = std::to_string(compute_gpu);
-    if (av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), hw_opts, 0) < 0) {
-        av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), nullptr, 0);
+    if (use_hw_cuda) {
+        AVDictionary* hw_opts = nullptr;
+        av_dict_set(&hw_opts, "primary_ctx", "1", 0);
+        std::string dev_str = std::to_string(compute_gpu);
+        if (av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), hw_opts, 0) < 0) {
+            av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), nullptr, 0);
+        }
+        av_dict_free(&hw_opts);
     }
-    av_dict_free(&hw_opts);
 
     const AVCodec* vcodec = avcodec_find_decoder(vst->codecpar->codec_id);
     AVCodecContext* vdec = avcodec_alloc_context3(vcodec);
     avcodec_parameters_to_context(vdec, vst->codecpar);
+    if (!use_hw_cuda) {
+        vdec->thread_count = 2;
+    }
     if (hw_dev_ctx) {
         vdec->hw_device_ctx = av_buffer_ref(hw_dev_ctx);
         vdec->get_format = pick_cuda_fmt;
@@ -636,8 +652,10 @@ int extract_video_bgr24_tiered(
 
     AVPacket* pkt = av_packet_alloc();
     AVFrame* fr = av_frame_alloc();
+    SwsContext* sws = nullptr;
+    int sws_w = 0, sws_h = 0, sws_fmt = -1;
     int frames_written = 0;
-    int target_n = std::min(max_frames, (int)std::floor(duration_sec * target_fps));
+    int target_n = std::min(max_frames, std::max(1, (int)std::floor(duration_sec * target_fps)));
     double step_sec = 1.0 / target_fps;
     double next_t = start_sec;
     size_t frame_bytes = (size_t)dst_w * (size_t)dst_h * 3;
@@ -653,13 +671,32 @@ int extract_video_bgr24_tiered(
                         av_packet_unref(pkt);
                         goto done_video;
                     }
+                    uint8_t* dst = out_bgr_buf + (size_t)frames_written * frame_bytes;
                     if (fr->format == AV_PIX_FMT_CUDA) {
-                        uint8_t* dst = out_bgr_buf + (size_t)frames_written * frame_bytes;
                         if (nv12_vram_to_bgr24_resize(
                                 fr->data[0], fr->linesize[0],
                                 fr->data[1], fr->linesize[1],
                                 fr->width, fr->height,
                                 dst, dst_w, dst_h, compute_gpu)) {
+                            frames_written++;
+                            next_t = start_sec + (double)frames_written * step_sec;
+                        }
+                    } else if (fr->width > 0 && fr->height > 0) {
+                        if (!sws || sws_w != fr->width || sws_h != fr->height || sws_fmt != fr->format) {
+                            if (sws) sws_freeContext(sws);
+                            sws = sws_getContext(
+                                fr->width, fr->height, (AVPixelFormat)fr->format,
+                                dst_w, dst_h, AV_PIX_FMT_BGR24,
+                                SWS_BILINEAR, nullptr, nullptr, nullptr
+                            );
+                            sws_w = fr->width;
+                            sws_h = fr->height;
+                            sws_fmt = fr->format;
+                        }
+                        if (sws) {
+                            uint8_t* dst_planes[4] = {dst, nullptr, nullptr, nullptr};
+                            int dst_strides[4] = {dst_w * 3, 0, 0, 0};
+                            sws_scale(sws, fr->data, fr->linesize, 0, fr->height, dst_planes, dst_strides);
                             frames_written++;
                             next_t = start_sec + (double)frames_written * step_sec;
                         }
@@ -671,6 +708,7 @@ int extract_video_bgr24_tiered(
     }
 
 done_video:
+    if (sws) sws_freeContext(sws);
     av_frame_free(&fr);
     av_packet_free(&pkt);
     avcodec_free_context(&vdec);
