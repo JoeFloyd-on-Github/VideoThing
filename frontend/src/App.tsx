@@ -386,9 +386,19 @@ export default function App() {
   const [activeLabMethodId, setActiveLabMethodId] = useState<string>('cuda_ela_decomb_deblock');
   const [sliderPct, setSliderPct] = useState<number>(50);
 
-  // Live stream preview tick
+  // Live stream preview tick & fullscreen live monitor
   const [liveTick, setLiveTick] = useState<number>(0);
+  const [fullscreenLive, setFullscreenLive] = useState<boolean>(false);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!fullscreenLive) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFullscreenLive(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [fullscreenLive]);
 
   const fetchGroups = async () => {
     try {
@@ -1283,6 +1293,70 @@ export default function App() {
                       </span>
                       <span>{fmtTime(telem?.output_duration_sec ?? expectedRuntimeSec)}</span>
                     </div>
+
+                    {/* Large Live GPU Stream Preview Window — Double-click for Fullscreen */}
+                    <div
+                      onDoubleClick={() => setFullscreenLive(true)}
+                      title="Double-click to view fullscreen (ESC or double-click to return)"
+                      style={{
+                        position: 'relative',
+                        width: '100%',
+                        maxWidth: 960,
+                        margin: '6px auto 0',
+                        aspectRatio: '16 / 9',
+                        borderRadius: 10,
+                        overflow: 'hidden',
+                        background: '#020617',
+                        border: '1.5px solid rgba(56,189,248,0.45)',
+                        cursor: 'zoom-in',
+                      }}
+                    >
+                      <img
+                        src={`/api/groups/${group.group_id}/live-frame?t=${liveTick}`}
+                        alt="Live Mastering Output Preview"
+                        style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
+                      />
+                      <div
+                        className="mono"
+                        style={{
+                          position: 'absolute',
+                          top: 10,
+                          right: 12,
+                          fontSize: 11,
+                          padding: '4px 9px',
+                          borderRadius: 6,
+                          background: 'rgba(2, 6, 23, 0.82)',
+                          border: '1px solid rgba(56,189,248,0.4)',
+                          color: '#7dd3fc',
+                        }}
+                      >
+                        Double-click for Fullscreen
+                      </div>
+                      <div
+                        className="mono"
+                        style={{
+                          position: 'absolute',
+                          bottom: 10,
+                          left: 12,
+                          right: 12,
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          fontSize: 12,
+                          padding: '6px 10px',
+                          borderRadius: 6,
+                          background: 'rgba(2, 6, 23, 0.84)',
+                          color: '#e2e8f0',
+                        }}
+                      >
+                        <span>
+                          Output: <strong style={{ color: '#34d399' }}>{fmtTime(telem?.output_pts_sec ?? 0)}</strong> / {fmtTime(telem?.output_duration_sec ?? expectedRuntimeSec)}
+                        </span>
+                        <span style={{ color: '#38bdf8' }}>
+                          {telem?.fps ? `${telem.fps.toFixed(1)} fps` : 'GPU VRAM'}
+                          {telem?.eta_sec != null ? ` · ETA ${fmtTime(telem.eta_sec)}` : ''}
+                        </span>
+                      </div>
+                    </div>
                   </div>
                 )}
 
@@ -1405,6 +1479,79 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* Fullscreen Live Mastering Monitor (double-click or ESC to exit) */}
+      {fullscreenLive && group && (
+        <div
+          onDoubleClick={() => setFullscreenLive(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 2000,
+            background: '#000',
+            display: 'flex',
+            flexDirection: 'column',
+            cursor: 'zoom-out',
+          }}
+        >
+          <div style={{ flex: 1, position: 'relative', overflow: 'hidden' }}>
+            <img
+              src={`/api/groups/${group.group_id}/live-frame?t=${liveTick}`}
+              alt="Fullscreen Live Mastering Preview"
+              style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
+            />
+            <div
+              className="mono"
+              style={{
+                position: 'absolute',
+                top: 16,
+                right: 20,
+                padding: '6px 12px',
+                borderRadius: 6,
+                background: 'rgba(2, 6, 23, 0.82)',
+                border: '1px solid rgba(148,163,184,0.3)',
+                color: '#cbd5e1',
+                fontSize: 12,
+              }}
+            >
+              Double-click or press ESC to return to UI
+            </div>
+          </div>
+          <div
+            style={{
+              padding: '12px 24px',
+              background: 'rgba(9, 13, 22, 0.96)',
+              borderTop: '1px solid rgba(56,189,248,0.3)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 14 }}>
+              <span>
+                {group.title} — Output:{' '}
+                <strong style={{ color: '#34d399' }}>{fmtTime(telem?.output_pts_sec ?? 0)}</strong> /{' '}
+                {fmtTime(telem?.output_duration_sec ?? expectedRuntimeSec)}
+              </span>
+              <span style={{ color: '#38bdf8' }}>
+                {telem?.fps ? `${telem.fps.toFixed(1)} fps` : 'GPU VRAM'}
+                {telem?.total_frames ? ` · ${telem.frames_processed.toLocaleString()} / ${telem.total_frames.toLocaleString()} frames` : ''}
+                {telem?.eta_sec != null ? ` · ETA ${fmtTime(telem.eta_sec)}` : ''}
+              </span>
+            </div>
+            <div style={{ height: 8, borderRadius: 4, background: '#1e293b', overflow: 'hidden' }}>
+              <div
+                style={{
+                  width: `${Math.min(100, telem?.stage_progress_pct ?? 0)}%`,
+                  height: '100%',
+                  background: 'linear-gradient(90deg, #0ea5e9, #34d399)',
+                  transition: 'width 0.4s ease',
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       <AddGroupModal
         open={addOpen}
