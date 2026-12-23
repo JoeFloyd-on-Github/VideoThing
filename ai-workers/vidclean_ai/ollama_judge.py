@@ -66,13 +66,14 @@ POINT_SCHEMA = {
 POINT_SCHEMA_FAST = {
     "type": "object",
     "properties": {
+        "clue": {"type": "string"},
         "content_type": {
             "type": "string",
             "enum": ["show", "commercial", "network_bumper", "black_transition", "uncertain"],
         },
         "confidence": {"type": "number"},
     },
-    "required": ["content_type", "confidence"],
+    "required": ["clue", "content_type", "confidence"],
 }
 
 
@@ -294,8 +295,11 @@ class OllamaJudge:
         title_hint = f" Program: '{show_title}'." if show_title else ""
         prompt = (
             f"TV broadcast 2x2 grid @ t={ts:.2f}s.{title_hint} "
-            "Classify as 'show' (main movie/TV scene), 'commercial' (product/brand ad, URL, phone, disclaimer, promo), "
-            "'network_bumper', 'black_transition', or 'uncertain'."
+            "First write a short <=10-word 'clue' noting the scene and whether a corner network watermark "
+            "(like 'Family.' or 'Hallmark') is visible. "
+            "RULE: A persistent corner network watermark (like 'Family.' or 'Hallmark') on narrative/dialogue scenes means 'show', NOT commercial. "
+            "If the corner network watermark is ABSENT (especially with a spokesperson/host, product/brand ad, URL, phone number, disclaimer, or promo), classify 'commercial'; "
+            "else 'show', 'network_bumper', 'black_transition', or 'uncertain'."
         )
         schema = POINT_SCHEMA_FAST if fast_mode else POINT_SCHEMA
         r = self._call_ollama_vision(self.fast_model, prompt, img_b64, schema)
@@ -554,21 +558,28 @@ class OllamaJudge:
                 else:
                     t_i += 1
 
-            # Confirm isolated single-probe breaks in parallel across all 4 slots
-            confirm_futs: list[tuple[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]], Any]] = []
+            # Confirm isolated single-probe breaks with 2 interior points (33% & 67%) in parallel
+            # so false positives inside the show never become fake commercial breaks!
+            confirm_futs: list[tuple[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]], list[Any]]] = []
             for pair in cand_pairs:
                 s_l, s_r, e_l, e_r = pair
                 comm_inside = [p for p in labeled if s_r["ts"] - 0.1 <= p["ts"] <= e_l["ts"] + 0.1 and p["regime"] == "commercial"]
                 if is_full_broadcast and len(comm_inside) < 2:
-                    check_t = s_r["ts"] + 22.0 if (s_r["ts"] + 22.0 < e_r["ts"] - 5.0) else max(s_l["ts"] + 5.0, s_r["ts"] - 22.0)
-                    confirm_futs.append((pair, pool.submit(_probe, check_t, "confirm_break")))
+                    t_c1 = s_r["ts"] + 20.0 if (s_r["ts"] + 20.0 < e_r["ts"] - 5.0) else max(s_l["ts"] + 5.0, s_r["ts"] - 20.0)
+                    t_c2 = max(s_l["ts"] + 5.0, s_r["ts"] - 20.0) if t_c1 > s_r["ts"] else min(e_r["ts"] - 5.0, s_r["ts"] + 20.0)
+                    confirm_futs.append((pair, [pool.submit(_probe, t_c1, "confirm_break"), pool.submit(_probe, t_c2, "confirm_break")]))
                 else:
-                    confirm_futs.append((pair, None))
+                    confirm_futs.append((pair, []))
 
-            confirmed_pairs = [
-                pair for pair, fut in confirm_futs
-                if fut is None or fut.result()["regime"] != "show"
-            ]
+            confirmed_pairs = []
+            for pair, futs in confirm_futs:
+                if not futs:
+                    confirmed_pairs.append(pair)
+                else:
+                    res_list = [f.result() for f in futs]
+                    # Keep ONLY if at least one confirmation probe is commercial and NOT both show
+                    if any(r["regime"] == "commercial" for r in res_list):
+                        confirmed_pairs.append(pair)
 
             # Refine ALL confirmed break start/end boundaries concurrently across all 4 GPU slots!
             refine_futs = [

@@ -48,6 +48,7 @@ export default function App() {
   const [tab, setTab] = useState<TabKey>('overview');
   const [selectedDjId, setSelectedDjId] = useState<string>('');
   const [nudgeOffsetSec, setNudgeOffsetSec] = useState<number>(0);
+  const [customTimeInput, setCustomTimeInput] = useState<string>('');
   const [showNudgeClip, setShowNudgeClip] = useState<boolean>(false);
   const [wipePos, setWipePos] = useState<number>(50);
   const [compareMode, setCompareMode] = useState<'splice' | 'restore'>('splice');
@@ -333,6 +334,28 @@ export default function App() {
     if (tab === 'lipsync' && !hasLipSync) setTab('overview');
   }, [group?.group_id, tab, hasScanOrCutPlan, hasMaster, hasLipSync]);
   const selectedDj = group?.difficult_judgments.find((d) => d.id === selectedDjId) || group?.difficult_judgments[0];
+
+  // Keep local nudge offset synchronized with the saved DB nudge whenever switching cuts
+  useEffect(() => {
+    if (!selectedDj) return;
+    setNudgeOffsetSec(Number((selectedDj.nudge_sec || 0).toFixed(2)));
+    setCustomTimeInput('');
+    setShowNudgeClip(false);
+  }, [selectedDj?.id, selectedDj?.nudge_sec]);
+
+  const parseTimeToSec = (raw: string): number | null => {
+    const s = raw.trim();
+    if (!s) return null;
+    if (s.includes(':')) {
+      const parts = s.split(':').map((p) => Number(p.trim()));
+      if (parts.some((n) => Number.isNaN(n) || n < 0)) return null;
+      if (parts.length === 2) return parts[0] * 60 + parts[1];
+      if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+      return null;
+    }
+    const v = Number(s);
+    return Number.isNaN(v) || v < 0 ? null : v;
+  };
   const splicePairs = group ? group.difficult_judgments.filter((d) => d.compare_thumbnail) : [];
   const restorePairs = group?.restoration?.ab_previews || [];
 
@@ -1171,20 +1194,24 @@ export default function App() {
 
                 <div className="triage-grid">
                   <div className="triage-list">
-                    {group.difficult_judgments.map((dj) => (
+                    {group.difficult_judgments.map((dj) => {
+                      const effTs = Math.max(0, dj.timestamp_sec + (dj.nudge_sec || 0));
+                      return (
                       <button
                         key={dj.id}
                         id={`dj-item-${dj.id}`}
                         className={`triage-item ${selectedDj?.id === dj.id ? 'selected' : ''}`}
                         onClick={() => {
                           setSelectedDjId(dj.id);
-                          setNudgeOffsetSec(0);
+                          setNudgeOffsetSec(Number((dj.nudge_sec || 0).toFixed(2)));
+                          setCustomTimeInput('');
                           setShowNudgeClip(false);
                         }}
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                          <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                            {fmtTime(dj.timestamp_sec)}
+                          <span className="mono" style={{ fontSize: 11, color: dj.nudge_sec ? 'var(--accent-teal)' : 'var(--text-secondary)' }}>
+                            {fmtTime(effTs)}
+                            {dj.nudge_sec ? ` (${dj.nudge_sec > 0 ? '+' : ''}${dj.nudge_sec.toFixed(1)}s)` : ''}
                           </span>
                           <span
                             className={`badge ${
@@ -1203,7 +1230,8 @@ export default function App() {
                           Confidence {(dj.confidence * 100).toFixed(0)}% · {dj.category}
                         </div>
                       </button>
-                    ))}
+                      );
+                    })}
                   </div>
 
                   {selectedDj && (
@@ -1212,7 +1240,8 @@ export default function App() {
                         <div>
                           <div className="panel-title">{selectedDj.title}</div>
                           <div className="panel-desc mono" style={{ marginTop: 3 }}>
-                            Timestamp: {fmtTime(selectedDj.timestamp_sec)} · Engine: {selectedDj.engine}
+                            Active Cut: {fmtTime(Math.max(0, selectedDj.timestamp_sec + (selectedDj.nudge_sec || 0)))}
+                            {selectedDj.nudge_sec ? ` (AI suggested ${fmtTime(selectedDj.timestamp_sec)})` : ''} · Engine: {selectedDj.engine}
                           </div>
                         </div>
                         <span className={`badge ${selectedDj.status === 'pending' ? 'badge-warn' : 'badge-ok'}`}>
@@ -1252,8 +1281,8 @@ export default function App() {
                                   {nudgeOffsetSec.toFixed(2)}s)
                                 </span>
                               </div>
-                              <div className="btn-row" style={{ gap: 4 }}>
-                                {[-5.0, -1.0, -0.5, -0.1, 0.1, 0.5, 1.0, 5.0].map((delta) => (
+                              <div className="btn-row" style={{ gap: 4, flexWrap: 'wrap' }}>
+                                {[-30.0, -5.0, -1.0, -0.5, -0.1, 0.1, 0.5, 1.0, 5.0, 30.0].map((delta) => (
                                   <button
                                     key={delta}
                                     className="btn btn-sm"
@@ -1265,14 +1294,45 @@ export default function App() {
                                     {delta > 0 ? `+${delta}s` : `${delta}s`}
                                   </button>
                                 ))}
+                                <form
+                                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 4 }}
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    const targetSec = parseTimeToSec(customTimeInput);
+                                    if (targetSec !== null) {
+                                      setNudgeOffsetSec(Number((targetSec - selectedDj.timestamp_sec).toFixed(2)));
+                                      setShowNudgeClip(false);
+                                    }
+                                  }}
+                                >
+                                  <input
+                                    type="text"
+                                    value={customTimeInput}
+                                    onChange={(e) => setCustomTimeInput(e.target.value)}
+                                    placeholder="MM:SS (e.g. 19:15)"
+                                    style={{
+                                      width: 120,
+                                      padding: '4px 8px',
+                                      fontSize: 12,
+                                      borderRadius: 6,
+                                      border: '1px solid var(--border-subtle)',
+                                      background: 'var(--bg-well)',
+                                      color: 'var(--text-primary)',
+                                    }}
+                                  />
+                                  <button type="submit" className="btn btn-sm">
+                                    Jump
+                                  </button>
+                                </form>
                                 <button
                                   className="btn btn-sm"
                                   onClick={() => {
                                     setNudgeOffsetSec(0);
+                                    setCustomTimeInput('');
                                     setShowNudgeClip(false);
                                   }}
                                 >
-                                  Reset
+                                  Reset to AI
                                 </button>
                               </div>
                             </div>
@@ -1369,14 +1429,13 @@ export default function App() {
                                     Math.abs(nudgeOffsetSec) > 0.001 ? 'nudged' : 'approved',
                                     nudgeOffsetSec
                                   );
-                                  setNudgeOffsetSec(0);
                                   setShowNudgeClip(false);
                                 }}
                                 disabled={!!busy}
                               >
                                 <CheckCircle2 size={14} />{' '}
                                 {Math.abs(nudgeOffsetSec) > 0.001
-                                  ? `Apply Cut at ${fmtTime(previewTs)} (${nudgeOffsetSec > 0 ? '+' : ''}${nudgeOffsetSec.toFixed(2)}s)`
+                                  ? `Save Cut at ${fmtTime(previewTs)} (${nudgeOffsetSec > 0 ? '+' : ''}${nudgeOffsetSec.toFixed(2)}s)`
                                   : 'Approve Cut Point'}
                               </button>
                               <button

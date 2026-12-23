@@ -686,7 +686,7 @@ def _apply_user_nudges_to_edl(
         return
     for dj in decisions:
         status = dj.get("status")
-        nudge = float(dj.get("user_nudge_sec") or 0.0)
+        nudge = float(dj.get("nudge_sec") or dj.get("user_nudge_sec") or 0.0)
         if status != "nudged" or abs(nudge) < 1e-4:
             continue
         ts_orig = float(dj.get("timestamp_sec") or 0.0)
