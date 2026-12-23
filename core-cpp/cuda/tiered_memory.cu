@@ -227,7 +227,6 @@ bool TieredMemoryBuffer::ingest_from_file(const std::string& file_path, int pref
     ingest_elapsed_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return true;
 }
-
 bool TieredMemoryBuffer::ingest_from_memory(
     const uint8_t* data,
     size_t size,
@@ -294,6 +293,100 @@ bool TieredMemoryBuffer::ingest_from_memory(
             return false;
         }
         off += (size_t)wr;
+    }
+    disk_fd_ = fd;
+    tier_ = MemoryTier::DISK_FALLBACK;
+    ingest_elapsed_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool TieredMemoryBuffer::ingest_from_chunks(
+    const std::vector<std::vector<uint8_t>>& chunks,
+    size_t total_size,
+    const std::string& label,
+    int prefer_storage_gpu
+) {
+    release();
+    if (chunks.empty() || total_size == 0) return false;
+    auto t0 = std::chrono::steady_clock::now();
+    source_path_ = label;
+    size_bytes_ = (int64_t)total_size;
+
+    // === TIER 1: GPU VRAM (64-bit size_t, zero 2 GiB cap!) ===
+    int target_gpu = pick_storage_gpu(total_size, prefer_storage_gpu);
+    if (target_gpu >= 0) {
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(target_gpu);
+        uint8_t* d_ptr = nullptr;
+        if (cudaMalloc(&d_ptr, total_size) == cudaSuccess) {
+            size_t off = 0;
+            bool ok = true;
+            for (const auto& ch : chunks) {
+                if (off >= total_size) break;
+                size_t want = std::min(ch.size(), total_size - off);
+                if (want == 0) continue;
+                if (cudaMemcpy(d_ptr + off, ch.data(), want, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    ok = false;
+                    break;
+                }
+                off += want;
+            }
+            cudaSetDevice(prev_dev);
+            if (ok && off == total_size) {
+                d_vram_ptr_ = d_ptr;
+                gpu_device_ = target_gpu;
+                tier_ = MemoryTier::GPU_VRAM;
+                ingest_elapsed_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                return true;
+            }
+            cudaSetDevice(target_gpu);
+            cudaFree(d_ptr);
+            cudaSetDevice(prev_dev);
+        } else {
+            cudaSetDevice(prev_dev);
+        }
+    }
+
+    // === TIER 2: HOST RAM ===
+    size_t host_avail = get_host_mem_available_bytes();
+    if (host_avail >= total_size + kHostHeadroomBytes) {
+        try {
+            host_buf_.resize(total_size);
+            size_t off = 0;
+            for (const auto& ch : chunks) {
+                if (off >= total_size) break;
+                size_t want = std::min(ch.size(), total_size - off);
+                if (want == 0) continue;
+                std::memcpy(host_buf_.data() + off, ch.data(), want);
+                off += want;
+            }
+            tier_ = MemoryTier::HOST_RAM;
+            ingest_elapsed_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return true;
+        } catch (...) {
+            host_buf_.clear();
+            host_buf_.shrink_to_fit();
+        }
+    }
+
+    // === TIER 3: DISK SPILL (Last Resort) ===
+    std::string spill_path = "/tmp/vidclean_spill_" + std::to_string(::getpid()) + "_" +
+                             std::to_string((uint64_t)this) + ".mp4";
+    int fd = ::open(spill_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    ::unlink(spill_path.c_str());
+    size_t off = 0;
+    for (const auto& ch : chunks) {
+        if (off >= total_size) break;
+        size_t want = std::min(ch.size(), total_size - off);
+        size_t pos = 0;
+        while (pos < want) {
+            ssize_t wr = ::pwrite(fd, ch.data() + pos, want - pos, (off_t)(off + pos));
+            if (wr <= 0) { ::close(fd); return false; }
+            pos += (size_t)wr;
+        }
+        off += want;
     }
     disk_fd_ = fd;
     tier_ = MemoryTier::DISK_FALLBACK;
@@ -437,6 +530,22 @@ int64_t TieredVideoStore::store_memory(
 ) {
     auto buf = std::make_shared<TieredMemoryBuffer>();
     if (!buf->ingest_from_memory(data, size, label, prefer_storage_gpu)) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    int64_t h = next_handle_++;
+    by_handle_[h] = std::move(buf);
+    return h;
+}
+
+int64_t TieredVideoStore::store_chunks(
+    const std::vector<std::vector<uint8_t>>& chunks,
+    size_t total_size,
+    const std::string& label,
+    int prefer_storage_gpu
+) {
+    auto buf = std::make_shared<TieredMemoryBuffer>();
+    if (!buf->ingest_from_chunks(chunks, total_size, label, prefer_storage_gpu)) {
         return -1;
     }
     std::lock_guard<std::mutex> lk(mu_);

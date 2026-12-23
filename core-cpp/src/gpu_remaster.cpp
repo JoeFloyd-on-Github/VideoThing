@@ -47,6 +47,55 @@ void drain_encoder(
     }
 }
 
+// 64-bit Chunked In-Memory AVIO Writer (64 MiB pages, NO 2 GiB INT_MAX cap like avio_open_dyn_buf!)
+struct ChunkedAvioState {
+    static constexpr size_t kChunkSize = 64ULL * 1024ULL * 1024ULL; // 64 MiB per page
+    std::vector<std::vector<uint8_t>> chunks;
+    int64_t pos = 0;
+    int64_t total_size = 0;
+
+    int write(const uint8_t* src, int n) {
+        if (n <= 0) return 0;
+        int rem = n;
+        const uint8_t* p = src;
+        while (rem > 0) {
+            size_t ci = (size_t)(pos / (int64_t)kChunkSize);
+            size_t co = (size_t)(pos % (int64_t)kChunkSize);
+            while (chunks.size() <= ci) {
+                chunks.emplace_back(kChunkSize, 0);
+            }
+            size_t space = kChunkSize - co;
+            size_t take = std::min<size_t>((size_t)rem, space);
+            std::memcpy(chunks[ci].data() + co, p, take);
+            p += take;
+            pos += (int64_t)take;
+            if (pos > total_size) total_size = pos;
+            rem -= (int)take;
+        }
+        return n;
+    }
+
+    int64_t seek(int64_t offset, int whence) {
+        if (whence == AVSEEK_SIZE) return total_size;
+        int64_t next = pos;
+        if (whence == SEEK_SET) next = offset;
+        else if (whence == SEEK_CUR) next = pos + offset;
+        else if (whence == SEEK_END) next = total_size + offset;
+        else return -1;
+        if (next < 0) return -1;
+        pos = next;
+        return pos;
+    }
+};
+
+int chunked_write_cb(void* opaque, const uint8_t* buf, int buf_size) {
+    return static_cast<ChunkedAvioState*>(opaque)->write(buf, buf_size);
+}
+
+int64_t chunked_seek_cb(void* opaque, int64_t offset, int whence) {
+    return static_cast<ChunkedAvioState*>(opaque)->seek(offset, whence);
+}
+
 } // namespace
 
 RemasterResult remaster_tiered_segments(
@@ -158,7 +207,7 @@ RemasterResult remaster_tiered_segments(
         throw std::runtime_error("Failed to open h264_nvenc");
     }
 
-    // 6. Setup in-memory MP4 muxer (avio_open_dyn_buf -> zero intermediate disk writes!)
+    // 6. Setup 64-bit chunked in-memory MP4 muxer (NO 2 GiB cap — handles 4-10+ GB movies cleanly!)
     AVFormatContext* ofmt = nullptr;
     if (avformat_alloc_output_context2(&ofmt, nullptr, "mp4", nullptr) < 0 || !ofmt) {
         avcodec_free_context(&venc);
@@ -167,14 +216,23 @@ RemasterResult remaster_tiered_segments(
         av_buffer_unref(&hw_dev_ctx);
         throw std::runtime_error("Failed to allocate in-memory MP4 muxer");
     }
-    if (avio_open_dyn_buf(&ofmt->pb) < 0) {
+    ChunkedAvioState out_chunks;
+    constexpr int kOutIoBuf = 1 * 1024 * 1024;
+    uint8_t* out_io_buf = static_cast<uint8_t*>(av_malloc(kOutIoBuf));
+    AVIOContext* out_avio = avio_alloc_context(
+        out_io_buf, kOutIoBuf, 1, &out_chunks, nullptr, chunked_write_cb, chunked_seek_cb
+    );
+    if (!out_avio) {
+        av_free(out_io_buf);
         avformat_free_context(ofmt);
         avcodec_free_context(&venc);
         av_buffer_unref(&enc_frames_ref);
         avcodec_free_context(&vdec);
         av_buffer_unref(&hw_dev_ctx);
-        throw std::runtime_error("Failed to open dynamic memory AVIO buffer");
+        throw std::runtime_error("Failed to open 64-bit chunked memory AVIO buffer");
     }
+    ofmt->pb = out_avio;
+    ofmt->flags |= AVFMT_FLAG_CUSTOM_IO;
 
     AVStream* out_vst = avformat_new_stream(ofmt, nullptr);
     avcodec_parameters_from_context(out_vst->codecpar, venc);
@@ -192,9 +250,9 @@ RemasterResult remaster_tiered_segments(
     av_dict_set(&mux_opts, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
     if (avformat_write_header(ofmt, &mux_opts) < 0) {
         av_dict_free(&mux_opts);
-        uint8_t* dummy = nullptr;
-        avio_close_dyn_buf(ofmt->pb, &dummy);
-        av_free(dummy);
+        if (out_avio->buffer) av_freep(&out_avio->buffer);
+        avio_context_free(&out_avio);
+        ofmt->pb = nullptr;
         avformat_free_context(ofmt);
         avcodec_free_context(&venc);
         av_buffer_unref(&enc_frames_ref);
@@ -292,14 +350,14 @@ RemasterResult remaster_tiered_segments(
         timeline_offset += (seg_e - seg_s);
     }
 
-    // Flush NVENC encoder
+    // Flush NVENC encoder & 64-bit chunked AVIO writer
     avcodec_send_frame(venc, nullptr);
     drain_encoder(venc, ofmt, out_vst, enc_pkt);
     av_write_trailer(ofmt);
+    avio_flush(out_avio);
 
-    // Extract complete in-memory MP4 bitstream and store into TieredVideoStore (Tier 1 GPU VRAM!)
-    uint8_t* out_mem = nullptr;
-    int out_size = avio_close_dyn_buf(ofmt->pb, &out_mem);
+    if (out_avio->buffer) av_freep(&out_avio->buffer);
+    avio_context_free(&out_avio);
     ofmt->pb = nullptr;
 
     av_frame_free(&out_fr);
@@ -312,15 +370,16 @@ RemasterResult remaster_tiered_segments(
     avcodec_free_context(&vdec);
     av_buffer_unref(&hw_dev_ctx);
 
-    if (out_size <= 0 || !out_mem) {
-        if (out_mem) av_free(out_mem);
+    if (out_chunks.total_size <= 0 || out_chunks.chunks.empty()) {
         throw std::runtime_error("GPU remaster produced empty output buffer");
     }
 
-    int64_t out_handle = TieredVideoStore::instance().store_memory(
-        out_mem, (size_t)out_size, opts.output_label, opts.prefer_storage_gpu
+    int64_t out_handle = TieredVideoStore::instance().store_chunks(
+        out_chunks.chunks, (size_t)out_chunks.total_size, opts.output_label, opts.prefer_storage_gpu
     );
-    av_free(out_mem);
+    int64_t out_size = out_chunks.total_size;
+    out_chunks.chunks.clear();
+    out_chunks.chunks.shrink_to_fit();
 
     if (out_handle <= 0) {
         throw std::runtime_error("Failed to store remastered output into TieredVideoStore");

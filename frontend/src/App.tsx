@@ -862,14 +862,18 @@ export default function App() {
                 <div className="kpi-tile">
                   <div className="kpi-label">Assembly Engine Mode</div>
                   <div className="kpi-value mono" style={{ color: 'var(--accent-teal)', fontSize: 19 }}>
-                    {group.lossless_master.assembly_report.mode === 'edl_direct_render'
-                      ? 'Direct EDL Render'
-                      : `${group.lossless_master.assembly_report.lossless_packet_pct.toFixed(1)}% Lossless`}
+                    {group.lossless_master.assembly_report.mode === 'nvdec_cuda_repair_nvenc_vram'
+                      ? 'GPU VRAM Remaster'
+                      : group.lossless_master.assembly_report.mode === 'edl_direct_render'
+                        ? 'Direct EDL Render'
+                        : `${(group.lossless_master.assembly_report.lossless_packet_pct ?? 0).toFixed(1)}% Lossless`}
                   </div>
                   <div className="kpi-note mono">
-                    {group.lossless_master.assembly_report.mode === 'edl_direct_render'
-                      ? `Single-pass frame/sample-exact (${group.lossless_master.assembly_report.output_duration_sec.toFixed(1)}s)`
-                      : `${group.lossless_master.assembly_report.total_video_packets_copied} copied / ${group.lossless_master.assembly_report.total_video_packets_reencoded} boundary GOP`}
+                    {group.lossless_master.assembly_report.mode === 'nvdec_cuda_repair_nvenc_vram'
+                      ? `NVDEC → CUDA Repair → NVENC (${(group.lossless_master.assembly_report.output_duration_sec ?? 0).toFixed(1)}s)`
+                      : group.lossless_master.assembly_report.mode === 'edl_direct_render'
+                        ? `Single-pass frame/sample-exact (${(group.lossless_master.assembly_report.output_duration_sec ?? 0).toFixed(1)}s)`
+                        : `${group.lossless_master.assembly_report.total_video_packets_copied ?? 0} copied / ${group.lossless_master.assembly_report.total_video_packets_reencoded ?? 0} boundary GOP`}
                   </div>
                 </div>
                 <div className="kpi-tile">

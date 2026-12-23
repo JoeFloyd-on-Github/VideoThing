@@ -50,6 +50,10 @@ public:
     // available memory tier (Tier 1 GPU VRAM -> Tier 2 Host RAM -> Tier 3 Disk spill).
     bool ingest_from_memory(const uint8_t* data, size_t size, const std::string& label, int prefer_storage_gpu = -1);
 
+    // Store a 64-bit chunked in-memory bitstream (supports >2 GiB / 4-10+ GB full-length movies with
+    // zero realloc spikes!) into Tier 1 GPU VRAM -> Tier 2 Host RAM -> Tier 3 Disk spill.
+    bool ingest_from_chunks(const std::vector<std::vector<uint8_t>>& chunks, size_t total_size, const std::string& label, int prefer_storage_gpu = -1);
+
     // Flush the entire buffer to disk ONCE (sequential 16 MiB chunks).
     bool flush_to_file(const std::string& out_path) const;
 
@@ -100,6 +104,7 @@ public:
 
     int64_t ingest_file(const std::string& path, int prefer_storage_gpu = -1);
     int64_t store_memory(const uint8_t* data, size_t size, const std::string& label, int prefer_storage_gpu = -1);
+    int64_t store_chunks(const std::vector<std::vector<uint8_t>>& chunks, size_t total_size, const std::string& label, int prefer_storage_gpu = -1);
     std::shared_ptr<TieredMemoryBuffer> get(int64_t handle);
     bool release(int64_t handle);
     void release_all();

@@ -1450,6 +1450,9 @@ def run_group_pipeline(
                                     "fps": round(float(rem["fps"]), 2),
                                     "elapsed_sec": round(float(rem["elapsed_sec"]), 2),
                                     "output_duration_sec": round(float(rem["output_duration_sec"]), 3),
+                                    "lossless_packet_pct": 0.0,
+                                    "total_video_packets_copied": 0,
+                                    "total_video_packets_reencoded": rem["frames_encoded"],
                                     "cuts": [
                                         {
                                             "source": base_src_path,
