@@ -313,6 +313,25 @@ export default function App() {
 
   const pendingDjs = group ? group.difficult_judgments.filter((d) => d.status === 'pending').length : 0;
   const isSingleFile = Boolean(group?.splice_plan?.single_file_mode || group?.versions.length === 1);
+  const hasScanOrCutPlan = Boolean(
+    group &&
+      ((group.versions || []).some(
+        (v) => (v.commercials || []).length > 0 || (v.show_segments || []).length > 0
+      ) ||
+        (group.difficult_judgments || []).length > 0 ||
+        (group.splice_plan?.edl?.segments || []).length > 0 ||
+        group.status === 'AWAITING_CUT_REVIEW')
+  );
+  const hasMaster = Boolean(group?.lossless_master?.assembly_report || group?.restoration);
+  const hasLipSync = Boolean(group?.lipsync_proof?.checkpoints && group.lipsync_proof.checkpoints.length > 0);
+
+  // Automatically redirect back to Overview if the active group hasn't unlocked the current tab yet
+  useEffect(() => {
+    if (!group) return;
+    if (tab === 'timeline' && !hasScanOrCutPlan) setTab('overview');
+    if (tab === 'compare' && !hasMaster) setTab('overview');
+    if (tab === 'lipsync' && !hasLipSync) setTab('overview');
+  }, [group?.group_id, tab, hasScanOrCutPlan, hasMaster, hasLipSync]);
   const selectedDj = group?.difficult_judgments.find((d) => d.id === selectedDjId) || group?.difficult_judgments[0];
   const splicePairs = group ? group.difficult_judgments.filter((d) => d.compare_thumbnail) : [];
   const restorePairs = group?.restoration?.ab_previews || [];
@@ -516,52 +535,69 @@ export default function App() {
           </div>
         </header>
 
-        {/* Stage Progression Rail */}
-        {group && group.lossless_master?.assembly_report && (
+        {/* Linear Stage Progression Rail (always visible for active group) */}
+        {group && (
           <div className="stage-rail">
-            <div className="stage-step done">
-              <CheckCircle2 size={12} /> 1. Defect Scan
+            <div className={`stage-step ${hasScanOrCutPlan || hasMaster ? 'done' : group.current_stage === 'stage1_scan' ? 'attention' : ''}`}>
+              <CheckCircle2 size={12} /> 1. Scan & AI Cuts
             </div>
             <span className="stage-sep">→</span>
-            <div className={`stage-step ${pendingDjs > 0 ? 'attention' : 'done'}`}>
-              {pendingDjs > 0 ? <AlertTriangle size={12} /> : <CheckCircle2 size={12} />} 2. AI Judge
+            <div className={`stage-step ${hasMaster ? 'done' : hasScanOrCutPlan ? (pendingDjs > 0 ? 'attention' : 'done') : ''}`}>
+              {pendingDjs > 0 ? <AlertTriangle size={12} /> : <CheckCircle2 size={12} />} 2. Cut Review{pendingDjs > 0 ? ` (${pendingDjs})` : ''}
             </div>
             <span className="stage-sep">→</span>
-            <div className="stage-step done">
-              <CheckCircle2 size={12} /> {isSingleFile ? '3. Single-File (No Splice)' : `3. Splice (${group.splice_plan?.rescue_splices?.length ?? 0})`}
+            <div className={`stage-step ${hasMaster ? 'done' : group.current_stage === 'stage4_assemble' ? 'attention' : ''}`}>
+              {hasMaster ? <CheckCircle2 size={12} /> : <Lock size={12} />} 3. Build Master
             </div>
             <span className="stage-sep">→</span>
-            <div className="stage-step done">
-              <CheckCircle2 size={12} /> 4. Smart-Cut ({group.lossless_master.assembly_report.lossless_packet_pct.toFixed(1)}%)
+            <div className={`stage-step ${hasLipSync ? (group.lipsync_proof?.overall_passed ? 'done' : 'attention') : ''}`}>
+              {hasLipSync ? <CheckCircle2 size={12} /> : <Lock size={12} />} 4. Lip-Sync{hasLipSync ? ` (±${group.lipsync_proof?.max_abs_offset_ms ?? 0}ms)` : ''}
             </div>
             <span className="stage-sep">→</span>
-            <div className={`stage-step ${group.lipsync_proof?.overall_passed ? 'done' : 'attention'}`}>
-              <CheckCircle2 size={12} /> 5. Lip-Sync (±{group.lipsync_proof?.max_abs_offset_ms ?? 0}ms)
-            </div>
-            <span className="stage-sep">→</span>
-            <div className={`stage-step ${group.signoff.signed_off ? 'done' : 'attention'}`}>
-              <Lock size={12} /> 6. Sign-Off
+            <div className={`stage-step ${group.signoff.signed_off ? 'done' : hasLipSync ? 'attention' : ''}`}>
+              <Lock size={12} /> 5. Sign-Off
             </div>
           </div>
         )}
 
-        {/* Navigation Tabs */}
+        {/* Stage-Gated Navigation Tabs (downstream tabs stay disabled until prerequisites complete) */}
         <nav className="tabs">
           <button id="tab-overview" className={`tab-btn ${tab === 'overview' ? 'active' : ''}`} onClick={() => setTab('overview')}>
-            <Layers size={15} /> Version Matrix & Master
+            <Layers size={15} /> 1. Overview
           </button>
-          <button id="tab-timeline" className={`tab-btn ${tab === 'timeline' ? 'active' : ''}`} onClick={() => setTab('timeline')}>
-            <AlertTriangle size={15} /> Timeline & Difficult Judgments
+          <button
+            id="tab-timeline"
+            className={`tab-btn ${tab === 'timeline' ? 'active' : ''}`}
+            disabled={!hasScanOrCutPlan}
+            style={!hasScanOrCutPlan ? { opacity: 0.42, cursor: 'not-allowed' } : undefined}
+            title={hasScanOrCutPlan ? 'Inspect commercial timeline & nudge/approve flagged cuts' : 'Locked until Stage 1-2 Scan & Commercial Detection completes'}
+            onClick={() => hasScanOrCutPlan && setTab('timeline')}
+          >
+            {hasScanOrCutPlan ? <AlertTriangle size={15} /> : <Lock size={14} />} 2. Cuts & Commercials
             {pendingDjs > 0 && <span className="badge badge-warn">{pendingDjs}</span>}
           </button>
-          <button id="tab-compare" className={`tab-btn ${tab === 'compare' ? 'active' : ''}`} onClick={() => setTab('compare')}>
-            <Sparkles size={15} /> A/B Comparator & Stage 5 Restore
+          <button
+            id="tab-compare"
+            className={`tab-btn ${tab === 'compare' ? 'active' : ''}`}
+            disabled={!hasMaster}
+            style={!hasMaster ? { opacity: 0.42, cursor: 'not-allowed' } : undefined}
+            title={hasMaster ? 'A/B Frame Comparator & Stage 5 GPU Restoration' : 'Locked until Stage 4 Master is built'}
+            onClick={() => hasMaster && setTab('compare')}
+          >
+            {hasMaster ? <Sparkles size={15} /> : <Lock size={14} />} 3. Restore & Compare
           </button>
-          <button id="tab-lipsync" className={`tab-btn ${tab === 'lipsync' ? 'active' : ''}`} onClick={() => setTab('lipsync')}>
-            <ShieldCheck size={15} /> Lip-Sync Proof & Sign-Off Gate
+          <button
+            id="tab-lipsync"
+            className={`tab-btn ${tab === 'lipsync' ? 'active' : ''}`}
+            disabled={!hasLipSync}
+            style={!hasLipSync ? { opacity: 0.42, cursor: 'not-allowed' } : undefined}
+            title={hasLipSync ? 'Face + Speech Lip-Sync Proof & Sign-Off Gate' : 'Locked until Stage 4b Lip-Sync Proof completes'}
+            onClick={() => hasLipSync && setTab('lipsync')}
+          >
+            {hasLipSync ? <ShieldCheck size={15} /> : <Lock size={14} />} 4. Lip-Sync & Sign-Off
           </button>
           <button id="tab-audit" className={`tab-btn ${tab === 'audit' ? 'active' : ''}`} onClick={() => setTab('audit')}>
-            <Database size={15} /> DB Processing Log
+            <Database size={15} /> Log
             {group?.processing_runs && <span className="badge badge-muted">{group.processing_runs.length}</span>}
           </button>
         </nav>
@@ -1524,7 +1560,7 @@ export default function App() {
             </>
           )}
 
-          {group && tab === 'lipsync' && (
+          {group && tab === 'lipsync' && hasLipSync && (
             <div className="sync-grid">
               <div>
                 {/* Lip-Sync Offset Chart */}
