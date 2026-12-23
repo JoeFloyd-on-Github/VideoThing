@@ -7,18 +7,28 @@ import {
   Play,
   ShieldCheck,
   Scissors,
+  Sliders,
   ArrowUp,
   CheckSquare,
   Square,
+  CheckCircle2,
+  Circle,
   Loader2,
 } from 'lucide-react';
 
-interface FsEntry {
+interface FsDir {
   name: string;
   path: string;
-  is_dir: boolean;
-  size_bytes?: number;
 }
+
+interface FsFile {
+  name: string;
+  path: string;
+  size_bytes?: number;
+  ext?: string;
+}
+
+type WorkflowMode = 'single_file' | 'batch_review' | 'batch_auto';
 
 interface AddGroupModalProps {
   open: boolean;
@@ -28,10 +38,13 @@ interface AddGroupModalProps {
 
 export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModalProps) {
   const [cwd, setCwd] = useState('/home/jfloyd/Desktop');
-  const [entries, setEntries] = useState<FsEntry[]>([]);
+  const [parentPath, setParentPath] = useState('/home/jfloyd');
+  const [directories, setDirectories] = useState<FsDir[]>([]);
+  const [files, setFiles] = useState<FsFile[]>([]);
   const [bookmarks, setBookmarks] = useState<{ label: string; path: string }[]>([]);
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
-  const [batchMode, setBatchMode] = useState<'review_then_auto' | 'auto_conservative'>('review_then_auto');
+  const [workflowMode, setWorkflowMode] = useState<WorkflowMode>('single_file');
+  const [batchAutoProc, setBatchAutoProc] = useState<boolean>(true);
   const [loadingDir, setLoadingDir] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -43,8 +56,10 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
       const r = await fetch(`/api/fs/browse?path=${encodeURIComponent(dirPath)}`);
       if (!r.ok) throw new Error(await r.text());
       const d = await r.json();
-      setCwd(d.path || dirPath);
-      setEntries(d.entries || []);
+      setCwd(d.current_path || dirPath);
+      setParentPath(d.parent_path || '/');
+      setDirectories(d.directories || []);
+      setFiles(d.files || []);
       if (d.bookmarks) setBookmarks(d.bookmarks);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
@@ -61,23 +76,42 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
     }
   }, [open]);
 
+  // When switching back to single_file mode, keep at most 1 selected file
+  useEffect(() => {
+    if (workflowMode === 'single_file' && selectedFiles.length > 1) {
+      setSelectedFiles([selectedFiles[0]]);
+    }
+  }, [workflowMode]);
+
   if (!open) return null;
 
-  const toggleFile = (p: string) => {
-    setSelectedFiles((prev) => (prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]));
+  const isBatch = workflowMode !== 'single_file';
+
+  const handleFileClick = (p: string) => {
+    if (!isBatch) {
+      setSelectedFiles((prev) => (prev[0] === p ? [] : [p]));
+    } else {
+      setSelectedFiles((prev) => (prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]));
+    }
   };
 
-  const handleStartBatch = async () => {
+  const selectAllInFolder = () => {
+    const allPaths = files.map((f) => f.path);
+    setSelectedFiles(allPaths);
+  };
+
+  const handleStart = async () => {
     if (selectedFiles.length === 0) return;
     setSubmitting(true);
     setError(null);
     try {
+      const backendMode = workflowMode === 'batch_auto' ? 'auto_conservative' : 'review_then_auto';
       const r = await fetch('/api/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           files: selectedFiles,
-          mode: batchMode,
+          mode: backendMode,
           processing_method: 'auto',
         }),
       });
@@ -92,8 +126,6 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
       setSubmitting(false);
     }
   };
-
-  const parentDir = cwd.split('/').slice(0, -1).join('/') || '/';
 
   return (
     <div
@@ -113,7 +145,7 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
         className="card"
         style={{
           width: '100%',
-          maxWidth: 820,
+          maxWidth: 860,
           maxHeight: '88vh',
           display: 'flex',
           flexDirection: 'column',
@@ -123,8 +155,10 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
       >
         <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Plus size={18} color="var(--accent-teal)" />
-            <span style={{ fontWeight: 700, fontSize: 16 }}>Add Video File(s) — Single-File &amp; Batch Queue</span>
+            <Plus size={18} color="#38bdf8" />
+            <span style={{ fontWeight: 700, fontSize: 16 }}>
+              {isBatch ? 'Batch Processing Queue' : 'Open Single Video File'}
+            </span>
           </div>
           <button className="btn btn-ghost" onClick={onClose} style={{ padding: '4px 8px' }}>
             <X size={16} />
@@ -132,56 +166,89 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
         </div>
 
         <div style={{ padding: 16, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {/* Batch Mode Selector */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+          {/* Primary Mode (Single File) + Optional Batch Modes */}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
             <button
               type="button"
-              onClick={() => setBatchMode('review_then_auto')}
+              onClick={() => setWorkflowMode('single_file')}
               style={{
                 textAlign: 'left',
                 padding: 12,
                 borderRadius: 10,
                 cursor: 'pointer',
-                background: batchMode === 'review_then_auto' ? 'rgba(56, 189, 248, 0.14)' : 'rgba(15, 23, 42, 0.6)',
-                border: batchMode === 'review_then_auto' ? '1.5px solid var(--accent-teal)' : '1px solid var(--border-subtle)',
-                color: 'var(--text-primary)',
+                background: workflowMode === 'single_file' ? 'rgba(56, 189, 248, 0.16)' : 'rgba(15, 23, 42, 0.6)',
+                border: workflowMode === 'single_file' ? '1.5px solid #38bdf8' : '1px solid rgba(148,163,184,0.16)',
+                color: '#f8fafc',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13 }}>
-                <Scissors size={15} color="var(--accent-teal)" />
-                Mode 2: Detect Commercials → Review → Auto-Finish
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, fontSize: 13 }}>
+                <Sliders size={14} color="#38bdf8" />
+                Single File (Primary)
               </div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 4 }}>
-                Detects commercials for each selected file and pauses for your review. Once you approve a file&apos;s cuts, it finishes remastering &amp; lip-sync automatically.
+              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4 }}>
+                Full interactive control: commercial detection, mouse cut edits, Same-Frame A/B processing choice &amp; auto lip-sync.
               </div>
             </button>
 
             <button
               type="button"
-              onClick={() => setBatchMode('auto_conservative')}
+              onClick={() => setWorkflowMode('batch_review')}
               style={{
                 textAlign: 'left',
                 padding: 12,
                 borderRadius: 10,
                 cursor: 'pointer',
-                background: batchMode === 'auto_conservative' ? 'rgba(16, 185, 129, 0.14)' : 'rgba(15, 23, 42, 0.6)',
-                border: batchMode === 'auto_conservative' ? '1.5px solid var(--accent-emerald)' : '1px solid var(--border-subtle)',
-                color: 'var(--text-primary)',
+                background: workflowMode === 'batch_review' ? 'rgba(168, 85, 247, 0.16)' : 'rgba(15, 23, 42, 0.6)',
+                border: workflowMode === 'batch_review' ? '1.5px solid #a855f7' : '1px solid rgba(148,163,184,0.16)',
+                color: '#f8fafc',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13 }}>
-                <ShieldCheck size={15} color="var(--accent-emerald)" />
-                Mode 1: Fully Automatic (Conservative Cuts)
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, fontSize: 13 }}>
+                <Scissors size={14} color="#c084fc" />
+                Batch Mode 2: Review First
               </div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 4 }}>
-                Zero user input. Shrinks uncertain commercial windows inward so show content is never cut by mistake. Outputs alongside each original file + cutsheet.
+              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4 }}>
+                Select 1+ files. Detects commercials for each &amp; pauses for cut edits (plus optional A/B selection), then auto-finishes.
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setWorkflowMode('batch_auto')}
+              style={{
+                textAlign: 'left',
+                padding: 12,
+                borderRadius: 10,
+                cursor: 'pointer',
+                background: workflowMode === 'batch_auto' ? 'rgba(16, 185, 129, 0.16)' : 'rgba(15, 23, 42, 0.6)',
+                border: workflowMode === 'batch_auto' ? '1.5px solid #10b981' : '1px solid rgba(148,163,184,0.16)',
+                color: '#f8fafc',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, fontSize: 13 }}>
+                <ShieldCheck size={14} color="#34d399" />
+                Batch Mode 1: Fully Auto
+              </div>
+              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 4 }}>
+                Select 1+ files. Zero user input; conservatively shrinks uncertain commercial cuts so show content is never lost.
               </div>
             </button>
           </div>
 
+          {workflowMode === 'batch_review' && (
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: '#cbd5e1', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={batchAutoProc}
+                onChange={(e) => setBatchAutoProc(e.target.checked)}
+              />
+              Auto-select recommended GPU processing method when releasing files (you can still override in the A/B Processing Lab).
+            </label>
+          )}
+
           {/* Bookmarks & Path Bar */}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-            <button className="btn btn-ghost" onClick={() => loadDir(parentDir)} style={{ padding: '4px 10px', fontSize: 12 }}>
+            <button className="btn btn-ghost" onClick={() => loadDir(parentPath)} style={{ padding: '4px 10px', fontSize: 12 }}>
               <ArrowUp size={13} /> Up
             </button>
             {bookmarks.map((b) => (
@@ -194,7 +261,12 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
                 {b.label}
               </button>
             ))}
-            <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginLeft: 'auto' }}>
+            {isBatch && files.length > 0 && (
+              <button className="btn btn-ghost" onClick={selectAllInFolder} style={{ padding: '4px 10px', fontSize: 12, color: '#38bdf8' }}>
+                Select All ({files.length})
+              </button>
+            )}
+            <span className="mono" style={{ fontSize: 11.5, color: '#94a3b8', marginLeft: 'auto' }}>
               {cwd}
             </span>
           </div>
@@ -202,61 +274,83 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
           {/* File Browser List */}
           <div
             style={{
-              border: '1px solid var(--border-subtle)',
+              border: '1px solid rgba(148,163,184,0.2)',
               borderRadius: 8,
-              maxHeight: 280,
+              maxHeight: 300,
               overflowY: 'auto',
-              background: 'rgba(10, 14, 24, 0.7)',
+              background: 'rgba(10, 14, 24, 0.75)',
             }}
           >
             {loadingDir ? (
-              <div style={{ padding: 20, textAlign: 'center', color: 'var(--text-muted)' }}>
+              <div style={{ padding: 24, textAlign: 'center', color: '#94a3b8' }}>
                 <Loader2 size={18} className="spin" /> Loading directory...
               </div>
+            ) : directories.length === 0 && files.length === 0 ? (
+              <div style={{ padding: 24, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
+                No video files or subfolders in this directory.
+              </div>
             ) : (
-              entries.map((ent) => {
-                const isSel = selectedFiles.includes(ent.path);
-                const isVideo = !ent.is_dir && /\.(mp4|mkv|ts|m2ts|mov|avi)$/i.test(ent.name);
-                if (!ent.is_dir && !isVideo) return null;
-                return (
+              <>
+                {directories.map((dir) => (
                   <div
-                    key={ent.path}
-                    onClick={() => (ent.is_dir ? loadDir(ent.path) : toggleFile(ent.path))}
+                    key={dir.path}
+                    onClick={() => loadDir(dir.path)}
                     style={{
                       display: 'flex',
                       alignItems: 'center',
-                      justifyContent: 'space-between',
+                      gap: 9,
                       padding: '8px 12px',
                       borderBottom: '1px solid rgba(255,255,255,0.04)',
                       cursor: 'pointer',
-                      background: isSel ? 'rgba(56, 189, 248, 0.14)' : 'transparent',
                     }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-                      {ent.is_dir ? (
-                        <FolderOpen size={15} color="#f59e0b" />
-                      ) : isSel ? (
-                        <CheckSquare size={15} color="var(--accent-teal)" />
-                      ) : (
-                        <Square size={15} color="var(--text-muted)" />
-                      )}
-                      {!ent.is_dir && <Film size={14} color="var(--accent-teal)" />}
-                      <span style={{ fontSize: 13 }}>{ent.name}</span>
-                    </div>
-                    {!ent.is_dir && ent.size_bytes ? (
-                      <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                        {(ent.size_bytes / 1e9).toFixed(2)} GB
-                      </span>
-                    ) : null}
+                    <FolderOpen size={15} color="#f59e0b" />
+                    <span style={{ fontSize: 13 }}>{dir.name}/</span>
                   </div>
-                );
-              })
+                ))}
+                {files.map((f) => {
+                  const isSel = selectedFiles.includes(f.path);
+                  return (
+                    <div
+                      key={f.path}
+                      onClick={() => handleFileClick(f.path)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '9px 12px',
+                        borderBottom: '1px solid rgba(255,255,255,0.04)',
+                        cursor: 'pointer',
+                        background: isSel ? 'rgba(56, 189, 248, 0.16)' : 'transparent',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                        {isBatch ? (
+                          isSel ? <CheckSquare size={15} color="#38bdf8" /> : <Square size={15} color="#64748b" />
+                        ) : isSel ? (
+                          <CheckCircle2 size={15} color="#38bdf8" />
+                        ) : (
+                          <Circle size={15} color="#64748b" />
+                        )}
+                        <Film size={14} color="#38bdf8" />
+                        <span style={{ fontSize: 13, fontWeight: isSel ? 600 : 400 }}>{f.name}</span>
+                      </div>
+                      {f.size_bytes ? (
+                        <span className="mono" style={{ fontSize: 11.5, color: '#94a3b8' }}>
+                          {(f.size_bytes / 1e9).toFixed(2)} GB
+                        </span>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </>
             )}
           </div>
 
-          {/* Selected Queue Summary */}
-          <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-            Selected: <strong>{selectedFiles.length}</strong> file{selectedFiles.length === 1 ? '' : 's'} (each processed independently in GPU VRAM; original preserved as <code className="mono">*_processed_orig.mp4</code> + <code className="mono">*.vidclean.cutsheet.json</code>).
+          <div style={{ fontSize: 12, color: '#94a3b8' }}>
+            Selected: <strong style={{ color: '#f8fafc' }}>{selectedFiles.length}</strong> file
+            {selectedFiles.length === 1 ? '' : 's'} — final output saved alongside original; original preserved as{' '}
+            <code className="mono">*_processed_orig.mp4</code> + <code className="mono">*.vidclean.cutsheet.json</code>.
           </div>
 
           {error && (
@@ -269,7 +363,7 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
         <div
           style={{
             padding: '12px 16px',
-            borderTop: '1px solid var(--border-subtle)',
+            borderTop: '1px solid rgba(148,163,184,0.15)',
             display: 'flex',
             justifyContent: 'flex-end',
             gap: 10,
@@ -281,13 +375,15 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
           <button
             className="btn btn-primary"
             disabled={selectedFiles.length === 0 || submitting}
-            onClick={handleStartBatch}
+            onClick={handleStart}
             style={{ display: 'flex', alignItems: 'center', gap: 8 }}
           >
             {submitting ? <Loader2 size={15} className="spin" /> : <Play size={15} />}
-            {batchMode === 'auto_conservative'
-              ? `Start Auto Batch (${selectedFiles.length})`
-              : `Detect Commercials (${selectedFiles.length})`}
+            {workflowMode === 'single_file'
+              ? 'Open File & Detect Commercials'
+              : workflowMode === 'batch_auto'
+                ? `Start Auto Batch (${selectedFiles.length})`
+                : `Start Batch Review (${selectedFiles.length})`}
           </button>
         </div>
       </div>
