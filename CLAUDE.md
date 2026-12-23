@@ -47,9 +47,12 @@ This project runs locally on **Ubuntu 26.04 LTS (Resolute)** with **2× NVIDIA T
 
 ## 3. Core Engineering Requirements & Invariants
 
-1. **Single-File Streamlined Focus (VidClean v2 — see `PLAN_SINGLE_FILE_V2.md`):**
-   - Concentrate on producing the highest-quality cleaned version of a **single video file** via 4 clear stages: **(1) Commercial Detection & Interactive Mouse Cut Editor → (2) Plain-English Source Diagnostics & Same-Frame Processing Lab → (3) Single-Pass GPU VRAM Remaster → (4) Automated Final Lip-Sync Verification & Resync (Pre/Post Report, no manual approval gate)**.
-   - Multi-file merging / cross-version splicing is deferred from the primary UI until single-file processing is fast, accurate, and polished.
+1. **Single-File & Independent Batch Focus (VidClean v2 — see `PLAN_SINGLE_FILE_V2.md`):**
+   - Process each video file **independently** (multi-file merging is deferred) via 4 stages: **(1) Commercial Detection & Interactive Mouse Cut Editor → (2) Plain-English Source Diagnostics & Same-Frame Processing Lab → (3) Single-Pass GPU VRAM Remaster → (4) Automated Final Lip-Sync Verification & Resync (Pre/Post Report, no manual approval gate)**.
+   - **Two Batch Modes:**
+     - **Mode 1 (`auto_conservative`):** Fully automatic across multiple selected files; shrinks uncertain commercial windows inward so original show content is never accidentally removed.
+     - **Mode 2 (`review_then_auto`):** Runs commercial detection on all queued files and pauses each at Commercial Review; once the user accepts/modifies a file's cuts, it is released for fully automatic completion.
+   - **Co-Located Output, Preserved Input & Portable Cutsheet:** Local `data/` is strictly a scratchpad + SQLite DB. Final output is placed in the **same directory as the input file** (`<stem><ext>`), the original input is **preserved** with a processed postfix (`<stem>_processed_orig<ext>`), and a reusable **`<stem>.vidclean.cutsheet.json`** cutsheet is saved alongside it so commercial removal can be re-edited and redone later.
 2. **Always-Visible Live Progress & Stream Position:**
    - Every active processing stage must continuously report real-time **FPS**, **frames processed**, **ETA**, and **current stream position / live frame preview** via C-API callbacks from `libvidclean_core.so`.
 3. **Zero-Deletion Hard Safety Gate:** Source recordings are strictly read-only and never modified or deleted.

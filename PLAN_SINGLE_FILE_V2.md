@@ -64,16 +64,41 @@ Whenever any stage is running, the UI continuously displays:
 ### Stage 4 — Automatic Lip-Sync Verification & Resync (Final Stage, Zero Manual Gate)
 - Runs automatically on the **VRAM-resident remastered output (`vram://<out_handle>`)** via YuNet + PyTorch CUDA SyncNet v2 (zero `ffmpeg` subprocesses).
 - If `|mean_offset_ms| >= 15 ms`, automatically applies lossless audio-packet timestamp shift in memory and re-verifies.
-- Flushes the **single final `+faststart` MP4 to disk once** and releases GPU VRAM.
 - Displays a clean **Pre-Resync vs. Post-Resync Lip-Sync Report** (Pre offset, Applied correction, Post offset, talking-face checkpoints) — **no manual approval step required**!
 
 ---
 
-## 3. Implementation Milestones
+## 3. Batch Processing Modes & File/Cutsheet Lifecycle
+
+### Batch Queue (Multiple Independent Single Files)
+Users can select **multiple input files** at once; each file is queued and processed **independently** (no multi-file merging) in one of two modes:
+
+1. **Mode 1 — Fully Automatic Batch (`auto_conservative`):**
+   - Zero user input required once started.
+   - **Conservative Commercial Shrink Rule:** Whenever a detected commercial START or END has uncertainty (`needs_review == true`, low confidence, missing fade-out/fade-in, or weak multi-metric corroboration), the detector **shrinks the commercial removal window inward** (pushing START later / pulling END earlier by an adaptive safety margin, or skipping ambiguous breaks) so **original program content is never accidentally cut**.
+   - Runs end-to-end automatically for every file in the queue: Ingest → Conservative Commercial Detection → Auto-Selected GPU Processing → Single-Pass GPU Remaster → Automatic Lip-Sync Resync → Output Placement & Cutsheet Export.
+2. **Mode 2 — Detect-First, Human Review, Then Auto-Finish (`review_then_auto`):**
+   - Runs Stage 1 commercial detection across every queued file and **pauses each file at Commercial Review**, saving all detected breaks in SQLite.
+   - The user reviews/adjusts/accepts commercial breaks for each file in the fast interactive UI.
+   - As soon as the user **releases/approves** a file, it automatically enters the GPU Remaster → Auto Lip-Sync → Final Output queue with **no further user input required**.
+
+### Local Scratchpad, Co-Located Final Output & Portable Cutsheet
+- **Local Filesystem (`data/`):** Used **only** as a scratchpad (lightweight thumbnails, metadata) and for the SQLite database (`data/vidclean.db`).
+- **Final Output Co-Located with Input:**
+  - The remastered final output is written atomically into the **same directory as the input file** (`<dir>/<stem>.mp4.vidclean.tmp`), verified, and finalized:
+  - The **original input file is preserved** (never deleted) and renamed with a processed postfix: **`<dir>/<stem>_processed_orig<ext>`**.
+  - The clean remastered output is placed at **`<dir>/<stem><ext>`**.
+- **Portable Cutsheet (`<dir>/<stem>.vidclean.cutsheet.json`):**
+  - Saved alongside the input file recording source filename/duration/fingerprint, every commercial break (`start_sec`, `end_sec`, `confidence`, `fade_scores`, `origin`: `auto` | `conservative_shrunk` | `human`), chosen GPU processing method, and Pre/Post Lip-Sync report.
+  - **Redo / Re-Edit Support:** When loading a file (such as `<stem>_processed_orig.mp4`) that has a companion `.vidclean.cutsheet.json`, VidClean can import the cutsheet directly into the Cut Editor so the user can adjust any missed/conservative cut and re-render without re-running commercial detection.
+
+---
+
+## 4. Implementation Milestones
 
 | Milestone | Scope | Key Files |
 |---|---|---|
-| **M1 — Backend Speed & Live C++ Telemetry** | Remove redundant CPU Stage 5 & post-assemble re-scan; add C-API progress callback (`frames`, `fps`, `current_pts_sec`) to `comdetect.cpp` & `gpu_remaster.cpp`; add instant VRAM `/frame-at` & `/live-frame` endpoint via `libvidclean_core.so`. | `core-cpp/include/vidclean/c_api.h`, `core-cpp/src/c_api.cpp`, `core-cpp/src/comdetect.cpp`, `core-cpp/src/gpu_remaster.cpp`, `ai-workers/vidclean_ai/gpu_store.py`, `ai-workers/vidclean_ai/pipeline.py`, `backend/vidclean_api/app.py` |
+| **M1 — Backend Speed, Live C++ Telemetry & Conservative Auto Mode** | Remove redundant CPU Stage 5 & post-assemble re-scan; add C-API progress callback (`frames`, `fps`, `current_pts_sec`) to `comdetect.cpp` & `gpu_remaster.cpp`; add instant VRAM `/frame-at` & `/live-frame` endpoint via `libvidclean_core.so`; implement conservative inward-shrink mode for uncertain commercial boundaries. | `core-cpp/include/vidclean/c_api.h`, `core-cpp/src/c_api.cpp`, `core-cpp/src/comdetect.cpp`, `core-cpp/src/gpu_remaster.cpp`, `ai-workers/vidclean_ai/gpu_store.py`, `ai-workers/vidclean_ai/pipeline.py`, `backend/vidclean_api/app.py` |
 | **M2 — Same-Frame Processing Comparison Lab** | Add `/api/groups/{id}/compare-methods` endpoint: picks a representative high-motion/combed 5s source window, runs all appropriate candidate methods on that exact clip, extracts **identical frame index** Before/After JPEGs + metrics, and stores user's chosen processing method. | `ai-workers/vidclean_ai/processing_lab.py`, `backend/vidclean_api/app.py` |
-| **M3 — Automated Final Lip-Sync Pre/Post Report** | Record explicit `pre_resync` and `post_resync` metrics in `lipsync_proof` when auto-resync runs in VRAM; remove manual lip-sync approval gate so completion goes straight to `COMPLETED`. | `ai-workers/vidclean_ai/pipeline.py`, `backend/vidclean_api/app.py` |
-| **M4 — Streamlined Single-File JavaScript/React UI** | Rebuild `frontend/src/App.tsx` into the clean 4-stage single-file console: Always-visible Live Processing + Stream Position Window, interactive mouse-draggable Commercial Timeline + instant VRAM frame previews, plain-English Source Diagnostics + Same-Frame A/B Processing Lab, and Automated Pre/Post Lip-Sync Report. | `frontend/src/App.tsx`, `frontend/src/AddGroupModal.tsx`, `frontend/src/types.ts`, `frontend/src/index.css` |
+| **M3 — Batch Queue (Mode 1 & Mode 2), Automated Lip-Sync Pre/Post Report, Co-Located Output & Cutsheet** | Implement sequential batch queue supporting Mode 1 (`auto_conservative`) and Mode 2 (`review_then_auto`); record explicit `pre_resync` / `post_resync` Lip-Sync report with zero manual approval gate; write final output alongside input, preserve input with `_processed_orig` postfix, and export/import `.vidclean.cutsheet.json`. | `ai-workers/vidclean_ai/cutsheet.py`, `ai-workers/vidclean_ai/pipeline.py`, `ai-workers/vidclean_ai/db.py`, `backend/vidclean_api/app.py` |
+| **M4 — Streamlined Single-File & Batch JavaScript/React UI** | Rebuild `frontend/src/App.tsx` into the clean 4-stage console: Batch file selector (Mode 1 Auto vs. Mode 2 Review-First), Always-visible Live Processing + Stream Position Window, interactive mouse-draggable Commercial Timeline + instant VRAM frame previews, plain-English Source Diagnostics + Same-Frame A/B Processing Lab, Cutsheet reload, and Automated Pre/Post Lip-Sync Report. | `frontend/src/App.tsx`, `frontend/src/AddGroupModal.tsx`, `frontend/src/types.ts`, `frontend/src/index.css` |
