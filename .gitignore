@@ -3,6 +3,7 @@ core-cpp/build/
 frontend/node_modules/
 frontend/dist/
 data/
+models/
 samples/**/*.mp4
 samples/*.mp4
 samples/**/*.rgb
