@@ -537,6 +537,24 @@ class VidCleanDB:
             ).fetchone()
             return self._decision_row_to_dict(row) if row else None
 
+    def update_version_commercials(
+        self,
+        group_id: str,
+        version_id: str,
+        commercials: list[dict[str, Any]],
+        show_segments: list[dict[str, Any]],
+    ) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE versions
+                SET commercials_json = ?, show_segments_json = ?, updated_at = ?
+                WHERE group_id = ? AND version_id = ?
+                """,
+                (json.dumps(commercials), json.dumps(show_segments), now, group_id, version_id),
+            )
+
     def save_artifact(self, group_id: str, kind: str, metadata: dict[str, Any], file_path: str | None = None) -> None:
         now = _now_iso()
         with self._connect() as conn:

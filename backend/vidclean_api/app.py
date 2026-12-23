@@ -529,6 +529,193 @@ def build_master_stage4(group_id: str, body: ResumeRequest) -> dict[str, Any]:
     return {"group_id": group_id, "status": "ASSEMBLING", "started": True}
 
 
+class AddCommercialRequest(BaseModel):
+    start_sec: float
+    end_sec: float
+    note: str = "Added manually in console"
+
+
+def _rebuild_commercials_edl_and_decisions(
+    group_id: str,
+    g: dict[str, Any],
+    base_v: dict[str, Any],
+    new_commercials: list[dict[str, Any]],
+    old_decisions: list[dict[str, Any]],
+    removed_ad_id: str | None = None,
+) -> dict[str, Any]:
+    """
+    Re-sort & re-index commercial breaks, recompute kept show_segments & splice_plan EDL,
+    and update the SQLite decisions queue cleanly (preserving user nudges on untouched cuts).
+    """
+    dur = float((base_v.get("stream") or {}).get("duration_sec") or 0.0)
+    pb = base_v.get("program_boundaries") or {}
+    prog_start = float(pb.get("program_start_sec") or 0.0)
+    prog_end = float(pb.get("program_end_sec") or dur)
+    if prog_end <= prog_start:
+        prog_end = dur
+
+    # Sort chronologically and re-index ad_1..ad_N
+    sorted_ads = sorted(new_commercials, key=lambda c: float(c.get("start_sec", 0.0)))
+    # Map old (start_sec, end_sec) -> old decision status/nudge so untouched user edits survive re-indexing!
+    old_by_ts: dict[tuple[str, int], dict[str, Any]] = {}
+    for d in old_decisions:
+        did = str(d.get("id") or "")
+        if removed_ad_id and did.startswith(f"dj_{removed_ad_id}_"):
+            continue
+        edge = "start" if "_start" in did else ("end" if "_end" in did else "")
+        if edge:
+            old_by_ts[(edge, int(round(float(d.get("timestamp_sec", 0.0)) * 10)))] = d
+
+    reindexed_ads: list[dict[str, Any]] = []
+    new_decisions: list[dict[str, Any]] = [
+        d for d in old_decisions if not str(d.get("id") or "").startswith("dj_ad_")
+    ]
+
+    for idx, ad in enumerate(sorted_ads, start=1):
+        s_t = round(max(0.0, float(ad["start_sec"])), 3)
+        e_t = round(min(dur if dur > 0 else float(ad["end_sec"]), float(ad["end_sec"])), 3)
+        if e_t <= s_t + 0.5:
+            continue
+        ad_copy = dict(ad)
+        ad_copy["id"] = f"ad_{idx}"
+        ad_copy["start_sec"] = s_t
+        ad_copy["end_sec"] = e_t
+        ad_copy["duration_sec"] = round(e_t - s_t, 3)
+        reindexed_ads.append(ad_copy)
+
+        for edge, ts_val, vlm_key in (("start", s_t, "vlm_start"), ("end", e_t, "vlm_end")):
+            prev = old_by_ts.get((edge, int(round(ts_val * 10))))
+            vlm_info = ad_copy.get(vlm_key) or {}
+            is_manual = bool(ad_copy.get("manual"))
+            new_decisions.append({
+                "id": f"dj_ad_{idx}_{edge}",
+                "version_id": base_v["version_id"],
+                "version_label": base_v.get("label", ""),
+                "category": "commercial_boundary",
+                "timestamp_sec": ts_val,
+                "end_sec": e_t,
+                "severity": (prev or {}).get("severity", "low"),
+                "title": f"Break #{idx} — {edge.upper()} ({'Manual' if is_manual else ('Needs Review' if (prev or {}).get('status') == 'pending' else 'AI Converged')})",
+                "reasoning": (prev or {}).get("reasoning") or str(vlm_info.get("reasoning") or ("Manually added commercial break." if is_manual else f"Commercial {edge} boundary.")),
+                "engine": (prev or {}).get("engine") or str(vlm_info.get("engine") or ("manual" if is_manual else "ollama")),
+                "confidence": float((prev or {}).get("confidence", vlm_info.get("confidence", 1.0 if is_manual else 0.9))),
+                "status": (prev or {}).get("status", "approved"),
+                "recommended_action": "cut_commercial",
+                "nudge_sec": float((prev or {}).get("nudge_sec", 0.0)),
+                "reviewer_note": str((prev or {}).get("reviewer_note", "")),
+            })
+
+    # Recompute inverse kept show_segments & EDL
+    show_segments: list[dict[str, Any]] = []
+    edl_segments: list[dict[str, Any]] = []
+    cursor = prog_start
+    show_acc = 0.0
+    for idx_s, ad in enumerate(reindexed_ads):
+        if ad["start_sec"] - cursor > 0.5:
+            seg_dur = round(ad["start_sec"] - cursor, 3)
+            show_segments.append({"act": len(show_segments) + 1, "start_sec": round(cursor, 3), "end_sec": ad["start_sec"], "duration_sec": seg_dur})
+            edl_segments.append({
+                "source_path": base_v["path"],
+                "version_id": base_v["version_id"],
+                "version_label": base_v.get("label", ""),
+                "start_sec": round(cursor, 3),
+                "end_sec": ad["start_sec"],
+                "show_start": round(show_acc, 3),
+                "show_end": round(show_acc + seg_dur, 3),
+                "label": f"base_{base_v['version_id']}",
+                "is_rescue_splice": False,
+            })
+            show_acc += seg_dur
+        cursor = max(cursor, ad["end_sec"])
+    if prog_end - cursor > 0.5:
+        seg_dur = round(prog_end - cursor, 3)
+        show_segments.append({"act": len(show_segments) + 1, "start_sec": round(cursor, 3), "end_sec": round(prog_end, 3), "duration_sec": seg_dur})
+        edl_segments.append({
+            "source_path": base_v["path"],
+            "version_id": base_v["version_id"],
+            "version_label": base_v.get("label", ""),
+            "start_sec": round(cursor, 3),
+            "end_sec": round(prog_end, 3),
+            "show_start": round(show_acc, 3),
+            "show_end": round(show_acc + seg_dur, 3),
+            "label": f"base_{base_v['version_id']}",
+            "is_rescue_splice": False,
+        })
+
+    db.update_version_commercials(group_id, base_v["version_id"], reindexed_ads, show_segments)
+    splice_plan = dict(g.get("splice_plan") or {})
+    edl = dict(splice_plan.get("edl") or {"mode": "smart_boundary", "keyframe_snap_tolerance_sec": 0.12})
+    edl["segments"] = edl_segments
+    splice_plan["edl"] = edl
+    db.save_artifact(group_id, "splice_plan", splice_plan)
+
+    new_decisions.sort(key=lambda d: (float(d.get("timestamp_sec", 0.0)), 0 if "_start" in str(d.get("id", "")) else 1))
+    db.save_decisions(group_id, new_decisions, preserve_resolved=False)
+    # Restore preserved nudges/notes on matching re-indexed rows
+    for d in new_decisions:
+        if d.get("status") != "pending" or abs(float(d.get("nudge_sec") or 0.0)) > 1e-4:
+            db.resolve_decision(group_id, d["id"], str(d["status"]), float(d.get("nudge_sec") or 0.0), str(d.get("reviewer_note") or ""))
+
+    return {"commercial_count": len(reindexed_ads), "edl_segments": len(edl_segments)}
+
+
+@app.post("/api/groups/{group_id}/commercials")
+def add_commercial_break(group_id: str, body: AddCommercialRequest) -> dict[str, Any]:
+    """Manually add a new commercial break (start_sec -> end_sec) and rebuild EDL & cut list."""
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="Group not found")
+    if body.end_sec <= body.start_sec + 1.0:
+        raise HTTPException(status_code=400, detail="End time must be at least 1 second after Start time")
+    versions = g.get("versions") or []
+    base_vid = (g.get("splice_plan") or {}).get("base_version_id")
+    base_v = next((v for v in versions if v.get("version_id") == base_vid), versions[0] if versions else None)
+    if not base_v:
+        raise HTTPException(status_code=400, detail="No base version found in group")
+
+    ads = list(base_v.get("commercials") or [])
+    ads.append({
+        "id": f"ad_{len(ads) + 1}",
+        "start_sec": round(body.start_sec, 3),
+        "end_sec": round(body.end_sec, 3),
+        "duration_sec": round(body.end_sec - body.start_sec, 3),
+        "confidence": 1.0,
+        "is_difficult_judgment": False,
+        "manual": True,
+        "signals": {"manual": True, "note": body.note},
+    })
+    res = _rebuild_commercials_edl_and_decisions(group_id, g, base_v, ads, g.get("difficult_judgments") or [])
+    run_id = db.start_run(group_id, "user_review", "add_commercial", f"User added commercial break {body.start_sec:.1f}s -> {body.end_sec:.1f}s")
+    db.finish_run(run_id, "completed", res)
+    return {"added": True, **res}
+
+
+@app.delete("/api/groups/{group_id}/commercials/{ad_id}")
+def remove_commercial_break(group_id: str, ad_id: str) -> dict[str, Any]:
+    """Remove an AI-suggested or manual commercial break so that span stays in the show."""
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="Group not found")
+    versions = g.get("versions") or []
+    base_vid = (g.get("splice_plan") or {}).get("base_version_id")
+    base_v = next((v for v in versions if v.get("version_id") == base_vid), versions[0] if versions else None)
+    if not base_v:
+        raise HTTPException(status_code=400, detail="No base version found in group")
+
+    old_ads = list(base_v.get("commercials") or [])
+    norm_id = ad_id if ad_id.startswith("ad_") else f"ad_{ad_id}"
+    kept_ads = [a for a in old_ads if str(a.get("id")) != norm_id]
+    if len(kept_ads) == len(old_ads):
+        raise HTTPException(status_code=404, detail=f"Commercial break '{norm_id}' not found")
+
+    res = _rebuild_commercials_edl_and_decisions(
+        group_id, g, base_v, kept_ads, g.get("difficult_judgments") or [], removed_ad_id=norm_id
+    )
+    run_id = db.start_run(group_id, "user_review", norm_id, f"User removed commercial break {norm_id}")
+    db.finish_run(run_id, "completed", res)
+    return {"removed": norm_id, **res}
+
+
 @app.post("/api/groups/{group_id}/judgments/{dj_id}")
 def resolve_judgment(group_id: str, dj_id: str, body: JudgmentResolution) -> dict[str, Any]:
     g = db.load_full_group_state(group_id)

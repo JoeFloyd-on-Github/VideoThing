@@ -49,6 +49,8 @@ export default function App() {
   const [selectedDjId, setSelectedDjId] = useState<string>('');
   const [nudgeOffsetSec, setNudgeOffsetSec] = useState<number>(0);
   const [customTimeInput, setCustomTimeInput] = useState<string>('');
+  const [newAdStart, setNewAdStart] = useState<string>('');
+  const [newAdEnd, setNewAdEnd] = useState<string>('');
   const [showNudgeClip, setShowNudgeClip] = useState<boolean>(false);
   const [wipePos, setWipePos] = useState<number>(50);
   const [compareMode, setCompareMode] = useState<'splice' | 'restore'>('splice');
@@ -225,6 +227,57 @@ export default function App() {
     }, 1500);
     return () => window.clearInterval(timer);
   }, [isProcessing, group?.group_id]);
+
+  const handleAddCommercialBreak = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!group) return;
+    const sSec = parseTimeToSec(newAdStart);
+    const eSec = parseTimeToSec(newAdEnd);
+    if (sSec === null || eSec === null || eSec <= sSec + 1.0) {
+      setBannerMsg('Enter valid Start and End times (e.g. 19:15 and 22:00, with End > Start).');
+      return;
+    }
+    setBusy(`Adding commercial break ${fmtTime(sSec)} → ${fmtTime(eSec)}...`);
+    setBannerMsg(null);
+    try {
+      const res = await fetch(`/api/groups/${group.group_id}/commercials`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ start_sec: sSec, end_sec: eSec }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to add commercial break');
+      setNewAdStart('');
+      setNewAdEnd('');
+      await loadAll(group.group_id);
+      setBannerMsg(`Added commercial break ${fmtTime(sSec)} → ${fmtTime(eSec)} (${data.commercial_count} total breaks).`);
+    } catch (err) {
+      setBannerMsg(`Add break failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRemoveCommercialBreak = async (djId: string) => {
+    if (!group) return;
+    const m = djId.match(/^dj_(ad_\d+)_/);
+    if (!m) return;
+    const adId = m[1];
+    setBusy(`Removing commercial break ${adId}...`);
+    setBannerMsg(null);
+    try {
+      const res = await fetch(`/api/groups/${group.group_id}/commercials/${adId}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to remove commercial break');
+      setSelectedDjId('');
+      await loadAll(group.group_id);
+      setBannerMsg(`Removed commercial break ${adId} — that span will stay in the movie (${data.commercial_count} breaks remaining).`);
+    } catch (err) {
+      setBannerMsg(`Remove break failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const handleResolveJudgment = async (djId: string, decision: string, nudgeSec = 0) => {
     if (!group) return;
@@ -1192,6 +1245,60 @@ export default function App() {
                   </div>
                 </div>
 
+                {/* Manual Add Commercial Break Bar */}
+                <form
+                  onSubmit={handleAddCommercialBreak}
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '10px 12px',
+                    marginBottom: 14,
+                    background: 'var(--bg-elevated)',
+                    borderRadius: 8,
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                    Add Commercial Break:
+                  </span>
+                  <input
+                    type="text"
+                    value={newAdStart}
+                    onChange={(e) => setNewAdStart(e.target.value)}
+                    placeholder="Start MM:SS (e.g. 19:15)"
+                    style={{
+                      width: 155,
+                      padding: '5px 8px',
+                      fontSize: 12,
+                      borderRadius: 6,
+                      border: '1px solid var(--border-subtle)',
+                      background: 'var(--bg-well)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                  <span style={{ color: 'var(--text-secondary)' }}>→</span>
+                  <input
+                    type="text"
+                    value={newAdEnd}
+                    onChange={(e) => setNewAdEnd(e.target.value)}
+                    placeholder="End MM:SS (e.g. 22:00)"
+                    style={{
+                      width: 155,
+                      padding: '5px 8px',
+                      fontSize: 12,
+                      borderRadius: 6,
+                      border: '1px solid var(--border-subtle)',
+                      background: 'var(--bg-well)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                  <button id="add-commercial-btn" type="submit" className="btn btn-primary btn-sm" disabled={!!busy}>
+                    <Plus size={13} /> Add Break
+                  </button>
+                </form>
+
                 <div className="triage-grid">
                   <div className="triage-list">
                     {group.difficult_judgments.map((dj) => {
@@ -1449,6 +1556,17 @@ export default function App() {
                               >
                                 <XCircle size={14} /> Reject / Keep Original
                               </button>
+                              {selectedDj.id.startsWith('dj_ad_') && (
+                                <button
+                                  id="remove-break-btn"
+                                  className="btn btn-danger"
+                                  onClick={() => handleRemoveCommercialBreak(selectedDj.id)}
+                                  disabled={!!busy}
+                                  title="Delete this entire commercial break (both Start and End) so this span stays in the movie"
+                                >
+                                  <Trash2 size={14} /> Remove Entire Break
+                                </button>
+                              )}
                             </div>
                           </div>
                         );
