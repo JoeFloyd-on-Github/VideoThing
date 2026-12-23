@@ -1167,9 +1167,9 @@ export default function App() {
               <section className="panel">
                 <div className="panel-header">
                   <div>
-                    <div className="panel-title">Difficult Judgments Triage Queue</div>
+                    <div className="panel-title">Commercial Cut Inspector (All Start &amp; End Cuts)</div>
                     <div className="panel-desc">
-                      Every low-confidence boundary, network bumper, mid-GOP smart-cut, and cross-version splice is surfaced with visual proof and AI rationale.
+                      Every commercial break&apos;s Start and End cut is listed chronologically so you can inspect frames, watch a 4s transition clip, jump to an exact MM:SS time, or reject any cut before building the master.
                     </div>
                   </div>
                   <div className="btn-row">

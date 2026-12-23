@@ -612,34 +612,36 @@ class OllamaJudge:
                     "vlm_start": vlm_s,
                     "vlm_end": vlm_e,
                 })
-                if vlm_s["is_difficult_judgment"]:
-                    difficult_judgments.append({
-                        "id": f"dj_ad_{ad_idx}_start",
-                        "category": "commercial_boundary",
-                        "timestamp_sec": s_t,
-                        "end_sec": e_t,
-                        "severity": "high" if vlm_s["classification"] == "network_bumper" else "medium",
-                        "title": f"Commercial Break #{ad_idx} Start ({'Network Bumper' if vlm_s['classification'] == 'network_bumper' else 'Boundary Review'})",
-                        "reasoning": vlm_s["reasoning"],
-                        "engine": vlm_s["engine"],
-                        "confidence": vlm_s["confidence"],
-                        "status": "pending",
-                        "recommended_action": "cut_commercial",
-                    })
-                if vlm_e["is_difficult_judgment"]:
-                    difficult_judgments.append({
-                        "id": f"dj_ad_{ad_idx}_end",
-                        "category": "commercial_boundary",
-                        "timestamp_sec": e_t,
-                        "end_sec": e_t,
-                        "severity": "high" if vlm_e["classification"] == "network_bumper" else "medium",
-                        "title": f"Commercial Break #{ad_idx} End ({'Network Bumper' if vlm_e['classification'] == 'network_bumper' else 'Boundary Review'})",
-                        "reasoning": vlm_e["reasoning"],
-                        "engine": vlm_e["engine"],
-                        "confidence": vlm_e["confidence"],
-                        "status": "pending",
-                        "recommended_action": "cut_commercial",
-                    })
+                # Always include BOTH Start and End for every commercial break so the user can
+                # inspect, preview, and nudge every single cut point in the UI!
+                # High-confidence converged edges start as 'approved' (still fully inspectable/editable);
+                # uncertain or bumper-adjacent edges start as 'pending' and block Stage 4 until reviewed.
+                difficult_judgments.append({
+                    "id": f"dj_ad_{ad_idx}_start",
+                    "category": "commercial_boundary",
+                    "timestamp_sec": s_t,
+                    "end_sec": e_t,
+                    "severity": "high" if vlm_s["classification"] == "network_bumper" else ("medium" if vlm_s["is_difficult_judgment"] else "low"),
+                    "title": f"Break #{ad_idx} — START ({'Network Bumper' if vlm_s['classification'] == 'network_bumper' else ('Needs Review' if vlm_s['is_difficult_judgment'] else 'AI Converged')})",
+                    "reasoning": vlm_s["reasoning"],
+                    "engine": vlm_s["engine"],
+                    "confidence": vlm_s["confidence"],
+                    "status": "pending" if vlm_s["is_difficult_judgment"] else "approved",
+                    "recommended_action": "cut_commercial",
+                })
+                difficult_judgments.append({
+                    "id": f"dj_ad_{ad_idx}_end",
+                    "category": "commercial_boundary",
+                    "timestamp_sec": e_t,
+                    "end_sec": e_t,
+                    "severity": "high" if vlm_e["classification"] == "network_bumper" else ("medium" if vlm_e["is_difficult_judgment"] else "low"),
+                    "title": f"Break #{ad_idx} — END ({'Network Bumper' if vlm_e['classification'] == 'network_bumper' else ('Needs Review' if vlm_e['is_difficult_judgment'] else 'AI Converged')})",
+                    "reasoning": vlm_e["reasoning"],
+                    "engine": vlm_e["engine"],
+                    "confidence": vlm_e["confidence"],
+                    "status": "pending" if vlm_e["is_difficult_judgment"] else "approved",
+                    "recommended_action": "cut_commercial",
+                })
 
             # Compute inverse kept show segments
             show_segments: list[dict[str, Any]] = []

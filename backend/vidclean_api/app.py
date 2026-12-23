@@ -337,6 +337,40 @@ def get_group(group_id: str) -> dict[str, Any]:
     g = db.load_full_group_state(group_id)
     if not g:
         raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
+    # Ensure every detected commercial break has BOTH its Start and End cut inspectable in the UI
+    base_vid = (g.get("splice_plan") or {}).get("base_version_id")
+    versions = g.get("versions") or []
+    base_v = next((v for v in versions if v.get("version_id") == base_vid), versions[0] if versions else None)
+    if base_v and base_v.get("commercials"):
+        existing_djs = list(g.get("difficult_judgments") or [])
+        existing_ids = {d.get("id") for d in existing_djs}
+        added = False
+        for idx, ad in enumerate(base_v["commercials"], start=1):
+            for edge, ts_key, vlm_key in (("start", "start_sec", "vlm_start"), ("end", "end_sec", "vlm_end")):
+                dj_id = f"dj_ad_{idx}_{edge}"
+                if dj_id not in existing_ids:
+                    vlm_info = ad.get(vlm_key) or {}
+                    existing_djs.append({
+                        "id": dj_id,
+                        "version_id": base_v["version_id"],
+                        "version_label": base_v.get("label", ""),
+                        "category": "commercial_boundary",
+                        "timestamp_sec": float(ad.get(ts_key, 0.0)),
+                        "end_sec": float(ad.get("end_sec", 0.0)),
+                        "severity": "low",
+                        "title": f"Break #{idx} — {edge.upper()} (AI Converged)",
+                        "reasoning": str(vlm_info.get("reasoning") or f"AI-converged commercial {edge} boundary."),
+                        "engine": str(vlm_info.get("engine") or "ollama"),
+                        "confidence": float(vlm_info.get("confidence", ad.get("confidence", 0.9))),
+                        "status": "approved",
+                        "recommended_action": "cut_commercial",
+                    })
+                    existing_ids.add(dj_id)
+                    added = True
+        if added:
+            existing_djs.sort(key=lambda d: (float(d.get("timestamp_sec", 0.0)), 0 if "_start" in str(d.get("id", "")) else 1))
+            db.save_decisions(group_id, existing_djs, preserve_resolved=True)
+            g = db.load_full_group_state(group_id) or g
     g["live_telemetry"] = get_live_telemetry(group_id)
     return g
 
