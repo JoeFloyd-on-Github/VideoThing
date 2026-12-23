@@ -87,6 +87,20 @@ class OllamaJudge:
         bisect_max_steps: int | None = None,
     ):
         self.host = (host or os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")).rstrip("/")
+        # Support multiple GPU-pinned Ollama endpoints (e.g. GPU 0 on :11434 + GPU 1 on :11435)
+        env_hosts = os.environ.get("OLLAMA_HOSTS", "").strip()
+        if host:
+            self._candidate_hosts = [self.host]
+        elif env_hosts:
+            self._candidate_hosts = [h.strip().rstrip("/") for h in env_hosts.split(",") if h.strip()]
+        else:
+            self._candidate_hosts = [self.host]
+            if self.host in ("http://127.0.0.1:11434", "http://localhost:11434"):
+                self._candidate_hosts.append("http://127.0.0.1:11435")
+        self.active_hosts: list[str] = []
+        self._rr_idx = 0
+        import threading as _threading
+        self._rr_lock = _threading.Lock()
         self.fast_model = os.environ.get("VIDCLEAN_VLM_FAST", fast_model)
         self.heavy_model = os.environ.get("VIDCLEAN_VLM_HEAVY", heavy_model)
         self.num_ctx = int(os.environ.get("VIDCLEAN_VLM_NUM_CTX", "8192"))
@@ -127,12 +141,24 @@ class OllamaJudge:
     def check_available(self) -> bool:
         if self._available is not None:
             return self._available
-        try:
-            r = httpx.get(f"{self.host}/api/tags", timeout=2.0)
-            self._available = r.status_code == 200
-        except Exception:
-            self._available = False
+        online: list[str] = []
+        for h in self._candidate_hosts:
+            try:
+                r = httpx.get(f"{h}/api/tags", timeout=2.0)
+                if r.status_code == 200:
+                    online.append(h)
+            except Exception:
+                pass
+        self.active_hosts = online
+        self._available = len(online) > 0
         return self._available
+
+    def _next_host(self) -> str:
+        hosts = self.active_hosts or [self.host]
+        with self._rr_lock:
+            h = hosts[self._rr_idx % len(hosts)]
+            self._rr_idx += 1
+            return h
 
     @staticmethod
     def extract_contact_sheet_b64(video_path: str, center_sec: float, offsets: tuple[float, ...] = (-1.0, -0.25, 0.25, 1.0)) -> str | None:
@@ -186,7 +212,8 @@ class OllamaJudge:
             ],
         }
         try:
-            r = httpx.post(f"{self.host}/api/chat", json=payload, timeout=self.timeout_sec)
+            target_host = self._next_host()
+            r = httpx.post(f"{target_host}/api/chat", json=payload, timeout=self.timeout_sec)
             if r.status_code != 200:
                 return None
             content = r.json().get("message", {}).get("content", "")
