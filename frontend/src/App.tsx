@@ -166,6 +166,202 @@ function parseMMSS(val: string): number | null {
   return null;
 }
 
+interface StripFrame {
+  offset: number;
+  ts: number;
+  weight: number;
+  img_b64: string;
+}
+
+function CutFilmstripRow({
+  groupId,
+  label,
+  accentColor,
+  ts,
+  durationSec,
+  onChangeTs,
+}: {
+  groupId: string;
+  label: 'START' | 'END';
+  accentColor: string;
+  ts: number;
+  durationSec: number;
+  onChangeTs: (nextTs: number) => void;
+}) {
+  const [frames, setFrames] = useState<StripFrame[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [jumpVal, setJumpVal] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setLoading(true);
+      try {
+        const r = await fetch(`/api/groups/${encodeURIComponent(groupId)}/frame-strip?ts=${ts.toFixed(2)}`);
+        if (!r.ok || cancelled) return;
+        const d = await r.json();
+        if (!cancelled) setFrames(d.frames || []);
+      } catch {
+        /* ignore */
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [groupId, ts]);
+
+  return (
+    <div
+      style={{
+        padding: 12,
+        borderRadius: 10,
+        background: 'rgba(15, 23, 42, 0.72)',
+        border: `1px solid ${accentColor}55`,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+      }}
+    >
+      {/* Controls Row — identical for START and END */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+        <span
+          className="mono"
+          style={{
+            fontWeight: 800,
+            fontSize: 12.5,
+            padding: '4px 10px',
+            borderRadius: 6,
+            background: `${accentColor}22`,
+            border: `1px solid ${accentColor}`,
+            color: accentColor,
+          }}
+        >
+          {label}: {fmtTime(ts)}
+        </span>
+
+        {[-2.0, -0.5, -0.1, 0.1, 0.5, 2.0].map((delta) => (
+          <button
+            key={delta}
+            className="btn btn-ghost mono"
+            style={{ fontSize: 11.5, padding: '4px 8px' }}
+            onClick={() => onChangeTs(Math.max(0, Math.min(durationSec, Number((ts + delta).toFixed(2)))))}
+          >
+            {delta > 0 ? `+${delta}s` : `${delta}s`}
+          </button>
+        ))}
+
+        <input
+          type="text"
+          placeholder="MM:SS"
+          value={jumpVal}
+          onChange={(e) => setJumpVal(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              const p = parseMMSS(jumpVal);
+              if (p != null) onChangeTs(Math.max(0, Math.min(durationSec, p)));
+            }
+          }}
+          style={{
+            width: 76,
+            padding: '4px 7px',
+            borderRadius: 6,
+            background: '#090d16',
+            border: '1px solid rgba(148,163,184,0.28)',
+            color: '#f8fafc',
+            fontSize: 11.5,
+          }}
+        />
+        <button
+          className="btn btn-ghost"
+          style={{ fontSize: 11.5, padding: '4px 9px' }}
+          onClick={() => {
+            const p = parseMMSS(jumpVal);
+            if (p != null) onChangeTs(Math.max(0, Math.min(durationSec, p)));
+          }}
+        >
+          Jump
+        </button>
+
+        {loading && (
+          <span style={{ marginLeft: 'auto', fontSize: 11, color: '#38bdf8', display: 'flex', alignItems: 'center', gap: 5 }}>
+            <Loader2 size={12} className="spin" /> GPU VRAM decode...
+          </span>
+        )}
+      </div>
+
+      {/* Tapered Multi-Scale Filmstrip: 1/5, 1/4, 1/3, 1/2, [1 FULL], 1/2, 1/3, 1/4, 1/5 */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 5,
+          width: '100%',
+          minHeight: 140,
+        }}
+      >
+        {frames.length === 0 ? (
+          <div style={{ width: '100%', textAlign: 'center', padding: 28, color: '#64748b', fontSize: 12 }}>
+            Loading multi-scale GPU VRAM filmstrip...
+          </div>
+        ) : (
+          frames.map((fr) => {
+            const isCenter = fr.offset === 0;
+            const offsetLabel = isCenter ? 'CUT' : fr.offset > 0 ? `+${fr.offset}s` : `${fr.offset}s`;
+            return (
+              <div
+                key={fr.offset}
+                onClick={() => !isCenter && onChangeTs(fr.ts)}
+                title={`${offsetLabel} (${fmtTime(fr.ts)}) — click to jump here`}
+                style={{
+                  flex: `${fr.weight} 1 0%`,
+                  minWidth: 0,
+                  cursor: isCenter ? 'default' : 'pointer',
+                  borderRadius: 6,
+                  overflow: 'hidden',
+                  background: '#020617',
+                  border: isCenter ? `2px solid ${accentColor}` : '1px solid rgba(148,163,184,0.24)',
+                  boxShadow: isCenter ? `0 0 12px ${accentColor}44` : 'none',
+                  display: 'flex',
+                  flexDirection: 'column',
+                }}
+              >
+                <div style={{ width: '100%', aspectRatio: '16 / 9', background: '#020617', overflow: 'hidden' }}>
+                  {fr.img_b64 ? (
+                    <img
+                      src={fr.img_b64}
+                      alt={offsetLabel}
+                      style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                    />
+                  ) : null}
+                </div>
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: isCenter ? 10.5 : 9,
+                    fontWeight: isCenter ? 800 : 500,
+                    textAlign: 'center',
+                    padding: '2px 2px',
+                    background: isCenter ? `${accentColor}28` : 'rgba(2,6,23,0.9)',
+                    color: isCenter ? accentColor : '#94a3b8',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                  }}
+                >
+                  {offsetLabel}
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [groups, setGroups] = useState<GroupSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
@@ -175,10 +371,8 @@ export default function App() {
 
   // Commercial editor state
   const [selectedBreakIdx, setSelectedBreakIdx] = useState<number>(0);
-  const [editEdge, setEditEdge] = useState<'start' | 'end'>('start');
   const [draftStart, setDraftStart] = useState<number>(0);
   const [draftEnd, setDraftEnd] = useState<number>(0);
-  const [jumpText, setJumpText] = useState<string>('');
   const [draggingEdge, setDraggingEdge] = useState<{ idx: number; edge: 'start' | 'end' } | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
 
@@ -300,7 +494,7 @@ export default function App() {
   );
 
   const activeBreak = commercials[selectedBreakIdx] || null;
-  const activePreviewTs = editEdge === 'start' ? draftStart : draftEnd;
+  const activePreviewTs = draftStart;
 
   const saveCurrentBreak = async () => {
     if (!group || !activeBreak) return;
@@ -730,7 +924,6 @@ export default function App() {
                               <div
                                 onMouseDown={(ev) => {
                                   ev.stopPropagation();
-                                  setEditEdge('start');
                                   setDraggingEdge({ idx, edge: 'start' });
                                 }}
                                 title="Drag START edge"
@@ -747,7 +940,6 @@ export default function App() {
                               <div
                                 onMouseDown={(ev) => {
                                   ev.stopPropagation();
-                                  setEditEdge('end');
                                   setDraggingEdge({ idx, edge: 'end' });
                                 }}
                                 title="Drag END edge"
@@ -803,88 +995,43 @@ export default function App() {
                       ))}
                     </div>
 
-                    {/* Instant VRAM Frame Inspector & Nudge Controls */}
-                    <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    {/* Stacked START & END Multi-Scale Filmstrips */}
+                    <div className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div style={{ fontWeight: 700, fontSize: 14 }}>
+                          Break #{selectedBreakIdx + 1} · Duration: <span className="mono">{Math.max(0, draftEnd - draftStart).toFixed(2)}s</span>
+                        </div>
                         <div style={{ display: 'flex', gap: 8 }}>
                           <button
-                            className={`btn ${editEdge === 'start' ? 'btn-primary' : 'btn-ghost'}`}
-                            onClick={() => setEditEdge('start')}
+                            className="btn"
+                            onClick={removeActiveBreak}
+                            style={{ background: 'rgba(239,68,68,0.14)', border: '1px solid rgba(239,68,68,0.4)', color: '#fca5a5', fontSize: 12 }}
                           >
-                            START: {fmtTime(draftStart)}
+                            <Trash2 size={13} /> Remove Break
                           </button>
-                          <button
-                            className={`btn ${editEdge === 'end' ? 'btn-primary' : 'btn-ghost'}`}
-                            onClick={() => setEditEdge('end')}
-                          >
-                            END: {fmtTime(draftEnd)}
+                          <button className="btn btn-primary" onClick={saveCurrentBreak} style={{ fontSize: 12.5 }}>
+                            Save Start &amp; End
                           </button>
                         </div>
-                        <button
-                          className="btn"
-                          onClick={removeActiveBreak}
-                          style={{ background: 'rgba(239,68,68,0.14)', border: '1px solid rgba(239,68,68,0.4)', color: '#fca5a5', fontSize: 12 }}
-                        >
-                          <Trash2 size={13} /> Remove Break
-                        </button>
                       </div>
 
-                      {/* Instant GPU VRAM Decoded Frame */}
-                      <div style={{ borderRadius: 8, overflow: 'hidden', background: '#020617', border: '1px solid rgba(148,163,184,0.2)', aspectRatio: '16 / 9', maxHeight: 320 }}>
-                        <img
-                          src={`/api/groups/${group.group_id}/frame-at?ts=${activePreviewTs.toFixed(2)}`}
-                          alt="Cut Preview Frame"
-                          style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-                        />
-                      </div>
+                      <CutFilmstripRow
+                        groupId={group.group_id}
+                        label="START"
+                        accentColor="#38bdf8"
+                        ts={draftStart}
+                        durationSec={durationSec}
+                        onChangeTs={(v) => setDraftStart(Math.min(v, draftEnd - 0.5))}
+                      />
 
-                      {/* Fine Nudge & Direct Jump Controls */}
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-                        {[-2.0, -0.5, -0.1, 0.1, 0.5, 2.0].map((delta) => (
-                          <button
-                            key={delta}
-                            className="btn btn-ghost mono"
-                            style={{ fontSize: 12, padding: '5px 10px' }}
-                            onClick={() => {
-                              if (editEdge === 'start') setDraftStart((v) => Math.max(0, Number((v + delta).toFixed(2))));
-                              else setDraftEnd((v) => Math.min(durationSec, Number((v + delta).toFixed(2))));
-                            }}
-                          >
-                            {delta > 0 ? `+${delta}s` : `${delta}s`}
-                          </button>
-                        ))}
-                        <input
-                          type="text"
-                          placeholder="MM:SS"
-                          value={jumpText}
-                          onChange={(e) => setJumpText(e.target.value)}
-                          style={{
-                            width: 82,
-                            padding: '5px 8px',
-                            borderRadius: 6,
-                            background: '#0f172a',
-                            border: '1px solid rgba(148,163,184,0.25)',
-                            color: '#f8fafc',
-                            fontSize: 12,
-                          }}
-                        />
-                        <button
-                          className="btn btn-ghost"
-                          style={{ fontSize: 12 }}
-                          onClick={() => {
-                            const parsed = parseMMSS(jumpText);
-                            if (parsed != null) {
-                              if (editEdge === 'start') setDraftStart(parsed);
-                              else setDraftEnd(parsed);
-                            }
-                          }}
-                        >
-                          Jump
-                        </button>
-                        <button className="btn btn-primary" onClick={saveCurrentBreak} style={{ marginLeft: 'auto', fontSize: 12.5 }}>
-                          Save Cut
-                        </button>
-                      </div>
+                      <CutFilmstripRow
+                        groupId={group.group_id}
+                        label="END"
+                        accentColor="#34d399"
+                        ts={draftEnd}
+                        durationSec={durationSec}
+                        onChangeTs={(v) => setDraftEnd(Math.max(v, draftStart + 0.5))}
+                      />
                     </div>
                   </div>
                 )}

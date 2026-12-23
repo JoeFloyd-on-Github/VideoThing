@@ -878,6 +878,84 @@ def get_frame_at_timestamp(group_id: str, ts: float, version_id: str | None = No
     return Response(content=res.stdout, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/groups/{group_id}/frame-strip")
+def get_tapered_frame_strip(group_id: str, ts: float):
+    """
+    Decode a single 4.2s window [ts - 2.1, ts + 2.1] ONCE from GPU VRAM (via NVDEC + CUDA)
+    and return a 9-frame multi-scale tapered filmstrip around `ts`:
+      offsets = [-2.0, -0.5, -0.1, -0.05, 0.0, +0.05, +0.1, +0.5, +2.0]
+    with width weights [1/5, 1/4, 1/3, 1/2, 1, 1/2, 1/3, 1/4, 1/5].
+    """
+    import base64 as _b64
+    import cv2 as _cv2
+
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="Group not found")
+    versions = g.get("versions") or []
+    if not versions or not Path(versions[0]["path"]).exists():
+        raise HTTPException(status_code=404, detail="Source video not found")
+
+    src_path = str(versions[0]["path"])
+    center_ts = max(0.0, float(ts))
+    offsets = [-2.0, -0.5, -0.1, -0.05, 0.0, 0.05, 0.1, 0.5, 2.0]
+    weights = [0.20, 0.25, 0.333, 0.50, 1.00, 0.50, 0.333, 0.25, 0.20]
+
+    win_start = max(0.0, center_ts - 2.1)
+    win_dur = (center_ts + 2.15) - win_start
+    fps = 20.0
+    tw, th = 480, 270
+
+    frames = None
+    try:
+        from vidclean_ai.gpu_store import GpuVideoStore
+        store = GpuVideoStore.instance()
+        if store.available:
+            info = store.ingest_file(src_path)
+            handle = int(info["handle"])
+            frames = store.extract_video_bgr24(
+                handle, win_start, win_dur, target_fps=fps, width=tw, height=th, compute_gpu=0
+            )
+    except Exception:
+        frames = None
+
+    if frames is None or len(frames) == 0:
+        # Fallback if GPU store unavailable
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-ss", f"{win_start:.3f}", "-t", f"{win_dur:.3f}",
+            "-i", src_path,
+            "-vf", f"fps={fps},scale={tw}:{th}",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        ]
+        raw = subprocess.run(cmd, capture_output=True, timeout=15).stdout
+        import numpy as _np
+        n_f = len(raw) // (tw * th * 3)
+        frames = _np.frombuffer(raw[: n_f * tw * th * 3], dtype=_np.uint8).reshape((n_f, th, tw, 3)) if n_f > 0 else _np.zeros((0, th, tw, 3), dtype=_np.uint8)
+
+    n_avail = len(frames)
+    out_frames = []
+    for off, w_scale in zip(offsets, weights):
+        target_t = max(0.0, center_ts + off)
+        idx = int(round((target_t - win_start) * fps))
+        idx = max(0, min(n_avail - 1, idx)) if n_avail > 0 else -1
+        img_b64 = ""
+        if idx >= 0:
+            fr = frames[idx]
+            q = 86 if off == 0.0 else 74
+            ok, enc = _cv2.imencode(".jpg", fr, [int(_cv2.IMWRITE_JPEG_QUALITY), q])
+            if ok:
+                img_b64 = "data:image/jpeg;base64," + _b64.b64encode(bytes(enc)).decode("ascii")
+        out_frames.append({
+            "offset": off,
+            "ts": round(target_t, 2),
+            "weight": w_scale,
+            "img_b64": img_b64,
+        })
+
+    return {"center_ts": round(center_ts, 2), "frames": out_frames}
+
+
 @app.get("/api/groups/{group_id}/live-frame")
 def get_live_processing_frame(group_id: str):
     """
