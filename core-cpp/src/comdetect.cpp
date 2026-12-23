@@ -171,21 +171,51 @@ done_decode:
         return best;
     };
 
-    // If a sustained pure-black + deep-silence broadcast gate exists in this window,
-    // snap cleanly to its exact entry edge (for START) or exit edge (for END)!
+    // === BIDIRECTIONAL TIME-SYMMETRIC GATE DETECTOR ===
+    // A fade-in from commercial (END) is the exact time-reversal of a fade-out to commercial (START).
+    // For END (`!is_start`), reverse the frame sequence so BOTH directions run the exact same
+    // Show -> Fade-to-Black -> Pure-Black + Deep-Silence Core -> Commercial detector!
+    std::vector<CommVideoSample> dir_samples = samples;
+    if (!is_start) {
+        std::reverse(dir_samples.begin(), dir_samples.end());
+    }
+
     int best_gate_start = -1, best_gate_end = -1;
     double best_gate_sc = -1e9;
-    for (size_t i = 0; i < samples.size(); ) {
-        if (samples[i].black_score >= 0.78f) {
+    for (size_t i = 0; i < dir_samples.size(); ) {
+        if (dir_samples[i].black_score >= 0.78f) {
             size_t j = i;
             float max_sil = 0.0f;
-            while (j < samples.size() && samples[j].black_score >= 0.72f) {
-                max_sil = std::max(max_sil, audio_sil_near(samples[j].pts_sec));
+            while (j < dir_samples.size() && dir_samples[j].black_score >= 0.72f) {
+                max_sil = std::max(max_sil, audio_sil_near(dir_samples[j].pts_sec));
                 j++;
             }
-            double gate_dur = samples[j - 1].pts_sec - samples[i].pts_sec + 0.1;
-            double gate_mid = 0.5 * (samples[i].pts_sec + samples[j - 1].pts_sec);
-            double g_sc = 5.0 * max_sil + 3.0 * std::min(1.5, gate_dur) - 0.04 * std::abs(gate_mid - est_sec);
+            double gate_dur = std::abs(dir_samples[j - 1].pts_sec - dir_samples[i].pts_sec) + 0.1;
+            double gate_mid = 0.5 * (dir_samples[i].pts_sec + dir_samples[j - 1].pts_sec);
+
+            // Measure directional fade-out ramp immediately preceding the gate (up to 1.2s = 12 samples).
+            // In forward time this detects Show -> Fade-Out -> Black;
+            // in reverse time this identically detects Black -> Fade-In -> Show!
+            float fade_ramp_score = 0.0f;
+            int pre_end = (int)i;
+            int pre_start = std::max(0, pre_end - 12);
+            if (pre_end - pre_start >= 3) {
+                int dec_steps = 0, total_steps = 0;
+                for (int k = pre_start; k + 1 < pre_end; ++k) {
+                    total_steps++;
+                    if (dir_samples[k].luma_mean > dir_samples[k + 1].luma_mean + 0.5f) {
+                        dec_steps++;
+                    }
+                }
+                float drop_mag = std::clamp((dir_samples[pre_start].luma_mean - dir_samples[pre_end].luma_mean) / 40.0f, 0.0f, 1.0f);
+                float mono_frac = (total_steps > 0) ? ((float)dec_steps / (float)total_steps) : 0.0f;
+                fade_ramp_score = drop_mag * mono_frac;
+            }
+
+            double g_sc = 5.0 * max_sil
+                        + 3.0 * std::min(1.5, gate_dur)
+                        + 2.5 * fade_ramp_score
+                        - 0.04 * std::abs(gate_mid - est_sec);
             if (max_sil >= 0.8f && gate_dur >= 0.25 && g_sc > best_gate_sc) {
                 best_gate_sc = g_sc;
                 best_gate_start = (int)i;
@@ -199,18 +229,18 @@ done_decode:
     if (best_gate_start >= 0 && best_gate_end >= best_gate_start) {
         snapped_black_sil = true;
         // Narrow to the pure-black core (black_score >= 0.96, studio-range luma_mean <= 20.0 since BT.709 black Y=16)
-        // so fade-out / fade-in ramps of the show are never chopped off!
+        // so fade-out (forward) / fade-in (reverse) ramps of the show are never chopped off!
         int core_start = best_gate_start;
         int core_end = best_gate_end;
-        while (core_start < best_gate_end && (samples[core_start].black_score < 0.96f || samples[core_start].luma_mean > 20.0f)) {
+        while (core_start < best_gate_end && (dir_samples[core_start].black_score < 0.96f || dir_samples[core_start].luma_mean > 20.0f)) {
             core_start++;
         }
-        while (core_end > core_start && (samples[core_end].black_score < 0.96f || samples[core_end].luma_mean > 20.0f)) {
+        while (core_end > core_start && (dir_samples[core_end].black_score < 0.96f || dir_samples[core_end].luma_mean > 20.0f)) {
             core_end--;
         }
         // Cut symmetrically at the midpoint of the pure-black core for both START and END:
         // preserves 100% of the show's fade-to-black and fade-from-black while removing 100% of the commercial.
-        return 0.5 * (samples[core_start].pts_sec + samples[core_end].pts_sec);
+        return 0.5 * (dir_samples[core_start].pts_sec + dir_samples[core_end].pts_sec);
     }
 
     double best_t = est_sec;
@@ -458,12 +488,13 @@ CommDetectResult run_commercial_signal_detection(
     result.video_samples_processed = (int)video_samples.size();
     result.audio_bins_processed = (int)audio_bins.size();
 
-    // === PASS C: Unified 1-Second Multi-Signal Grid + Logically Consistent DP Break Solver ===
+    // === PASS C: Unified 1-Second Multi-Signal Grid + Bidirectional Time-Symmetric DP Break Solver ===
     int T = std::max(1, (int)std::ceil(duration_sec));
     std::vector<float> g_bug(T, 0.0f);
     std::vector<float> g_blk(T, 0.0f);
     std::vector<float> g_cut(T, 0.0f);
     std::vector<float> g_sil(T, 0.0f);
+    std::vector<float> g_deep_sil(T, 0.0f);
     std::vector<float> g_rms(T, -30.0f);
     std::vector<float> g_crest(T, 15.0f);
     std::vector<float> g_flux(T, 0.0f);
@@ -489,18 +520,20 @@ CommDetectResult run_commercial_signal_detection(
             int b1 = std::min((int)audio_bins.size(), b0 + 10);
             if (b0 >= b1) continue;
             float rms_s = 0.0f, cr_s = 0.0f, fl_m = 0.0f;
-            int sil_c = 0;
+            int sil_c = 0, deep_c = 0;
             for (int b = b0; b < b1; ++b) {
                 rms_s += audio_bins[b].rms_db;
                 cr_s += audio_bins[b].crest_db;
                 fl_m = std::max(fl_m, audio_bins[b].flux);
                 if (audio_bins[b].is_silence) sil_c++;
+                if (audio_bins[b].is_deep_silence) deep_c++;
             }
             float inv = 1.0f / (float)(b1 - b0);
             g_rms[t] = rms_s * inv;
             g_crest[t] = cr_s * inv;
             g_flux[t] = fl_m;
             g_sil[t] = (sil_c >= 1) ? std::min(1.0f, sil_c * 0.5f) : 0.0f;
+            g_deep_sil[t] = (deep_c >= 2) ? std::min(1.0f, deep_c * 0.4f) : 0.0f;
         }
     }
 
@@ -514,9 +547,24 @@ CommDetectResult run_commercial_signal_detection(
     float med_rms = median_of(g_rms);
     float med_crest = median_of(g_crest);
     float med_cut = median_of(g_cut);
-    bool has_strong_bug = (dom_corner >= 0 && med_bug >= 0.25f);
 
-    // Smooth BUG curve lightly (5s median/mean) to prevent single-frame occlusion noise
+    // Reject unreliable transient rating bugs (e.g. TV-G / TV-PG in top_left that only appear briefly after breaks).
+    // A true persistent network BUG must be present across the majority of the recording (>= 45% overall,
+    // and >= 55% if in top_left where rating boxes live).
+    int bug_present_secs = 0;
+    if (dom_corner >= 0 && med_bug >= 0.25f) {
+        for (int t = 0; t < T; ++t) {
+            if (g_bug[t] >= 0.45f * med_bug) bug_present_secs++;
+        }
+    }
+    float bug_persistence = (T > 0) ? ((float)bug_present_secs / (float)T) : 0.0f;
+    float min_bug_persist = (dom_corner == 0) ? 0.55f : 0.45f; // stricter for top_left (TV-G rating corner)
+    bool has_strong_bug = (dom_corner >= 0 && med_bug >= 0.25f && bug_persistence >= min_bug_persist);
+    if (!has_strong_bug && dom_corner >= 0) {
+        result.dominant_bug_name = "none (rejected transient " + std::string(kCornerNames[dom_corner]) + ")";
+    }
+
+    // Smooth BUG curve lightly (5s mean) to prevent single-frame occlusion noise
     std::vector<float> s_bug(T, 0.0f);
     for (int t = 0; t < T; ++t) {
         float acc = 0.0f; int cnt = 0;
@@ -524,11 +572,8 @@ CommDetectResult run_commercial_signal_detection(
         s_bug[t] = (has_strong_bug && med_bug > 1e-3f) ? std::min(1.5f, (acc / cnt) / med_bug) : 0.0f;
     }
 
-    // Asymmetric Start vs. End boundary scores + per-second interior commercial evidence R_int[t]
-    std::vector<float> S_start(T, 0.0f);
-    std::vector<float> S_end(T, 0.0f);
+    // Per-second interior commercial evidence R_int[t] (time-reversal invariant by construction)
     std::vector<float> R_int(T, 0.0f);
-
     auto mean_win = [&](const std::vector<float>& arr, int a, int b) -> float {
         a = std::max(0, a); b = std::min(T, b);
         if (a >= b) return 0.0f;
@@ -544,52 +589,80 @@ CommDetectResult run_commercial_signal_detection(
     };
 
     for (int t = 0; t < T; ++t) {
-        // Interior commercial score R_int[t] (positive = looks like commercial, negative = looks like show)
         float r = 0.0f;
         if (has_strong_bug) {
-            // Strongest broadcast signal: BUG removed -> +1.15/s; BUG strongly present -> -1.35/s
             float b_norm = s_bug[t];
             if (b_norm < 0.45f) r += 1.15f * (1.0f - b_norm / 0.45f);
             else if (b_norm > 0.65f) r -= 1.35f * std::min(1.0f, (b_norm - 0.65f) / 0.35f);
         }
-        // Audio loudness + dynamic compression (commercials are louder & have smaller crest factor)
         float loud_delta = std::clamp((g_rms[t] - med_rms) / 6.0f, -1.0f, 1.5f);
         float comp_delta = std::clamp((med_crest - g_crest[t]) / 4.0f, -1.0f, 1.5f);
-        // High scene-cut density & frequent silence dips between 15s/30s spots
         float cut_delta = std::clamp((g_cut[t] - med_cut) / std::max(0.08f, med_cut), -0.5f, 1.5f);
         float w_aux = has_strong_bug ? 0.22f : 0.75f;
         r += w_aux * (0.45f * loud_delta + 0.35f * comp_delta + 0.35f * cut_delta);
-        if (!has_strong_bug) r -= 0.18f; // mild show prior when no BUG watermark exists
+        if (!has_strong_bug) r -= 0.18f;
         R_int[t] = r;
-
-        // Asymmetric Start boundary score S_start[t]
-        float sil_blk = std::max(max_win(g_sil, t - 2, t + 3), max_win(g_blk, t - 2, t + 3));
-        float bug_before = mean_win(s_bug, t - 12, t - 1);
-        float bug_after = mean_win(s_bug, t + 1, t + 12);
-        float rms_before = mean_win(g_rms, t - 12, t - 1);
-        float rms_after = mean_win(g_rms, t + 1, t + 12);
-        float cut_before = mean_win(g_cut, t - 12, t - 1);
-        float cut_after = mean_win(g_cut, t + 1, t + 12);
-
-        float bug_drop = has_strong_bug ? std::max(0.0f, bug_before - bug_after) : 0.0f;
-        float bug_rise = has_strong_bug ? std::max(0.0f, bug_after - bug_before) : 0.0f;
-        float lbox_jump = std::abs(mean_win(g_lbox, t - 6, t) - mean_win(g_lbox, t, t + 6));
-
-        S_start[t] = 14.0f * bug_drop
-                   + 5.5f * sil_blk
-                   + 2.5f * std::max(0.0f, (rms_after - rms_before) / 5.0f)
-                   + 2.0f * std::max(0.0f, cut_after - cut_before)
-                   + 2.0f * max_win(g_flux, t - 1, t + 2)
-                   + 3.0f * lbox_jump;
-
-        // Asymmetric End boundary score S_end[t] (higher weight on BUG re-insertion + return to show audio)
-        S_end[t] = 16.0f * bug_rise
-                 + 6.0f * sil_blk
-                 + 2.8f * std::max(0.0f, (rms_before - rms_after) / 5.0f)
-                 + 2.2f * std::max(0.0f, cut_before - cut_after)
-                 + 2.0f * max_win(g_flux, t - 1, t + 2)
-                 + 3.0f * lbox_jump;
     }
+
+    // === BIDIRECTIONAL TIME-SYMMETRIC BOUNDARY ENTRY SCORER ===
+    // Evaluates the exact same Show -> Commercial transition function in:
+    //   1) Forward time (0 -> T)  => S_start[t] (Commercial START)
+    //   2) Reverse time (T -> 0)  => S_end[t]   (Commercial END = time-reversed START!)
+    auto compute_directional_entry_scores = [&](
+        const std::vector<float>& v_bug,
+        const std::vector<float>& v_blk,
+        const std::vector<float>& v_sil,
+        const std::vector<float>& v_deep_sil,
+        const std::vector<float>& v_rms,
+        const std::vector<float>& v_crest,
+        const std::vector<float>& v_cut,
+        const std::vector<float>& v_flux,
+        const std::vector<float>& v_lbox
+    ) -> std::vector<float> {
+        std::vector<float> out(T, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            float sil_blk = std::max(max_win(v_sil, t - 2, t + 3), max_win(v_blk, t - 2, t + 3));
+            float deep_gate = max_win(v_deep_sil, t - 2, t + 3);
+            float bug_before = mean_win(v_bug, t - 12, t - 1);
+            float bug_after = mean_win(v_bug, t + 1, t + 12);
+            float rms_before = mean_win(v_rms, t - 12, t - 1);
+            float rms_after = mean_win(v_rms, t + 1, t + 12);
+            float crest_before = mean_win(v_crest, t - 12, t - 1);
+            float crest_after = mean_win(v_crest, t + 1, t + 12);
+            float cut_before = mean_win(v_cut, t - 12, t - 1);
+            float cut_after = mean_win(v_cut, t + 1, t + 12);
+
+            float bug_drop = has_strong_bug ? std::max(0.0f, bug_before - bug_after) : 0.0f;
+            float lbox_jump = std::abs(mean_win(v_lbox, t - 6, t) - mean_win(v_lbox, t, t + 6));
+
+            out[t] = 14.5f * bug_drop
+                   + 5.5f * sil_blk
+                   + 3.5f * deep_gate
+                   + 2.6f * std::max(0.0f, (rms_after - rms_before) / 5.0f)
+                   + 1.8f * std::max(0.0f, (crest_before - crest_after) / 4.0f)
+                   + 2.2f * std::max(0.0f, cut_after - cut_before)
+                   + 2.0f * max_win(v_flux, t - 1, t + 2)
+                   + 3.0f * lbox_jump;
+        }
+        return out;
+    };
+
+    auto rev_copy = [](const std::vector<float>& v) {
+        std::vector<float> r(v.rbegin(), v.rend());
+        return r;
+    };
+
+    // 1. Forward pass (0 -> T): Commercial START scores
+    std::vector<float> S_start = compute_directional_entry_scores(
+        s_bug, g_blk, g_sil, g_deep_sil, g_rms, g_crest, g_cut, g_flux, g_lbox
+    );
+
+    // 2. Reverse pass (T -> 0): Commercial END scores via exact time-reversal
+    std::vector<float> S_end_rev = compute_directional_entry_scores(
+        rev_copy(s_bug), rev_copy(g_blk), rev_copy(g_sil), rev_copy(g_deep_sil),
+        rev_copy(g_rms), rev_copy(g_crest), rev_copy(g_cut), rev_copy(g_flux), rev_copy(g_lbox)
+    );
+    std::vector<float> S_end(S_end_rev.rbegin(), S_end_rev.rend());
 
     // Prefix sum of R_int for O(1) interval interior scoring
     std::vector<double> pref_R(T + 1, 0.0);
