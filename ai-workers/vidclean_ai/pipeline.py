@@ -306,10 +306,20 @@ def run_group_pipeline(
                 crash_run = db.start_run(group_id, "stage1_scan", f"v{idx + 2}", "Simulated process crash / power loss")
                 raise RuntimeError(f"Simulated crash immediately after completing {vid} (run_id={crash_run})")
 
-        # === STAGE 3: Multi-Version Alignment & Anti-BUG Rescue Splice Plan ===
-        emit("stage3_align", "Aligning commercial-free timelines & planning anti-BUG rescue splices...", 58.0)
-        db.update_group_status(group_id, "ALIGNED", "stage3_align", 58.0)
-        r3 = db.start_run(group_id, "stage3_align", "all_versions", f"Multi-version alignment & anti-BUG splice planning across {len(versions)} recordings")
+        # === STAGE 3: Multi-Version Alignment & Anti-BUG Rescue Splice Plan (skipped in Single-File Mode) ===
+        single_file_mode = len(versions) == 1
+        if single_file_mode:
+            emit("stage3_align", "Single-file mode: skipping multi-version alignment/splicing (commercial removal + lip-sync + artifact restore only)...", 58.0)
+            r3 = db.start_run(
+                group_id,
+                "stage3_align",
+                "single_file",
+                "Single-file mode: skipped multi-version alignment & cross-version splicing; keeping commercial-free show segments only",
+            )
+        else:
+            emit("stage3_align", "Aligning commercial-free timelines & planning anti-BUG rescue splices...", 58.0)
+            db.update_group_status(group_id, "ALIGNED", "stage3_align", 58.0)
+            r3 = db.start_run(group_id, "stage3_align", "all_versions", f"Multi-version alignment & anti-BUG splice planning across {len(versions)} recordings")
         splice_plan = plan_best_master_splice(versions)
         base_vid = splice_plan["base_version_id"]
 
@@ -415,6 +425,35 @@ def run_group_pipeline(
             "checkpoints": lipsync_report["checkpoint_count"],
         })
 
+        # Single-file mode: automatically run Stage 5 interlacing / compression artifact removal
+        # on the commercial-removed master whenever combing or heavy blocking is detected,
+        # and verify lip-sync on the final restored output!
+        if single_file_mode:
+            deint_info = master_analysis.get("deinterlace", {})
+            qual_info = master_analysis.get("quality", {})
+            deint_cls = deint_info.get("classification", "clean_progressive")
+            needs_deinterlace = deint_cls in ("still_interlaced_combed", "telecine_cadence_3_2")
+            needs_deblock = float(qual_info.get("compression_score", 100.0)) < 75.0 or float(deint_info.get("mean_block_score", 0.0)) >= 0.18
+            if needs_deinterlace or needs_deblock:
+                auto_preset = (
+                    deint_info.get("recommended_preset")
+                    if needs_deinterlace
+                    else "temporal_deblock_antialias"
+                )
+                emit("stage5_restore", f"Single-file auto-restoration ({auto_preset}) for interlacing/compression artifacts...", 92.0)
+                cur_state = db.load_full_group_state(group_id)
+                if cur_state is not None:
+                    rest_rep = run_stage5_restoration(cur_state, preset_key=auto_preset, target_version="lossless_master", db=db)
+                    rest_mp4 = rest_rep.get("output_path")
+                    if rest_mp4 and Path(rest_mp4).exists():
+                        lipsync_report = verify_lipsync(
+                            str(rest_mp4),
+                            cut_boundaries_sec=cut_boundaries,
+                            threshold_ms=25.0,
+                            export_clips_dir=clips_dir,
+                        )
+                        db.save_artifact(group_id, "lipsync_proof", lipsync_report, file_path=str(rest_mp4))
+
         # Determine final review status
         state = db.load_full_group_state(group_id)
         assert state is not None
@@ -475,6 +514,9 @@ def run_stage5_restoration(
 
         art_kind = "restoration_master" if target_version == "lossless_master" else "restoration"
         db.save_artifact(group_id, art_kind, rep, file_path=str(out_mp4))
+        # Also populate 'restoration' so the A/B Comparator tab displays master restoration directly
+        if target_version == "lossless_master":
+            db.save_artifact(group_id, "restoration", rep, file_path=str(out_mp4))
         db.finish_run(run_id, "completed", {
             "preset": chosen_preset,
             "comb_reduction_pct": rep["comb_reduction_pct"],

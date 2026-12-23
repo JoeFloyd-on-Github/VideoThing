@@ -63,6 +63,25 @@
         ]
       ],
       "expected_deinterlace_class": "still_interlaced_combed"
+    },
+    "Starlight_S01E01_AiringD_PartialAct2Act3.mp4": {
+      "path": "/home/jfloyd/GitHub/VideoThing/samples/Starlight_S01E01_AiringD_PartialAct2Act3.mp4",
+      "is_partial_recording": true,
+      "show_start_sec": 18.0,
+      "commercials": [
+        [
+          10.0,
+          15.0
+        ]
+      ],
+      "expected_in_set": true,
+      "expected_match_type": "partial_match"
+    },
+    "Unrelated_GalacticChef_S04E09.mp4": {
+      "path": "/home/jfloyd/GitHub/VideoThing/samples/Unrelated_GalacticChef_S04E09.mp4",
+      "is_unrelated_sample": true,
+      "expected_in_set": false,
+      "expected_match_type": "mismatch"
     }
   }
 }

@@ -160,6 +160,8 @@ export interface GroupState {
   compute_backend: string;
   versions: VersionData[];
   splice_plan: {
+    single_file_mode?: boolean;
+    allowed_operations?: string[];
     base_version_id: string;
     base_label: string;
     projected_master_score: number;
@@ -311,9 +313,13 @@ export interface SetValidationFile {
   path: string;
   filename: string;
   status: 'match' | 'mismatch' | 'invalid';
+  match_type?: 'full_match' | 'partial_match' | 'mismatch' | 'invalid';
   in_set: boolean;
   similarity_pct: number;
   mean_hamming: number;
+  inlier_ratio?: number;
+  matched_offset_sec?: number;
+  coverage_pct?: number;
   duration_sec: number;
   resolution: string;
   codec: string;
@@ -323,6 +329,7 @@ export interface SetValidationFile {
 export interface SetValidationResult {
   all_matched: boolean;
   matched_count: number;
+  partial_count?: number;
   mismatched_count: number;
   files: SetValidationFile[];
   summary: string;

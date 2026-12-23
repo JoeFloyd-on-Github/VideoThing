@@ -12,7 +12,12 @@ Produces:
         * Has its own baked-in dropout + freeze in Act 1 (proving splice beats either single source)
   3. Starlight_S01E01_AiringC_BadDeinterlace.mp4 - True baked-in combing + double-compression
         * Proves deinterlace damage classification & Stage 5 restoration improvement
-  4. ground_truth.json - Exact timestamps of all commercials, defects, BUGs, and sync markers
+  4. Starlight_S01E01_AiringD_PartialAct2Act3.mp4 - Partial recording starting mid-show (Act 2+3 only)
+        * Starts at show_t=18.0s (~50% of full runtime) — proves partial recordings at a different
+          timeline offset are KEPT as valid partial matches / rescue donors and NOT discarded!
+  5. Unrelated_GalacticChef_S04E09.mp4 - Completely different show (distinct visuals & audio)
+        * Proves the set-coherence validator & aligner catch and exclude non-matching files!
+  6. ground_truth.json - Exact timestamps of all commercials, defects, BUGs, and sync markers
 """
 
 import json
@@ -347,6 +352,75 @@ def build_recording(
     raw_a.unlink(missing_ok=True)
 
 
+def render_unrelated_show_frame(t: float) -> np.ndarray:
+    """
+    Render a completely different show ("GALACTIC CHEF — S04E09") with warm bright
+    kitchen visuals, checkerboard tiles, horizontal shelves, and a bouncing recipe card
+    on the left — zero visual or temporal overlap with Starlight Chronicles.
+    """
+    yy = np.linspace(0.0, 1.0, HEIGHT, dtype=np.float32)[:, None]
+    xx = np.linspace(0.0, 1.0, WIDTH, dtype=np.float32)[None, :]
+    bg = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+    # Bright warm amber-to-terracotta horizontal gradient (opposite palette & direction)
+    bg[:, :, 0] = np.clip(220 - 60 * xx + 25 * np.sin(yy * 10.0 + t * 2.0), 0, 255).astype(np.uint8)
+    bg[:, :, 1] = np.clip(145 - 70 * yy + 30 * np.cos(xx * 12.0 - t * 1.7), 0, 255).astype(np.uint8)
+    bg[:, :, 2] = np.clip(55 + 45 * (1.0 - xx), 0, 255).astype(np.uint8)
+
+    # Kitchen checkerboard backsplash in top half
+    tile_x = ((np.arange(WIDTH)[None, :] + int(t * 40)) // 48) % 2
+    tile_y = (np.arange(HEIGHT)[:, None] // 48) % 2
+    checker = ((tile_x ^ tile_y) == 1) & (np.arange(HEIGHT)[:, None] < int(HEIGHT * 0.52))
+    bg[checker] = np.clip(bg[checker].astype(np.int32) - 45, 0, 255).astype(np.uint8)
+
+    img = Image.fromarray(bg, mode="RGB")
+    draw = ImageDraw.Draw(img)
+
+    # Kitchen counter band across bottom third
+    draw.rectangle([0, int(HEIGHT * 0.64), WIDTH, HEIGHT], fill=(64, 34, 24))
+    draw.rectangle([0, int(HEIGHT * 0.64), WIDTH, int(HEIGHT * 0.67)], fill=(240, 200, 120))
+
+    # Animated cooking pot & rising steam bubbles on the LEFT side
+    px = int(170 + 60 * math.cos(t * 1.9))
+    draw.rounded_rectangle([px - 80, 260, px + 80, 360], radius=16, fill=(190, 42, 38), outline=(255, 225, 190), width=3)
+    for k in range(4):
+        sy = int(245 - ((t * 65 + k * 42) % 150))
+        sx = px - 45 + k * 30 + int(12 * math.sin(t * 4.0 + k))
+        draw.ellipse([sx - 16, sy - 16, sx + 16, sy + 16], fill=(255, 245, 230), outline=(230, 190, 140), width=2)
+
+    # Bright recipe card on the RIGHT side
+    draw.rounded_rectangle([540, 90, 910, 310], radius=18, fill=(252, 248, 235), outline=(140, 50, 30), width=4)
+    draw.text((570, 118), "GALACTIC CHEF", fill=(165, 34, 24), font=FONT_LG)
+    draw.text((570, 170), "S04E09: SOLAR SOUFFLE", fill=(60, 45, 35), font=FONT_MD)
+    draw.text((570, 225), f"TIMER: {int(t // 60):02d}:{t % 60:05.2f}", fill=(28, 110, 68), font=FONT_MD)
+
+    return np.array(img, dtype=np.uint8)
+
+
+def build_unrelated_recording(out_mp4: Path, duration: float = 30.0) -> None:
+    """Encode a completely unrelated show recording for negative set-mismatch testing."""
+    raw_v = out_mp4.with_suffix(".rgb")
+    raw_a = out_mp4.with_suffix(".f32")
+    n_frames = int(round(duration * FPS))
+    with open(raw_v, "wb") as fv, open(raw_a, "wb") as fa:
+        t_arr = np.arange(int(round(duration * AUDIO_SR)), dtype=np.float32) / AUDIO_SR
+        # Distinct upbeat pentatonic melody (completely different from Starlight speech cadence)
+        freq = 330.0 + 110.0 * np.sin(2.0 * np.pi * 0.7 * t_arr)
+        pcm = (0.28 * np.sin(2.0 * np.pi * freq * t_arr) + 0.12 * np.sin(2.0 * np.pi * 660.0 * t_arr)).astype(np.float32)
+        fa.write(pcm.tobytes())
+        for i in range(n_frames):
+            fv.write(render_unrelated_show_frame(i / FPS).tobytes())
+
+    encode_raw_to_double_compressed_mp4(
+        raw_v, raw_a, out_mp4,
+        mpeg2_bitrate="2400k",
+        h264_crf=22,
+        gop_frames=150,
+        bake_combing=False,
+    )
+    raw_v.unlink(missing_ok=True)
+    raw_a.unlink(missing_ok=True)
+
+
 def main():
     out_dir = Path(__file__).resolve().parents[1] / "samples"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -385,6 +459,23 @@ def main():
     print(f"Generating {rec_c.name} ...")
     build_recording(rec_c, variant="A", schedule=sched_c, mpeg2_bitrate="1200k", h264_crf=27, gop_frames=150, bake_combing=True)
 
+    # Recording D: Partial recording (DVR started late at show_t=18.0s — captures Act 2 tail + Act 3 only!)
+    # Must NOT be discarded as a mismatch; must be recognized as a valid partial match / donor!
+    rec_d = out_dir / "Starlight_S01E01_AiringD_PartialAct2Act3.mp4"
+    sched_d = [
+        {"kind": "show", "show_start": 18.0, "duration": 10.0, "static_bug": False},  # Clean Act 2 tail (18s..28s)
+        {"kind": "commercial", "duration": 5.0, "ad_idx": 1, "bumper": False},
+        {"kind": "show", "show_start": 28.0, "duration": 14.0, "static_bug": False},  # Clean Act 3 (28s..42s)
+    ]
+    print(f"Generating {rec_d.name} ...")
+    build_recording(rec_d, variant="B", schedule=sched_d, mpeg2_bitrate="2600k", h264_crf=22, gop_frames=150)
+
+    # Non-matching sample video: Completely different show ("Galactic Chef S04E09")
+    # Must be caught and rejected/excluded by the set-coherence validator & pipeline aligner!
+    rec_unrel = out_dir / "Unrelated_GalacticChef_S04E09.mp4"
+    print(f"Generating {rec_unrel.name} (non-matching negative sample) ...")
+    build_unrelated_recording(rec_unrel, duration=30.0)
+
     # Ground truth manifest for automated tests
     gt = {
         "show_title": "Starlight Chronicles - S01E01",
@@ -408,6 +499,20 @@ def main():
                 "path": str(rec_c),
                 "commercials": [[14.0, 20.0]],
                 "expected_deinterlace_class": "still_interlaced_combed",
+            },
+            rec_d.name: {
+                "path": str(rec_d),
+                "is_partial_recording": True,
+                "show_start_sec": 18.0,
+                "commercials": [[10.0, 15.0]],
+                "expected_in_set": True,
+                "expected_match_type": "partial_match",
+            },
+            rec_unrel.name: {
+                "path": str(rec_unrel),
+                "is_unrelated_sample": True,
+                "expected_in_set": False,
+                "expected_match_type": "mismatch",
             },
         },
     }

@@ -293,6 +293,16 @@ export default function AddGroupModal({ onClose, onCreated }: AddGroupModalProps
               </div>
             </div>
 
+            {selectedPaths.length === 1 && (
+              <div className="validation-banner ok">
+                <CheckCircle2 size={15} />
+                <span>
+                  <strong>Single-file mode:</strong> Limited to commercial detection &amp; removal, lip-sync verification,
+                  compression artifact removal, and interlacing artifact removal (multi-version splicing skipped).
+                </span>
+              </div>
+            )}
+
             {validation && (
               <div
                 id="validation-summary-banner"
@@ -325,7 +335,12 @@ export default function AddGroupModal({ onClose, onCreated }: AddGroupModalProps
                       <div className="selected-item-main">
                         <div className="selected-item-top">
                           <span className="mono">{fname}</span>
-                          {v && v.in_set && (
+                          {v && v.in_set && v.match_type === 'partial_match' && (
+                            <span className="badge badge-teal">
+                              <CheckCircle2 size={11} /> Partial Match ({Math.round(v.coverage_pct ?? 0)}% · {v.similarity_pct}%)
+                            </span>
+                          )}
+                          {v && v.in_set && v.match_type !== 'partial_match' && (
                             <span className="badge badge-ok">
                               <CheckCircle2 size={11} /> Match ({v.similarity_pct}%)
                             </span>

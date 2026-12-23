@@ -62,6 +62,11 @@ export default function App() {
       if (detRes.ok) {
         const det: GroupState = await detRes.json();
         setGroup(det);
+        const isSingle = Boolean(det.splice_plan?.single_file_mode || det.versions.length === 1);
+        if (isSingle) {
+          setRestoreTarget('lossless_master');
+          setCompareMode('restore');
+        }
         if (!selectedDjId && det.difficult_judgments.length > 0) {
           setSelectedDjId(det.difficult_judgments[0].id);
         }
@@ -175,6 +180,7 @@ export default function App() {
   };
 
   const pendingDjs = group ? group.difficult_judgments.filter((d) => d.status === 'pending').length : 0;
+  const isSingleFile = Boolean(group?.splice_plan?.single_file_mode || group?.versions.length === 1);
   const selectedDj = group?.difficult_judgments.find((d) => d.id === selectedDjId) || group?.difficult_judgments[0];
   const splicePairs = group ? group.difficult_judgments.filter((d) => d.compare_thumbnail) : [];
   const restorePairs = group?.restoration?.ab_previews || [];
@@ -325,7 +331,7 @@ export default function App() {
             </div>
             <span className="stage-sep">→</span>
             <div className="stage-step done">
-              <CheckCircle2 size={12} /> 3. Splice ({group.splice_plan?.rescue_splices?.length ?? 0})
+              <CheckCircle2 size={12} /> {isSingleFile ? '3. Single-File (No Splice)' : `3. Splice (${group.splice_plan?.rescue_splices?.length ?? 0})`}
             </div>
             <span className="stage-sep">→</span>
             <div className="stage-step done">
@@ -548,45 +554,92 @@ export default function App() {
                 </table>
               </section>
 
-              {/* Cross-Version Rescue Splice Plan */}
-              <section className="panel">
-                <div className="panel-header">
-                  <div>
-                    <div className="panel-title">Automated Cross-Version Rescue Splice Plan</div>
-                    <div className="panel-desc">
-                      Aligned alternate airings via 64-bit perceptual dHash across different commercial schedules to rescue damaged show scenes losslessly.
+              {/* Single-File Scope Panel OR Cross-Version Rescue Splice Plan */}
+              {isSingleFile ? (
+                <section className="panel">
+                  <div className="panel-header">
+                    <div>
+                      <div className="panel-title">Single-File Processing Mode</div>
+                      <div className="panel-desc">
+                        One recording provided — multi-version alignment and cross-version rescue splicing are skipped.
+                        Processing is focused on commercial removal, lip-sync, and compression/interlacing restoration:
+                      </div>
+                    </div>
+                    <button className="btn btn-primary btn-sm" onClick={() => setTab('compare')}>
+                      <Sparkles size={13} /> Open Artifact Restoration
+                    </button>
+                  </div>
+                  <div className="kpi-strip" style={{ marginTop: 8 }}>
+                    <div className="kpi-tile">
+                      <div className="kpi-label">Commercial Removal</div>
+                      <div className="kpi-value mono">{group.versions[0]?.commercials.length ?? 0} Breaks</div>
+                      <div className="kpi-note">Detected &amp; removed cleanly</div>
+                    </div>
+                    <div className="kpi-tile">
+                      <div className="kpi-label">Lip-Sync Proof</div>
+                      <div className="kpi-value mono" style={{ color: group.lipsync_proof.overall_passed ? 'var(--accent-emerald)' : 'var(--accent-crimson)' }}>
+                        ±{group.lipsync_proof.max_abs_offset_ms} ms
+                      </div>
+                      <div className="kpi-note">Verified across all cut boundaries</div>
+                    </div>
+                    <div className="kpi-tile">
+                      <div className="kpi-label">Interlacing Diagnosis</div>
+                      <div className="kpi-value mono" style={{ fontSize: 15 }}>
+                        {group.lossless_master.deinterlace.classification}
+                      </div>
+                      <div className="kpi-note">
+                        {group.restoration ? `Restored (-${group.restoration.comb_reduction_pct}% combing)` : 'Stage 5 decomb/IVTC ready'}
+                      </div>
+                    </div>
+                    <div className="kpi-tile">
+                      <div className="kpi-label">Compression Health</div>
+                      <div className="kpi-value mono">{group.lossless_master.quality.compression_score.toFixed(1)} / 100</div>
+                      <div className="kpi-note">
+                        {group.restoration ? `Deblock proof saved (${group.restoration.preset_name})` : 'Temporal deblock preset ready'}
+                      </div>
                     </div>
                   </div>
-                </div>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Splice ID</th>
-                      <th>Show Window</th>
-                      <th>Defect Eliminated on Base</th>
-                      <th>Clean Donor Source</th>
-                      <th>Rationale</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {group.splice_plan.rescue_splices.map((sp) => (
-                      <tr key={sp.id}>
-                        <td className="mono">{sp.id}</td>
-                        <td className="mono">
-                          {fmtTime(sp.show_start)} – {fmtTime(sp.show_end)}
-                        </td>
-                        <td>
-                          <span className="badge badge-warn">{sp.defect_replaced}</span>
-                        </td>
-                        <td>
-                          <span className="badge badge-teal">{sp.donor_label}</span>
-                        </td>
-                        <td className="panel-desc">{sp.reason}</td>
+                </section>
+              ) : (
+                <section className="panel">
+                  <div className="panel-header">
+                    <div>
+                      <div className="panel-title">Automated Cross-Version Rescue Splice Plan</div>
+                      <div className="panel-desc">
+                        Aligned alternate airings via 64-bit perceptual dHash across different commercial schedules to rescue damaged show scenes losslessly.
+                      </div>
+                    </div>
+                  </div>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Splice ID</th>
+                        <th>Show Window</th>
+                        <th>Defect Eliminated on Base</th>
+                        <th>Clean Donor Source</th>
+                        <th>Rationale</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </section>
+                    </thead>
+                    <tbody>
+                      {group.splice_plan.rescue_splices.map((sp) => (
+                        <tr key={sp.id}>
+                          <td className="mono">{sp.id}</td>
+                          <td className="mono">
+                            {fmtTime(sp.show_start)} – {fmtTime(sp.show_end)}
+                          </td>
+                          <td>
+                            <span className="badge badge-warn">{sp.defect_replaced}</span>
+                          </td>
+                          <td>
+                            <span className="badge badge-teal">{sp.donor_label}</span>
+                          </td>
+                          <td className="panel-desc">{sp.reason}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </section>
+              )}
             </>
           )}
 

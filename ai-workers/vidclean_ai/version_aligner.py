@@ -7,6 +7,8 @@ defects (baked dropouts, freezes, animated promo banners) from cleaner alternate
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import json
 import subprocess
 from pathlib import Path
@@ -125,47 +127,210 @@ def _sample_video_fingerprints(path: Path, duration_sec: float, step_sec: float)
 def _pairwise_visual_distance(
     frames_a: list[tuple[int, np.ndarray] | None],
     frames_b: list[tuple[int, np.ndarray] | None],
-) -> tuple[float, float]:
+    step_sec: float = 1.0,
+) -> dict[str, Any]:
     """
-    Temporal-shift-consistent visual comparison (luma dHash + RGB chroma MAE).
-    Searches candidate time offsets so recordings of the same show/movie align
-    in temporal order (tolerating lead-in offsets and commercial breaks via 30th-percentile
-    aligned distance), while unrelated programs fail both temporal dHash and color match.
-    Returns (combined_distance_0_to_64, best_dhash_hamming).
+    Sliding-window subsequence visual comparison (luma dHash + RGB chroma MAE).
+    Slides the shorter recording across EVERY candidate temporal offset of the longer
+    recording so partial recordings (e.g., DVR started late and only captured Act 2-3)
+    match tightly at their true timeline offset, while unrelated videos fail at all offsets.
+    Returns {combined, hamming, inlier_ratio, offset_sec, overlap_frames}.
     """
     na, nb = len(frames_a), len(frames_b)
     valid_a = sum(1 for x in frames_a if x is not None)
     valid_b = sum(1 for x in frames_b if x is not None)
     if valid_a < 4 or valid_b < 4:
-        return 64.0, 64.0
+        return {"combined": 64.0, "hamming": 64.0, "inlier_ratio": 0.0, "offset_sec": 0.0, "overlap_frames": 0}
 
-    min_overlap = max(5, min(valid_a, valid_b) // 3)
+    # Require overlap relative to the SHORTER clip so partial recordings can match anywhere
+    min_overlap = max(5, int(0.40 * min(valid_a, valid_b)))
     best_combined = 64.0
     best_ham = 64.0
+    best_inlier = 0.0
+    best_shift = 0
+    best_ov = 0
 
     for shift in range(-nb + min_overlap, na - min_overlap + 1):
         hams: list[float] = []
         rgbs: list[float] = []
+        inliers = 0
         for i in range(na):
             j = i - shift
             if 0 <= j < nb:
                 fa = frames_a[i]
                 fb = frames_b[j]
                 if fa is not None and fb is not None:
-                    hams.append(float(_hamming64(fa[0], fb[0])))
-                    # Mean absolute RGB difference normalized to 0..64 scale
+                    h = float(_hamming64(fa[0], fb[0]))
                     rgb_mae = float(np.mean(np.abs(fa[1] - fb[1])))
-                    rgbs.append(min(64.0, (rgb_mae / 255.0) * 160.0))
+                    r = min(64.0, (rgb_mae / 255.0) * 160.0)
+                    hams.append(h)
+                    rgbs.append(r)
+                    if h <= 10.0 and (0.60 * h + 0.40 * r) <= 12.0:
+                        inliers += 1
         if len(hams) >= min_overlap:
             # 30th percentile handles up to ~35% differing commercial breaks cleanly
             h_p30 = float(np.percentile(hams, 30))
             r_p30 = float(np.percentile(rgbs, 30))
             combined = 0.60 * h_p30 + 0.40 * r_p30
+            inlier_ratio = inliers / len(hams)
             if combined < best_combined:
                 best_combined = combined
                 best_ham = h_p30
+                best_inlier = inlier_ratio
+                best_shift = shift
+                best_ov = len(hams)
 
-    return round(best_combined, 2), round(best_ham, 2)
+    return {
+        "combined": round(best_combined, 2),
+        "hamming": round(best_ham, 2),
+        "inlier_ratio": round(best_inlier, 3),
+        "offset_sec": round(best_shift * step_sec, 2),
+        "overlap_frames": best_ov,
+    }
+
+
+def _extract_audio_landmarks(
+    path: Path,
+    sr: int = 4000,
+    n_fft: int = 512,
+    hop: int = 256,
+) -> dict[int, list[int]]:
+    """
+    Shazam-style spectral peak-pair audio constellation fingerprinter.
+    Decodes audio-only (-vn) at 4 kHz mono, extracts sparse time-frequency peaks
+    across 4 speech/music sub-bands (250 Hz .. 1900 Hz), and pairs nearby peaks into
+    integer landmark hashes. Invariant to 5.1->2.0 downmix, loudness normalization,
+    video resolution/crops, arbitrary commercial schedules, and partial recordings.
+    """
+    cmd = [
+        "ffmpeg", "-v", "error", "-vn",
+        "-i", str(path),
+        "-ac", "1", "-ar", str(sr),
+        "-f", "s16le", "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True, timeout=180)
+    if res.returncode != 0 or len(res.stdout) < n_fft * 4:
+        return {}
+    pcm = np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+    n_frames = (len(pcm) - n_fft) // hop + 1
+    if n_frames < 20:
+        return {}
+
+    # Compute STFT in chunks to keep peak RAM low even on 4-hour movies
+    b0, b1 = 30, 245  # ~234 Hz .. 1914 Hz at 4 kHz / 512 FFT
+    band_edges = [0, 35, 85, 145, b1 - b0]
+    win = np.hanning(n_fft).astype(np.float32)
+    peaks: list[tuple[int, int]] = []
+    chunk_frames = 16384
+
+    for f_start in range(0, n_frames, chunk_frames):
+        f_end = min(n_frames, f_start + chunk_frames)
+        cnt = f_end - f_start
+        if cnt < 6:
+            break
+        idx = np.arange(n_fft)[None, :] + (np.arange(f_start, f_end)[:, None] * hop)
+        spec = np.abs(np.fft.rfft(pcm[idx] * win, axis=1))
+        sub = np.log1p(spec[:, b0:b1] * 100.0)
+        frame_thresh = sub.mean(axis=1) + 0.50 * sub.std(axis=1)
+
+        for bi in range(4):
+            s, e = band_edges[bi], band_edges[bi + 1]
+            seg = sub[:, s:e]
+            local_idx = np.argmax(seg, axis=1)
+            local_val = seg[np.arange(cnt), local_idx]
+            is_tmax = np.ones(cnt, dtype=bool)
+            for d in (-2, -1, 1, 2):
+                is_tmax &= (local_val >= np.roll(local_val, d))
+            is_tmax[:2] = False
+            is_tmax[-2:] = False
+            keep = is_tmax & (local_val > frame_thresh) & (local_val > 0.30)
+            ts = np.nonzero(keep)[0]
+            fs = (local_idx[ts] + s) // 2  # ~108 bins (7 bits)
+            for t_rel, f_i in zip(ts.tolist(), fs.tolist()):
+                peaks.append((f_start + t_rel, f_i))
+
+    peaks.sort()
+    hashes: dict[int, list[int]] = defaultdict(list)
+    n_p = len(peaks)
+    for i in range(n_p):
+        t1, f1 = peaks[i]
+        paired = 0
+        for j in range(i + 1, n_p):
+            t2, f2 = peaks[j]
+            dt = t2 - t1
+            if dt < 3:
+                continue
+            if dt > 30:
+                break
+            key = (f1 << 13) | (f2 << 6) | dt
+            hashes[key].append(t1)
+            paired += 1
+            if paired >= 4:
+                break
+    return dict(hashes)
+
+
+def _match_audio_landmarks(
+    h_a: dict[int, list[int]],
+    h_b: dict[int, list[int]],
+    hop_sec: float = 256 / 4000.0,
+) -> dict[str, Any]:
+    """
+    Match two audio constellation hash tables via offset-histogram voting.
+    Each shared act (even across different commercial schedules or partial recordings)
+    produces a sharp spike in the offset histogram; unrelated movies stay at random noise.
+    """
+    if not h_a or not h_b:
+        return {"matched": False, "peak_votes": 0, "snr": 0.0, "offset_sec": 0.0, "act_peaks": []}
+
+    # Iterate over the smaller hash table for speed
+    swapped = False
+    if len(h_a) > len(h_b):
+        h_a, h_b = h_b, h_a
+        swapped = True
+
+    offsets: Counter[int] = Counter()
+    for key, ts_a in h_a.items():
+        if len(ts_a) > 35:
+            continue
+        ts_b = h_b.get(key)
+        if not ts_b or len(ts_b) > 35:
+            continue
+        for ta in ts_a:
+            for tb in ts_b:
+                # 0.256s offset bins (4 frames at 64ms hop)
+                offsets[(tb - ta) // 4] += 1
+
+    if not offsets:
+        return {"matched": False, "peak_votes": 0, "snr": 0.0, "offset_sec": 0.0, "act_peaks": []}
+
+    top = offsets.most_common(12)
+    vals = np.array(list(offsets.values()), dtype=np.float32)
+    med = float(np.median(vals))
+    peak_bin, peak_votes = top[0]
+    snr = peak_votes / max(1.0, med)
+    sign = -1.0 if swapped else 1.0
+
+    # Cluster nearby strong bins (within +/-2 bins) into distinct act offsets
+    act_peaks: list[tuple[float, int]] = []
+    used_bins: list[int] = []
+    min_act_votes = max(25, int(med * 10))
+    for b, cnt in top:
+        if cnt < min_act_votes:
+            break
+        if any(abs(b - ub) <= 2 for ub in used_bins):
+            continue
+        used_bins.append(b)
+        act_peaks.append((round(sign * b * 4 * hop_sec, 1), cnt))
+
+    matched = peak_votes >= 25 and snr >= 10.0
+    return {
+        "matched": matched,
+        "peak_votes": int(peak_votes),
+        "snr": round(float(snr), 1),
+        "offset_sec": round(sign * peak_bin * 4 * hop_sec, 1),
+        "act_peaks": act_peaks[:8],
+    }
 
 
 def validate_recording_set(
@@ -174,28 +339,39 @@ def validate_recording_set(
     max_hamming_threshold: float = 9.0,
 ) -> dict[str, Any]:
     """
-    Fast pre-flight set-coherence check before full pipeline ingestion.
-    Detects:
-      - Missing / unreadable / non-video files ('invalid')
-      - Files that do not visually match the rest of the recording set ('mismatch')
-    Returns per-file verdicts, similarity %, duration, resolution, and overall `all_matched`.
+    Hybrid pre-flight set-coherence check before full pipeline ingestion.
+    Combines:
+      1. Shazam-style audio constellation fingerprinting (works across full-length
+         2-hour+ broadcast movies with 30+ min of different commercial breaks,
+         5.1 vs 2.0 downmixes, AND partial recordings anywhere in the timeline!)
+      2. Sliding-window visual dHash + RGB subsequence matching (for short clips
+         <=180s or muted/synthetic recordings).
+    Classifies each file as:
+      - 'full_match': belongs to the set (full or commercial-extended airing)
+      - 'partial_match': partial recording of the same show/movie (kept as donor!)
+      - 'mismatch': unrelated video from a different show/movie (NOT IN SET)
+      - 'invalid': missing or unreadable file
     """
     items: list[dict[str, Any]] = []
-    # Pass 1: ffprobe all files first so we can choose a shared uniform time step
     for raw_path in recording_paths:
         p = Path(raw_path)
         entry: dict[str, Any] = {
             "path": str(p),
             "filename": p.name,
             "status": "invalid",
+            "match_type": "invalid",
             "in_set": False,
             "similarity_pct": 0.0,
             "mean_hamming": 64.0,
+            "inlier_ratio": 0.0,
+            "matched_offset_sec": 0.0,
+            "coverage_pct": 0.0,
             "duration_sec": 0.0,
             "resolution": "",
             "codec": "",
             "reason": "",
             "_frames": [],
+            "_audio": {},
         }
         if not p.exists() or not p.is_file():
             entry["reason"] = "File does not exist on disk"
@@ -211,61 +387,104 @@ def validate_recording_set(
             entry["reason"] = f"Unreadable video file: {exc}"
         items.append(entry)
 
-    probed_durs = [it["duration_sec"] for it in items if it["status"] == "probed"]
-    ref_dur = float(np.median(probed_durs)) if probed_durs else 60.0
-    # Shared uniform time step (~36 samples across the median duration)
-    step_sec = max(0.75, min(60.0, (ref_dur * 0.92) / 36.0))
+    probed_items = [it for it in items if it["status"] == "probed"]
+    probed_durs = [it["duration_sec"] for it in probed_items]
+    max_dur = max(probed_durs) if probed_durs else 60.0
+    min_dur = min(probed_durs) if probed_durs else 60.0
+    use_visual = max_dur <= 180.0
+    step_sec = max(0.75, min(1.5, (min_dur * 0.92) / 18.0)) if use_visual else 1.0
 
-    # Pass 2: sample uniform-grid (dHash, RGB) fingerprints
-    for it in items:
-        if it["status"] != "probed":
-            continue
+    # Extract audio landmarks (and visual fingerprints for short clips) in parallel!
+    def _fingerprint_one(it: dict[str, Any]) -> None:
+        p = Path(it["path"])
         try:
-            frames = _sample_video_fingerprints(Path(it["path"]), it["duration_sec"], step_sec)
-            non_black = sum(1 for f in frames if f is not None)
-            if non_black < 4:
-                it["status"] = "invalid"
-                it["reason"] = "Could not extract enough non-black video frames to fingerprint"
-            else:
-                it["_frames"] = frames
-                it["status"] = "pending"
-        except Exception as exc:
+            it["_audio"] = _extract_audio_landmarks(p)
+        except Exception:
+            it["_audio"] = {}
+        if use_visual or not it["_audio"]:
+            try:
+                it["_frames"] = _sample_video_fingerprints(p, it["duration_sec"], step_sec)
+            except Exception:
+                it["_frames"] = []
+        has_audio = len(it["_audio"]) >= 10
+        has_visual = sum(1 for f in it["_frames"] if f is not None) >= 4
+        if has_audio or has_visual:
+            it["status"] = "pending"
+        else:
             it["status"] = "invalid"
-            it["reason"] = f"Failed to fingerprint video: {exc}"
+            it["match_type"] = "invalid"
+            it["reason"] = "Could not extract enough audio or visual frames to fingerprint"
+
+    if len(probed_items) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(probed_items))) as pool:
+            list(pool.map(_fingerprint_one, probed_items))
+    elif len(probed_items) == 1:
+        _fingerprint_one(probed_items[0])
 
     valid_idxs = [i for i, it in enumerate(items) if it["status"] == "pending"]
 
     if len(valid_idxs) == 1:
         it = items[valid_idxs[0]]
         it["status"] = "match"
+        it["match_type"] = "full_match"
         it["in_set"] = True
         it["similarity_pct"] = 100.0
         it["mean_hamming"] = 0.0
+        it["inlier_ratio"] = 1.0
+        it["coverage_pct"] = 100.0
         it["reason"] = "Single valid recording (ready for commercial removal & restoration)"
     elif len(valid_idxs) >= 2:
-        # Compute pairwise temporal visual distance & duration compatibility
         adj: dict[int, list[int]] = {i: [] for i in valid_idxs}
-        pair_dist: dict[tuple[int, int], float] = {}
-        pair_ham: dict[tuple[int, int], float] = {}
+        pair_info: dict[tuple[int, int], dict[str, Any]] = {}
+
         for pos_a, ia in enumerate(valid_idxs):
             for ib in valid_idxs[pos_a + 1:]:
-                dist, ham = _pairwise_visual_distance(items[ia]["_frames"], items[ib]["_frames"])
-                pair_dist[(ia, ib)] = dist
-                pair_dist[(ib, ia)] = dist
-                pair_ham[(ia, ib)] = ham
-                pair_ham[(ib, ia)] = ham
-                dur_a = items[ia]["duration_sec"]
-                dur_b = items[ib]["duration_sec"]
-                dur_ratio = min(dur_a, dur_b) / max(dur_a, dur_b, 0.01)
-                is_match = (
-                    (dist <= max_distance_threshold and ham <= max_hamming_threshold and dur_ratio >= 0.45)
-                    or (dist <= 6.0 and ham <= 6.0)
+                aud = _match_audio_landmarks(items[ia]["_audio"], items[ib]["_audio"])
+                vis = (
+                    _pairwise_visual_distance(items[ia]["_frames"], items[ib]["_frames"], step_sec=step_sec)
+                    if items[ia]["_frames"] and items[ib]["_frames"]
+                    else {"combined": 64.0, "hamming": 64.0, "inlier_ratio": 0.0, "offset_sec": 0.0, "overlap_frames": 0}
                 )
+                vis_matched = (
+                    vis["combined"] <= max_distance_threshold
+                    and vis["hamming"] <= max_hamming_threshold
+                    and vis["inlier_ratio"] >= 0.35
+                )
+                aud_matched = bool(aud["matched"])
+                is_match = aud_matched or vis_matched
+
+                if aud_matched:
+                    # Convert strong audio SNR (10..500+) to an intuitive 88%..99.9% similarity score
+                    sim_pct = round(min(99.9, 86.0 + 13.9 * min(1.0, np.log1p(aud["snr"]) / np.log1p(500.0))), 1)
+                    offset_sec = aud["offset_sec"]
+                    method = "audio"
+                elif items[ia]["_frames"] and items[ib]["_frames"]:
+                    sim_pct = round(max(0.0, 100.0 * (1.0 - vis["combined"] / 64.0)), 1)
+                    offset_sec = vis["offset_sec"]
+                    method = "visual"
+                else:
+                    sim_pct = round(min(45.0, aud["snr"] * 4.0), 1)
+                    offset_sec = aud["offset_sec"]
+                    method = "audio"
+
+                res_pair = {
+                    "matched": is_match,
+                    "method": method,
+                    "sim_pct": sim_pct,
+                    "hamming": vis["hamming"],
+                    "inlier_ratio": vis["inlier_ratio"],
+                    "offset_sec": offset_sec,
+                    "audio_votes": aud["peak_votes"],
+                    "audio_snr": aud["snr"],
+                    "act_peaks": aud["act_peaks"],
+                }
+                pair_info[(ia, ib)] = res_pair
+                pair_info[(ib, ia)] = {**res_pair, "offset_sec": round(-offset_sec, 1)}
                 if is_match:
                     adj[ia].append(ib)
                     adj[ib].append(ia)
 
-        # Find largest connected component (the core set of matching recordings)
+        # Largest connected component = core recording set
         visited: set[int] = set()
         clusters: list[list[int]] = []
         for i in valid_idxs:
@@ -283,54 +502,80 @@ def validate_recording_set(
             clusters.append(comp)
         clusters.sort(key=len, reverse=True)
         core_cluster = set(clusters[0]) if clusters and len(clusters[0]) >= 2 else set()
+        core_max_dur = max((items[j]["duration_sec"] for j in core_cluster), default=max_dur)
 
         for i in valid_idxs:
             it = items[i]
             peers = [j for j in (core_cluster if core_cluster else valid_idxs) if j != i]
-            best_peer = min(peers, key=lambda j: pair_dist[(i, j)]) if peers else None
-            best_dist = pair_dist[(i, best_peer)] if best_peer is not None else 64.0
-            best_ham = pair_ham[(i, best_peer)] if best_peer is not None else 64.0
-            sim_pct = round(max(0.0, 100.0 * (1.0 - best_dist / 64.0)), 1)
-            it["mean_hamming"] = round(best_ham, 2)
-            it["similarity_pct"] = sim_pct
+            best_peer = max(peers, key=lambda j: (pair_info[(i, j)]["matched"], pair_info[(i, j)]["sim_pct"])) if peers else None
+            info = pair_info[(i, best_peer)] if best_peer is not None else {
+                "matched": False, "method": "audio", "sim_pct": 0.0, "hamming": 64.0,
+                "inlier_ratio": 0.0, "offset_sec": 0.0, "audio_votes": 0, "audio_snr": 0.0, "act_peaks": []
+            }
+            cov_pct = round(min(100.0, 100.0 * it["duration_sec"] / max(core_max_dur, 0.01)), 1)
+            it["similarity_pct"] = info["sim_pct"]
+            it["mean_hamming"] = round(info["hamming"], 2)
+            it["inlier_ratio"] = info["inlier_ratio"]
+            it["matched_offset_sec"] = info["offset_sec"]
+            it["coverage_pct"] = cov_pct
 
             if core_cluster and i in core_cluster:
                 it["status"] = "match"
                 it["in_set"] = True
-                it["reason"] = f"Visual & temporal match with set ({sim_pct}% similarity, Hamming {best_ham:.1f})"
-            else:
-                it["status"] = "mismatch"
-                it["in_set"] = False
-                if not core_cluster:
-                    it["reason"] = (
-                        f"Not part of a matching set — visual/temporal similarity is only {sim_pct}% "
-                        f"(distance {best_dist:.1f} > {max_distance_threshold:.0f}); files appear to be different programs"
-                    )
-                else:
-                    core_durs = [items[j]["duration_sec"] for j in core_cluster]
-                    med_dur = float(np.median(core_durs))
-                    dur_ratio = min(it["duration_sec"], med_dur) / max(it["duration_sec"], med_dur, 0.01)
-                    if dur_ratio < 0.45:
+                if info["method"] == "audio":
+                    n_acts = max(1, len(info["act_peaks"]))
+                    if cov_pct < 70.0:
+                        it["match_type"] = "partial_match"
                         it["reason"] = (
-                            f"Not part of set — duration ({it['duration_sec']:.1f}s vs. set ~{med_dur:.1f}s) "
-                            f"and visual fingerprint ({sim_pct}%, distance {best_dist:.1f}) do not match"
+                            f"Partial recording audio match ({cov_pct:.0f}% of set runtime, "
+                            f"{info['audio_votes']} landmark hits, {info['audio_snr']}x SNR, "
+                            f"offset {info['offset_sec']:+.1f}s) — kept as rescue donor"
                         )
                     else:
+                        it["match_type"] = "full_match"
                         it["reason"] = (
-                            f"Not part of set — visual/temporal fingerprint mismatch ({sim_pct}% similarity, "
-                            f"Hamming {best_ham:.1f} vs. limit {max_hamming_threshold:.1f}); appears to be a different show/episode"
+                            f"Audio constellation match ({info['audio_votes']} landmark hits, "
+                            f"{info['audio_snr']}x SNR across {n_acts} aligned act offset(s))"
                         )
+                else:
+                    if cov_pct < 70.0:
+                        it["match_type"] = "partial_match"
+                        it["reason"] = (
+                            f"Partial recording visual match ({cov_pct:.0f}% of set runtime, "
+                            f"{info['sim_pct']}% similarity, Hamming {info['hamming']:.1f}, "
+                            f"offset {info['offset_sec']:+.1f}s) — kept as rescue donor"
+                        )
+                    else:
+                        it["match_type"] = "full_match"
+                        it["reason"] = f"Visual & temporal match with set ({info['sim_pct']}% similarity, Hamming {info['hamming']:.1f})"
+            else:
+                it["status"] = "mismatch"
+                it["match_type"] = "mismatch"
+                it["in_set"] = False
+                if info["method"] == "audio":
+                    it["reason"] = (
+                        f"Not part of set — no audio constellation match at any timeline offset "
+                        f"({info['audio_votes']} hits, {info['audio_snr']}x SNR); appears to be a different show/movie"
+                    )
+                else:
+                    it["reason"] = (
+                        f"Not part of set — no matching subsequence found at any timeline offset "
+                        f"({info['sim_pct']}% similarity, Hamming {info['hamming']:.1f} vs. limit {max_hamming_threshold:.1f}); "
+                        "appears to be a different show/episode"
+                    )
 
-    # Strip private _frames before returning
     clean_files = [{k: v for k, v in it.items() if not k.startswith("_")} for it in items]
     mismatched = [f for f in clean_files if not f["in_set"]]
+    partial_count = sum(1 for f in clean_files if f["match_type"] == "partial_match")
     return {
         "all_matched": len(mismatched) == 0 and len(clean_files) >= 1,
         "matched_count": sum(1 for f in clean_files if f["in_set"]),
+        "partial_count": partial_count,
         "mismatched_count": len(mismatched),
         "files": clean_files,
         "summary": (
-            f"All {len(clean_files)} file(s) verified as part of the same recording set."
+            f"All {len(clean_files)} file(s) verified as part of the same recording set"
+            + (f" (including {partial_count} partial recording)." if partial_count else ".")
             if len(mismatched) == 0 and len(clean_files) >= 1
             else f"{len(mismatched)} of {len(clean_files)} file(s) do not belong to this set."
         ),
@@ -390,34 +635,92 @@ def align_versions(
     alt_idx: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """
-    Align alt_idx to base_idx via 64-bit dHash Hamming similarity across +/-25s candidate offsets
-    (handles arbitrary start-of-program lead-in differences + verifies frame-level match confidence).
+    Full-timeline coarse-to-fine 64-bit dHash subsequence aligner.
+    Handles arbitrary start-of-program lead-in differences AND partial recordings
+    that only cover a slice of the show/movie (e.g., DVR started mid-episode)
+    at a completely different location in the timeline.
     """
     if not base_idx or not alt_idx:
-        return {"aligned": False, "offset_sec": 0.0, "mean_hamming": 64.0, "similarity_pct": 0.0}
+        return {
+            "aligned": False,
+            "partial_match": False,
+            "offset_sec": 0.0,
+            "mean_hamming": 64.0,
+            "similarity_pct": 0.0,
+            "overlap_coverage_pct": 0.0,
+        }
 
+    base_map = {round(e["show_t"] * 4): e for e in base_idx}
     alt_map = {round(e["show_t"] * 4): e for e in alt_idx}
-    best_off = 0.0
-    best_ham = 64.0
-    for shift_steps in range(-100, 101):  # +/- 25.0 seconds search window
+    max_base_k = max(base_map.keys())
+    max_alt_k = max(alt_map.keys())
+
+    # Require overlap relative to the SHORTER clip so partial recordings can align anywhere
+    shorter_len = min(len(base_idx), len(alt_idx))
+    min_ov_coarse = max(6, shorter_len // 5)
+    min_ov_fine = max(8, shorter_len // 3)
+
+    # Stage 1: Coarse scan across the entire timeline in 1.0s (4-step) increments
+    coarse_hits: list[tuple[float, int]] = []
+    base_probe = base_idx[::2]
+    for shift_steps in range(-max_base_k, max_alt_k + 1, 4):
         hams = []
-        for e in base_idx[::2]:
+        for e in base_probe:
             k = round(e["show_t"] * 4) + shift_steps
             ae = alt_map.get(k)
             if ae is not None:
                 hams.append(_hamming64(e["dhash"], ae["dhash"]))
-        if len(hams) >= max(8, len(base_idx) // 6):
-            m = float(np.mean(hams))
-            if m < best_ham:
-                best_ham = m
-                best_off = shift_steps * 0.25
+        if len(hams) >= min_ov_coarse:
+            # 35th percentile tolerates commercial-cut differences while keeping tight subsequence match
+            score = float(np.percentile(hams, 35))
+            coarse_hits.append((score, shift_steps))
+
+    if not coarse_hits:
+        return {
+            "aligned": False,
+            "partial_match": False,
+            "offset_sec": 0.0,
+            "mean_hamming": 64.0,
+            "similarity_pct": 0.0,
+            "overlap_coverage_pct": 0.0,
+        }
+
+    coarse_hits.sort(key=lambda x: x[0])
+    top_centers = [s for _, s in coarse_hits[:6]]
+
+    # Stage 2: Fine 0.25s refinement around the top coarse peaks
+    best_off = 0.0
+    best_ham = 64.0
+    best_ov = 0
+    seen_shifts: set[int] = set()
+    for center in top_centers:
+        for shift_steps in range(center - 6, center + 7):
+            if shift_steps in seen_shifts:
+                continue
+            seen_shifts.add(shift_steps)
+            hams = []
+            for e in base_idx:
+                k = round(e["show_t"] * 4) + shift_steps
+                ae = alt_map.get(k)
+                if ae is not None:
+                    hams.append(_hamming64(e["dhash"], ae["dhash"]))
+            if len(hams) >= min_ov_fine:
+                m = float(np.percentile(hams, 35))
+                if m < best_ham:
+                    best_ham = m
+                    best_off = shift_steps * 0.25
+                    best_ov = len(hams)
 
     sim_pct = round(max(0.0, 100.0 * (1.0 - best_ham / 64.0)), 2)
+    cov_pct = round(min(100.0, 100.0 * best_ov / max(1, len(base_idx))), 1)
+    is_aligned = best_ham < 14.0
     return {
-        "aligned": best_ham < 16.0,
+        "aligned": is_aligned,
+        "partial_match": is_aligned and cov_pct < 72.0,
         "offset_sec": round(best_off, 3),
         "mean_hamming": round(best_ham, 2),
         "similarity_pct": sim_pct,
+        "overlap_coverage_pct": cov_pct,
     }
 
 
@@ -526,6 +829,69 @@ def plan_best_master_splice(
     base = enriched[0]
     base_stream = base["analysis"]["stream"]
     base_dur = base["content_duration_sec"]
+    single_file_mode = len(enriched) == 1
+
+    # Single-file mode: skip multi-version alignment & cross-version rescue splicing;
+    # limit scope strictly to commercial removal, lip-sync verification, and
+    # compression/interlacing artifact removal.
+    if single_file_mode:
+        edl_segments: list[dict[str, Any]] = []
+        show_cur = 0.0
+        for seg in base["commercials"]["show_segments"]:
+            dur = seg["end_sec"] - seg["start_sec"]
+            if dur <= 0.08:
+                continue
+            edl_segments.append({
+                "source_path": base["path"],
+                "version_id": base["version_id"],
+                "version_label": base["label"],
+                "start_sec": round(seg["start_sec"], 3),
+                "end_sec": round(seg["end_sec"], 3),
+                "show_start": round(show_cur, 3),
+                "show_end": round(show_cur + dur, 3),
+                "label": f"base_{base['version_id']}",
+                "is_rescue_splice": False,
+            })
+            show_cur += dur
+
+        return {
+            "single_file_mode": True,
+            "allowed_operations": [
+                "commercial_detection_and_removal",
+                "lipsync_verification",
+                "compression_artifact_removal",
+                "interlacing_artifact_removal",
+            ],
+            "base_version_id": base["version_id"],
+            "base_label": base["label"],
+            "version_rankings": [
+                {
+                    "version_id": base["version_id"],
+                    "label": base["label"],
+                    "rank_score": base["rank_score"],
+                    "overall_quality": round(base["analysis"]["quality"]["overall_score"], 1),
+                    "integrity_score": round(base["analysis"]["quality"]["integrity_score"], 1),
+                    "compression_score": round(base["analysis"]["quality"]["compression_score"], 1),
+                    "deinterlace_score": round(base["analysis"]["quality"]["deinterlace_score"], 1),
+                    "bug_cleanliness_score": round(base["analysis"]["quality"]["bug_cleanliness_score"], 1),
+                    "deinterlace_class": base["analysis"]["deinterlace"]["classification"],
+                    "baked_dropouts": base["in_show_dropouts"],
+                    "freezes": base["in_show_freezes"],
+                    "transient_banners": base["in_show_banners"],
+                    "completeness_ratio": base["completeness_ratio"],
+                }
+            ],
+            "alignments": [],
+            "mismatched_versions": [],
+            "rescue_splices": [],
+            "projected_master_score": round(base["analysis"]["quality"]["overall_score"], 1),
+            "edl": {
+                "mode": "smart_boundary",
+                "keyframe_snap_tolerance_sec": 0.12,
+                "segments": edl_segments,
+            },
+            "difficult_judgments": [],
+        }
 
     alignments: list[dict[str, Any]] = []
     mismatched_versions: list[dict[str, Any]] = []
@@ -723,6 +1089,7 @@ def plan_best_master_splice(
     projected_overall = min(99.0, round(base["analysis"]["quality"]["overall_score"] + len(rescue_splices) * 8.5, 1))
 
     return {
+        "single_file_mode": False,
         "base_version_id": base["version_id"],
         "base_label": base["label"],
         "version_rankings": [
