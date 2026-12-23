@@ -28,14 +28,40 @@ if(VIDCLEAN_ENABLE_CUDA)
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
     # Tesla P40 is Pascal GP102 (sm_61); CUDA 12.9 is the final toolkit supporting sm_61.
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 61)
     endif()
-    list(APPEND CORE_SOURCES
+    set(CUDA_CORE_SOURCES
         cuda/defect_kernels.cu
         cuda/commercial_kernels.cu
+        cuda/tiered_memory.cu
         src/comdetect.cpp
+    )
+    list(APPEND CORE_SOURCES ${CUDA_CORE_SOURCES})
+
+    # Shared library for in-process GPU-resident Python backend (`libvidclean_core.so`)
+    add_library(vidclean_core SHARED
+        ${CUDA_CORE_SOURCES}
+        src/c_api.cpp
+    )
+    target_include_directories(vidclean_core PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(vidclean_core PRIVATE
+        PkgConfig::AVFORMAT
+        PkgConfig::AVCODEC
+        PkgConfig::AVUTIL
+        PkgConfig::SWSCALE
+        PkgConfig::SWRESAMPLE
+        nlohmann_json::nlohmann_json
+        Threads::Threads
+    )
+    target_compile_definitions(vidclean_core PRIVATE VIDCLEAN_HAS_CUDA=1)
+    target_compile_options(vidclean_core PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -O3>
+        $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wno-unused-parameter>
     )
 endif()
 

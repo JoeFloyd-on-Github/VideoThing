@@ -1,4 +1,5 @@
 #include "vidclean/commercial_kernels.hpp"
+#include "vidclean/tiered_memory.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -512,22 +513,29 @@ double deep_inspect_end_for_fade_in(
 
 } // namespace
 
-CommDetectResult run_commercial_signal_detection(
-    const std::string& video_path,
+namespace {
+
+CommDetectResult run_comdetect_on_format(
+    AVFormatContext* fmt,
+    const std::string& label_path,
     int cuda_device
 ) {
     auto t_start = std::chrono::steady_clock::now();
     CommDetectResult result;
-    result.video_path = video_path;
+    result.video_path = label_path;
 
-    // Initialize FFmpeg NVDEC CUDA device context FIRST with primary_ctx=1 so FFmpeg NVDEC and
-    // CUDA Runtime (CudaCommercialEngine) share the exact same primary CUDA context with zero conflict!
+    // Initialize FFmpeg NVDEC CUDA device context: try primary_ctx=1 first (shared primary context),
+    // and fall back to standard AV_HWDEVICE_TYPE_CUDA if PyTorch/CUDA already initialized primary ctx
+    // (UVA still keeps NVDEC frames 100% in GPU VRAM with zero host copies!).
     AVBufferRef* hw_device_ctx = nullptr;
     AVDictionary* hw_opts = nullptr;
     av_dict_set(&hw_opts, "primary_ctx", "1", 0);
     std::string dev_str = std::to_string(cuda_device);
     bool nvdec_active = (av_hwdevice_ctx_create(&hw_device_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), hw_opts, 0) == 0);
     av_dict_free(&hw_opts);
+    if (!nvdec_active) {
+        nvdec_active = (av_hwdevice_ctx_create(&hw_device_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), nullptr, 0) == 0);
+    }
 
     CudaCommercialEngine engine(cuda_device);
     if (!engine.is_ready()) {
@@ -535,21 +543,9 @@ CommDetectResult run_commercial_signal_detection(
         throw std::runtime_error("CUDA Commercial Engine failed to initialize on GPU");
     }
 
-    AVFormatContext* fmt = nullptr;
-    if (avformat_open_input(&fmt, video_path.c_str(), nullptr, nullptr) < 0) {
-        if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
-        throw std::runtime_error("Failed to open video: " + video_path);
-    }
-    if (avformat_find_stream_info(fmt, nullptr) < 0) {
-        avformat_close_input(&fmt);
-        if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
-        throw std::runtime_error("Failed to probe stream info: " + video_path);
-    }
-
     int vst_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     int ast_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
     if (vst_idx < 0) {
-        avformat_close_input(&fmt);
         if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
         throw std::runtime_error("No video stream found");
     }
@@ -1016,11 +1012,45 @@ CommDetectResult run_commercial_signal_detection(
     if (adec) avcodec_free_context(&adec);
     avcodec_free_context(&vdec);
     if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
-    avformat_close_input(&fmt);
 
     auto t_end = std::chrono::steady_clock::now();
     result.elapsed_sec = std::chrono::duration<double>(t_end - t_start).count();
     return result;
+}
+
+} // namespace
+
+CommDetectResult run_commercial_signal_detection(
+    const std::string& video_path,
+    int cuda_device
+) {
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, video_path.c_str(), nullptr, nullptr) < 0) {
+        throw std::runtime_error("Failed to open video: " + video_path);
+    }
+    if (avformat_find_stream_info(fmt, nullptr) < 0) {
+        avformat_close_input(&fmt);
+        throw std::runtime_error("Failed to probe stream info: " + video_path);
+    }
+    try {
+        CommDetectResult res = run_comdetect_on_format(fmt, video_path, cuda_device);
+        avformat_close_input(&fmt);
+        return res;
+    } catch (...) {
+        avformat_close_input(&fmt);
+        throw;
+    }
+}
+
+CommDetectResult run_commercial_signal_detection_tiered(
+    const TieredMemoryBuffer& buf,
+    int cuda_device
+) {
+    TieredAvFormat tav;
+    if (!tav.open(buf)) {
+        throw std::runtime_error("Failed to open TieredMemoryBuffer via custom AVIOContext: " + buf.source_path());
+    }
+    return run_comdetect_on_format(tav.fmt, buf.source_path(), cuda_device);
 }
 
 } // namespace vidclean

@@ -1,0 +1,355 @@
+#include "vidclean/tiered_memory.hpp"
+
+#include <cuda_runtime.h>
+extern "C" {
+#include <libavformat/avformat.h>
+#include <libavformat/avio.h>
+}
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace vidclean {
+
+namespace {
+
+constexpr size_t kGpuHeadroomBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;  // 4 GiB reserved for compute/NVDEC
+constexpr size_t kHostHeadroomBytes = 3ULL * 1024ULL * 1024ULL * 1024ULL; // 3 GiB reserved for OS/Python
+constexpr size_t kIngestChunkBytes = 16ULL * 1024ULL * 1024ULL;           // 16 MiB pinned staging chunk
+constexpr int kAvioBufBytes = 1 * 1024 * 1024;                            // 1 MiB FFmpeg AVIO read window
+
+size_t get_host_mem_available_bytes() {
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            std::istringstream iss(line.substr(13));
+            size_t kb = 0;
+            iss >> kb;
+            return kb * 1024ULL;
+        }
+    }
+    return 0;
+}
+
+int pick_storage_gpu(size_t needed_bytes, int prefer_gpu) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) return -1;
+
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+
+    auto check_gpu = [&](int dev, size_t& out_free) -> bool {
+        if (dev < 0 || dev >= count) return false;
+        if (cudaSetDevice(dev) != cudaSuccess) return false;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+        out_free = free_b;
+        return free_b >= needed_bytes + kGpuHeadroomBytes;
+    };
+
+    int chosen = -1;
+    if (prefer_gpu >= 0 && prefer_gpu < count) {
+        size_t fb = 0;
+        if (check_gpu(prefer_gpu, fb)) chosen = prefer_gpu;
+    }
+    if (chosen < 0) {
+        size_t best_free = 0;
+        // Prefer secondary GPUs (1..count-1) on ties so GPU 0 stays maximally free for NVDEC/compute
+        for (int dev = count - 1; dev >= 0; --dev) {
+            size_t fb = 0;
+            if (check_gpu(dev, fb) && fb > best_free) {
+                best_free = fb;
+                chosen = dev;
+            }
+        }
+    }
+
+    cudaSetDevice(prev_dev);
+    return chosen;
+}
+
+struct AvioReadState {
+    const TieredMemoryBuffer* buf = nullptr;
+    int64_t pos = 0;
+};
+
+int avio_read_cb(void* opaque, uint8_t* dst, int buf_size) {
+    auto* st = static_cast<AvioReadState*>(opaque);
+    if (!st || !st->buf || buf_size <= 0) return AVERROR_EOF;
+    int64_t rem = st->buf->size_bytes() - st->pos;
+    if (rem <= 0) return AVERROR_EOF;
+    int64_t to_read = std::min<int64_t>(rem, buf_size);
+    int64_t got = st->buf->read_at(st->pos, dst, to_read);
+    if (got <= 0) return AVERROR_EOF;
+    st->pos += got;
+    return (int)got;
+}
+
+int64_t avio_seek_cb(void* opaque, int64_t offset, int whence) {
+    auto* st = static_cast<AvioReadState*>(opaque);
+    if (!st || !st->buf) return -1;
+    if (whence == AVSEEK_SIZE) return st->buf->size_bytes();
+    int64_t next = st->pos;
+    if (whence == SEEK_SET) next = offset;
+    else if (whence == SEEK_CUR) next = st->pos + offset;
+    else if (whence == SEEK_END) next = st->buf->size_bytes() + offset;
+    else return -1;
+    if (next < 0 || next > st->buf->size_bytes()) return -1;
+    st->pos = next;
+    return st->pos;
+}
+
+} // namespace
+
+TieredMemoryBuffer::~TieredMemoryBuffer() {
+    release();
+}
+
+void TieredMemoryBuffer::release() {
+    if (d_vram_ptr_) {
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        if (gpu_device_ >= 0) cudaSetDevice(gpu_device_);
+        cudaFree(d_vram_ptr_);
+        cudaSetDevice(prev_dev);
+        d_vram_ptr_ = nullptr;
+    }
+    host_buf_.clear();
+    host_buf_.shrink_to_fit();
+    if (disk_fd_ >= 0) {
+        ::close(disk_fd_);
+        disk_fd_ = -1;
+    }
+    tier_ = MemoryTier::NONE;
+    gpu_device_ = -1;
+    size_bytes_ = 0;
+}
+
+bool TieredMemoryBuffer::ingest_from_file(const std::string& file_path, int prefer_storage_gpu) {
+    release();
+    auto t0 = std::chrono::steady_clock::now();
+
+    struct stat st {};
+    if (::stat(file_path.c_str(), &st) != 0 || st.st_size <= 0) {
+        return false;
+    }
+    int64_t fsz = (int64_t)st.st_size;
+    int fd = ::open(file_path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+
+    source_path_ = file_path;
+    size_bytes_ = fsz;
+
+    // === TIER 1: GPU VRAM ===
+    int target_gpu = pick_storage_gpu((size_t)fsz, prefer_storage_gpu);
+    if (target_gpu >= 0) {
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(target_gpu);
+        uint8_t* d_ptr = nullptr;
+        if (cudaMalloc(&d_ptr, (size_t)fsz) == cudaSuccess) {
+            uint8_t* h_stage = nullptr;
+            bool pinned = (cudaHostAlloc(&h_stage, kIngestChunkBytes, cudaHostAllocDefault) == cudaSuccess);
+            std::vector<uint8_t> fallback_stage;
+            if (!pinned) {
+                fallback_stage.resize(kIngestChunkBytes);
+                h_stage = fallback_stage.data();
+            }
+
+            int64_t off = 0;
+            bool ok = true;
+            while (off < fsz) {
+                size_t want = (size_t)std::min<int64_t>((int64_t)kIngestChunkBytes, fsz - off);
+                ssize_t rd = ::pread(fd, h_stage, want, off);
+                if (rd <= 0) { ok = false; break; }
+                if (cudaMemcpy(d_ptr + off, h_stage, (size_t)rd, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    ok = false;
+                    break;
+                }
+                off += rd;
+            }
+            if (pinned) cudaFreeHost(h_stage);
+            cudaSetDevice(prev_dev);
+
+            if (ok && off == fsz) {
+                ::close(fd);
+                d_vram_ptr_ = d_ptr;
+                gpu_device_ = target_gpu;
+                tier_ = MemoryTier::GPU_VRAM;
+                ingest_elapsed_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                return true;
+            }
+            cudaSetDevice(target_gpu);
+            cudaFree(d_ptr);
+            cudaSetDevice(prev_dev);
+        } else {
+            cudaSetDevice(prev_dev);
+        }
+    }
+
+    // === TIER 2: HOST RAM ===
+    size_t host_avail = get_host_mem_available_bytes();
+    if (host_avail >= (size_t)fsz + kHostHeadroomBytes) {
+        try {
+            host_buf_.resize((size_t)fsz);
+            int64_t off = 0;
+            bool ok = true;
+            while (off < fsz) {
+                size_t want = (size_t)std::min<int64_t>((int64_t)kIngestChunkBytes, fsz - off);
+                ssize_t rd = ::pread(fd, host_buf_.data() + off, want, off);
+                if (rd <= 0) { ok = false; break; }
+                off += rd;
+            }
+            if (ok && off == fsz) {
+                ::close(fd);
+                tier_ = MemoryTier::HOST_RAM;
+                ingest_elapsed_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                return true;
+            }
+            host_buf_.clear();
+            host_buf_.shrink_to_fit();
+        } catch (...) {
+            host_buf_.clear();
+            host_buf_.shrink_to_fit();
+        }
+    }
+
+    // === TIER 3: DISK FALLBACK (Last Resort) ===
+    disk_fd_ = fd;
+    tier_ = MemoryTier::DISK_FALLBACK;
+    ingest_elapsed_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+int64_t TieredMemoryBuffer::read_at(int64_t offset, uint8_t* dst, int64_t nbytes) const {
+    if (!is_valid() || !dst || offset < 0 || offset >= size_bytes_ || nbytes <= 0) return 0;
+    int64_t to_read = std::min(nbytes, size_bytes_ - offset);
+
+    if (tier_ == MemoryTier::GPU_VRAM && d_vram_ptr_) {
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        if (prev_dev != gpu_device_) cudaSetDevice(gpu_device_);
+        cudaError_t err = cudaMemcpy(dst, d_vram_ptr_ + offset, (size_t)to_read, cudaMemcpyDeviceToHost);
+        if (prev_dev != gpu_device_) cudaSetDevice(prev_dev);
+        return (err == cudaSuccess) ? to_read : -1;
+    }
+    if (tier_ == MemoryTier::HOST_RAM && !host_buf_.empty()) {
+        std::memcpy(dst, host_buf_.data() + offset, (size_t)to_read);
+        return to_read;
+    }
+    if (tier_ == MemoryTier::DISK_FALLBACK && disk_fd_ >= 0) {
+        ssize_t rd = ::pread(disk_fd_, dst, (size_t)to_read, offset);
+        return (rd > 0) ? (int64_t)rd : 0;
+    }
+    return 0;
+}
+
+TieredAvFormat::~TieredAvFormat() {
+    close();
+}
+
+bool TieredAvFormat::open(const TieredMemoryBuffer& buf) {
+    close();
+    if (!buf.is_valid()) return false;
+
+    uint8_t* io_buf = static_cast<uint8_t*>(av_malloc(kAvioBufBytes));
+    if (!io_buf) return false;
+
+    auto* st = new AvioReadState{&buf, 0};
+    avio = avio_alloc_context(io_buf, kAvioBufBytes, 0, st, avio_read_cb, nullptr, avio_seek_cb);
+    if (!avio) {
+        av_free(io_buf);
+        delete st;
+        return false;
+    }
+    state = st;
+
+    fmt = avformat_alloc_context();
+    if (!fmt) {
+        close();
+        return false;
+    }
+    fmt->pb = avio;
+    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+
+    if (avformat_open_input(&fmt, nullptr, nullptr, nullptr) < 0) {
+        fmt = nullptr; // avformat_open_input frees fmt on failure
+        close();
+        return false;
+    }
+    if (avformat_find_stream_info(fmt, nullptr) < 0) {
+        close();
+        return false;
+    }
+    return true;
+}
+
+void TieredAvFormat::close() {
+    if (fmt) {
+        avformat_close_input(&fmt);
+        fmt = nullptr;
+    }
+    if (avio) {
+        if (avio->buffer) av_freep(&avio->buffer);
+        avio_context_free(&avio);
+        avio = nullptr;
+    }
+    if (state) {
+        delete static_cast<AvioReadState*>(state);
+        state = nullptr;
+    }
+}
+
+TieredVideoStore& TieredVideoStore::instance() {
+    static TieredVideoStore s;
+    return s;
+}
+
+int64_t TieredVideoStore::ingest_file(const std::string& path, int prefer_storage_gpu) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = by_path_.find(path);
+        if (it != by_path_.end() && by_handle_.count(it->second)) {
+            return it->second;
+        }
+    }
+    auto buf = std::make_shared<TieredMemoryBuffer>();
+    if (!buf->ingest_from_file(path, prefer_storage_gpu)) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    int64_t h = next_handle_++;
+    by_handle_[h] = std::move(buf);
+    by_path_[path] = h;
+    return h;
+}
+
+std::shared_ptr<TieredMemoryBuffer> TieredVideoStore::get(int64_t handle) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_handle_.find(handle);
+    return (it != by_handle_.end()) ? it->second : nullptr;
+}
+
+bool TieredVideoStore::release(int64_t handle) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_handle_.find(handle);
+    if (it == by_handle_.end()) return false;
+    by_path_.erase(it->second->source_path());
+    by_handle_.erase(it);
+    return true;
+}
+
+void TieredVideoStore::release_all() {
+    std::lock_guard<std::mutex> lk(mu_);
+    by_handle_.clear();
+    by_path_.clear();
+}
+
+} // namespace vidclean

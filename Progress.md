@@ -85,10 +85,10 @@
 ## 4. Planned Next Steps / Active Implementation Plan
 
 ### GPU-VRAM-First Single-Process Architecture (`libvidclean_core.so` + 3-Tier Store)
-1. **Phase 1 (In Progress): `TieredMemoryBuffer` (`GPU VRAM → Host RAM → Disk`) + `libvidclean_core.so` + VRAM-Backed `comdetect`:**
-   - Implement `TieredMemoryBuffer` & `TieredVideoStore` (`core-cpp/include/vidclean/tiered_memory.hpp`, `core-cpp/cuda/tiered_memory.cu`) allocating source bitstreams into **Tier 1 GPU VRAM** (auto-selecting P40 with most free VRAM, keeping `>= 4 GB` headroom), spilling to **Tier 2 Host RAM**, and falling back to **Tier 3 Disk** only as last resort.
-   - Expose custom FFmpeg `AVIOContext` reader/writer directly over `TieredMemoryBuffer` so each source file is read from disk **once**.
-   - Build `libvidclean_core.so` C ABI (`core-cpp/include/vidclean/c_api.h`, `core-cpp/src/c_api.cpp`) + Python `ctypes` bridge (`ai-workers/vidclean_ai/gpu_store.py`) and wire Stage 2 `comdetect` to decode directly from the VRAM-resident bitstream.
+1. **Phase 1 (COMPLETED):** `TieredMemoryBuffer` (`GPU VRAM → Host RAM → Disk`) + `libvidclean_core.so` + VRAM-Backed `comdetect`:
+   - Implemented `TieredMemoryBuffer`, `TieredAvFormat` (custom FFmpeg `AVIOContext`), and `TieredVideoStore` (`core-cpp/include/vidclean/tiered_memory.hpp`, `core-cpp/cuda/tiered_memory.cu`), allocating source bitstreams into **Tier 1 GPU VRAM** (auto-selecting P40 with most free VRAM, keeping `>= 4 GiB` headroom), spilling to **Tier 2 Host RAM**, and falling back to **Tier 3 Disk** only as last resort.
+   - Built `libvidclean_core.so` C ABI (`core-cpp/include/vidclean/c_api.h`, `core-cpp/src/c_api.cpp`) + Python `ctypes` bridge (`ai-workers/vidclean_ai/gpu_store.py`) and wired Stage 2 `commercial_detector.py` to decode directly from the VRAM-resident bitstream.
+   - **Verified on 2-hour 1080p60 *Jingle Around The Clock 2018* (`5.05 GB`):** ingested from disk once into **GPU #1 VRAM (`tier=gpu_vram`) in `3.5s`** (`19.5 GB` free on GPU #1, `23.4 GB` free on GPU #0), ran `nvdec_zerocopy_cuda_sm61_fp32` `comdetect` directly from GPU #1 VRAM (`8/8` breaks, `0.456s` Start MAE, `0.171s` End MAE, `0.313s` overall 16-edge MAE), and cleanly released VRAM (`4,974 MiB → 156 MiB`).
 2. **Phase 2: Fused GPU Cut + Artifact Repair + NVENC Remaster in VRAM:**
    - Single-pass NVDEC (kept show segments from VRAM-resident `TieredMemoryBuffer`) → GPU CUDA deinterlacing / artifact repair kernels → NVENC writing directly into an output `TieredMemoryBuffer` in VRAM (spilling to Host RAM → Disk only if needed).
 3. **Phase 3: GPU-Resident Lip-Sync & In-Memory Final Resync:**

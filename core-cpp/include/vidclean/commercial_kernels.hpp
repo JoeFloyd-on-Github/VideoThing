@@ -154,9 +154,16 @@ private:
     size_t d_audio_bins_cap_ = 0;
 };
 
-// Entry point for `vidclean-core comdetect`
+class TieredMemoryBuffer;
+
+// Entry points for `vidclean-core comdetect` (file path or resident TieredMemoryBuffer in GPU VRAM / Host RAM)
 CommDetectResult run_commercial_signal_detection(
     const std::string& video_path,
+    int cuda_device = 0
+);
+
+CommDetectResult run_commercial_signal_detection_tiered(
+    const TieredMemoryBuffer& buf,
     int cuda_device = 0
 );
 

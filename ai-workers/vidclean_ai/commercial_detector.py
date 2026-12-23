@@ -69,26 +69,47 @@ def detect_commercials(
         import os as _os
         import subprocess as _sub
         from pathlib import Path as _Path
+        from .gpu_store import GpuVideoStore
 
-        repo_root = _Path(_os.environ.get("VIDCLEAN_ROOT", _Path(__file__).resolve().parents[2]))
-        core_bin = repo_root / "core-cpp" / "build" / "vidclean-core"
-        if core_bin.exists():
+        cd: dict[str, Any] | None = None
+        store = GpuVideoStore.instance()
+        if store.available:
             if progress_cb:
-                progress_cb(1, 3, "Running CUDA sm_61 Audio+Video Signal Processing & DP Break Solver...")
+                progress_cb(1, 3, "Ingesting source into 3-Tier GPU VRAM Store & running zero-copy NVDEC CUDA comdetect...")
             if cancel_check:
                 cancel_check()
-            res_p = _sub.run(
-                [str(core_bin), "comdetect", video_path, "--gpu", "0"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if res_p.returncode == 0 and res_p.stdout.strip():
+            try:
+                cd = store.comdetect_from_vram(video_path, compute_gpu=0, prefer_storage_gpu=-1)
+            except Exception:
+                cd = None
+
+        if cd is None:
+            repo_root = _Path(_os.environ.get("VIDCLEAN_ROOT", _Path(__file__).resolve().parents[2]))
+            core_bin = repo_root / "core-cpp" / "build" / "vidclean-core"
+            if core_bin.exists():
+                if progress_cb:
+                    progress_cb(1, 3, "Running CUDA sm_61 Audio+Video Signal Processing & DP Break Solver...")
+                if cancel_check:
+                    cancel_check()
+                res_p = _sub.run(
+                    [str(core_bin), "comdetect", video_path, "--gpu", "0"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res_p.returncode == 0 and res_p.stdout.strip():
+                    try:
+                        cd = _json.loads(res_p.stdout)
+                    except Exception:
+                        cd = None
+
+        if cd is not None:
+            if True:
                 try:
-                    cd = _json.loads(res_p.stdout)
                     breaks = cd.get("breaks") or []
+                    tier_tag = cd.get("storage_tier", "disk")
                     if progress_cb:
-                        progress_cb(3, 3, f"CUDA Signal DP found {len(breaks)} commercial breaks in {cd.get('elapsed_sec', 0.0):.1f}s")
+                        progress_cb(3, 3, f"CUDA Signal DP ({tier_tag}) found {len(breaks)} commercial breaks in {cd.get('elapsed_sec', 0.0):.1f}s")
                     commercials_out: list[dict[str, Any]] = []
                     djs_out: list[dict[str, Any]] = []
                     for idx_b, b in enumerate(breaks, start=1):
@@ -97,7 +118,7 @@ def detect_commercials(
                         conf = float(b.get("confidence", 0.8))
                         needs_rev = bool(b.get("needs_review", True))
                         reason = str(b.get("reasoning", ""))
-                        eng = f"cuda_signal_dp ({cd.get('dominant_bug_name', 'none')} BUG)"
+                        eng = f"cuda_signal_dp ({cd.get('dominant_bug_name', 'none')} BUG, {tier_tag})"
                         commercials_out.append({
                             "id": f"ad_{idx_b}",
                             "start_sec": s_t,
