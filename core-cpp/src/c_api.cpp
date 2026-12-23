@@ -1,5 +1,6 @@
 #include "vidclean/c_api.h"
 #include "vidclean/commercial_kernels.hpp"
+#include "vidclean/gpu_remaster.hpp"
 #include "vidclean/tiered_memory.hpp"
 
 #include <nlohmann/json.hpp>
@@ -96,6 +97,62 @@ char* vidclean_comdetect_handle(int64_t handle, int compute_gpu) {
     } catch (const std::exception& e) {
         return dup_cstr(json({{"error", e.what()}}).dump());
     }
+}
+
+char* vidclean_remaster_handle(
+    int64_t src_handle,
+    const char* segments_json,
+    int enable_decomb,
+    int enable_deblock,
+    int target_bitrate_kbps,
+    int compute_gpu,
+    int prefer_storage_gpu
+) {
+    auto src = vidclean::TieredVideoStore::instance().get(src_handle);
+    if (!src) {
+        return dup_cstr(json({{"error", "invalid_src_handle"}}).dump());
+    }
+    try {
+        std::vector<std::pair<double, double>> segs;
+        if (segments_json && segments_json[0]) {
+            auto arr = json::parse(segments_json);
+            for (const auto& item : arr) {
+                if (item.is_array() && item.size() >= 2) {
+                    segs.emplace_back(item[0].get<double>(), item[1].get<double>());
+                }
+            }
+        }
+        vidclean::RemasterOptions opts;
+        opts.enable_decomb = (enable_decomb != 0);
+        opts.enable_deblock = (enable_deblock != 0);
+        opts.target_bitrate_kbps = target_bitrate_kbps;
+        opts.compute_gpu = compute_gpu;
+        opts.prefer_storage_gpu = prefer_storage_gpu;
+        opts.output_label = src->source_path() + "#remastered.mp4";
+
+        auto r = vidclean::remaster_tiered_segments(*src, segs, opts);
+        json j = {
+            {"output_handle", r.output_handle},
+            {"output_tier", r.output_tier},
+            {"output_gpu", r.output_gpu},
+            {"output_bytes", r.output_bytes},
+            {"frames_encoded", r.frames_encoded},
+            {"output_duration_sec", r.output_duration_sec},
+            {"elapsed_sec", r.elapsed_sec},
+            {"fps", r.fps},
+            {"backend", r.backend},
+        };
+        return dup_cstr(j.dump());
+    } catch (const std::exception& e) {
+        return dup_cstr(json({{"error", e.what()}}).dump());
+    }
+}
+
+int vidclean_flush_buffer_to_file(int64_t handle, const char* out_path, double audio_offset_ms) {
+    if (!out_path || !out_path[0]) return 0;
+    auto buf = vidclean::TieredVideoStore::instance().get(handle);
+    if (!buf) return 0;
+    return vidclean::flush_tiered_with_resync(*buf, out_path, audio_offset_ms) ? 1 : 0;
 }
 
 void vidclean_free_string(char* ptr) {

@@ -21,6 +21,25 @@ int vidclean_release_buffer(int64_t handle);
 // (zero disk reads!). Returns JSON string (caller must free with vidclean_free_string).
 char* vidclean_comdetect_handle(int64_t handle, int compute_gpu);
 
+// Fused Zero-Copy GPU Cut + Artifact Repair (ELA decomb + 8x8 deblock) + NVENC Remaster:
+// Reads kept show segments from `src_handle` (VRAM), repairs & encodes on `compute_gpu`,
+// and stores output MP4 into TieredVideoStore (Tier 1 GPU VRAM -> Tier 2 Host RAM -> Tier 3 Disk).
+// `segments_json`: JSON array of [start_sec, end_sec] pairs.
+// Returns JSON string with `output_handle`, `output_tier`, `output_gpu`, `output_bytes`, `fps`, `elapsed_sec`.
+char* vidclean_remaster_handle(
+    int64_t src_handle,
+    const char* segments_json,
+    int enable_decomb,
+    int enable_deblock,
+    int target_bitrate_kbps,
+    int compute_gpu,
+    int prefer_storage_gpu
+);
+
+// Flush a resident TieredMemoryBuffer to disk ONCE, optionally shifting audio timestamps losslessly
+// by `audio_offset_ms` in memory (if |audio_offset_ms| >= 15 ms). Returns 1 on success, 0 on failure.
+int vidclean_flush_buffer_to_file(int64_t handle, const char* out_path, double audio_offset_ms);
+
 // Free a JSON string allocated by libvidclean_core.so.
 void vidclean_free_string(char* ptr);
 

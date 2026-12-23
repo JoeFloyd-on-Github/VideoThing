@@ -56,6 +56,20 @@ class GpuVideoStore:
             lib.vidclean_comdetect_handle.argtypes = [ctypes.c_int64, ctypes.c_int]
             lib.vidclean_comdetect_handle.restype = ctypes.c_void_p
 
+            lib.vidclean_remaster_handle.argtypes = [
+                ctypes.c_int64,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            lib.vidclean_remaster_handle.restype = ctypes.c_void_p
+
+            lib.vidclean_flush_buffer_to_file.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_double]
+            lib.vidclean_flush_buffer_to_file.restype = ctypes.c_int
+
             lib.vidclean_free_string.argtypes = [ctypes.c_void_p]
             lib.vidclean_free_string.restype = None
 
@@ -117,3 +131,47 @@ class GpuVideoStore:
             raise RuntimeError(f"GPU comdetect failed: {res['error']}")
         res["ingest_info"] = info
         return res
+
+    def remaster_in_vram(
+        self,
+        video_path: str,
+        keep_segments: list[tuple[float, float]],
+        enable_decomb: bool = True,
+        enable_deblock: bool = True,
+        target_bitrate_kbps: int = 0,
+        compute_gpu: int = 0,
+        prefer_storage_gpu: int = -1,
+    ) -> dict[str, Any]:
+        """
+        Fused Zero-Copy GPU Cut + Artifact Repair (ELA decomb + 8x8 deblock) + NVENC Remaster.
+        Reads from VRAM-resident `video_path` and stores remastered MP4 into Tier 1 GPU VRAM
+        (spilling to Host RAM -> Disk only if VRAM is exhausted).
+        """
+        info = self.ingest_file(video_path, prefer_storage_gpu=prefer_storage_gpu)
+        src_handle = int(info["handle"])
+        seg_json = json.dumps([[float(s), float(e)] for s, e in keep_segments]).encode("utf-8")
+        res = self._take_json_ptr(
+            self._lib.vidclean_remaster_handle(
+                src_handle,
+                seg_json,
+                1 if enable_decomb else 0,
+                1 if enable_deblock else 0,
+                int(target_bitrate_kbps),
+                int(compute_gpu),
+                int(prefer_storage_gpu),
+            )
+        )
+        if "error" in res:
+            raise RuntimeError(f"GPU remaster failed: {res['error']}")
+        return res
+
+    def release_handle(self, handle: int) -> bool:
+        if not self._lib:
+            return False
+        return bool(self._lib.vidclean_release_buffer(int(handle)))
+
+    def flush_handle_to_file(self, handle: int, out_path: str, audio_offset_ms: float = 0.0) -> bool:
+        """Write a resident TieredMemoryBuffer to disk ONCE (with optional lossless audio shift)."""
+        if not self._lib:
+            return False
+        return bool(self._lib.vidclean_flush_buffer_to_file(int(handle), str(out_path).encode("utf-8"), float(audio_offset_ms)))

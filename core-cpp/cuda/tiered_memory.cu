@@ -228,6 +228,104 @@ bool TieredMemoryBuffer::ingest_from_file(const std::string& file_path, int pref
     return true;
 }
 
+bool TieredMemoryBuffer::ingest_from_memory(
+    const uint8_t* data,
+    size_t size,
+    const std::string& label,
+    int prefer_storage_gpu
+) {
+    release();
+    if (!data || size == 0) return false;
+    auto t0 = std::chrono::steady_clock::now();
+    source_path_ = label;
+    size_bytes_ = (int64_t)size;
+
+    // === TIER 1: GPU VRAM ===
+    int target_gpu = pick_storage_gpu(size, prefer_storage_gpu);
+    if (target_gpu >= 0) {
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(target_gpu);
+        uint8_t* d_ptr = nullptr;
+        if (cudaMalloc(&d_ptr, size) == cudaSuccess) {
+            cudaError_t err = cudaMemcpy(d_ptr, data, size, cudaMemcpyHostToDevice);
+            cudaSetDevice(prev_dev);
+            if (err == cudaSuccess) {
+                d_vram_ptr_ = d_ptr;
+                gpu_device_ = target_gpu;
+                tier_ = MemoryTier::GPU_VRAM;
+                ingest_elapsed_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                return true;
+            }
+            cudaSetDevice(target_gpu);
+            cudaFree(d_ptr);
+            cudaSetDevice(prev_dev);
+        } else {
+            cudaSetDevice(prev_dev);
+        }
+    }
+
+    // === TIER 2: HOST RAM ===
+    size_t host_avail = get_host_mem_available_bytes();
+    if (host_avail >= size + kHostHeadroomBytes) {
+        try {
+            host_buf_.assign(data, data + size);
+            tier_ = MemoryTier::HOST_RAM;
+            ingest_elapsed_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return true;
+        } catch (...) {
+            host_buf_.clear();
+            host_buf_.shrink_to_fit();
+        }
+    }
+
+    // === TIER 3: DISK SPILL (Last Resort) ===
+    std::string spill_path = "/tmp/vidclean_spill_" + std::to_string(::getpid()) + "_" +
+                             std::to_string((uint64_t)this) + ".mp4";
+    int fd = ::open(spill_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    ::unlink(spill_path.c_str()); // auto-deleted when fd closes
+    size_t off = 0;
+    while (off < size) {
+        size_t want = std::min(kIngestChunkBytes, size - off);
+        ssize_t wr = ::pwrite(fd, data + off, want, (off_t)off);
+        if (wr <= 0) {
+            ::close(fd);
+            return false;
+        }
+        off += (size_t)wr;
+    }
+    disk_fd_ = fd;
+    tier_ = MemoryTier::DISK_FALLBACK;
+    ingest_elapsed_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool TieredMemoryBuffer::flush_to_file(const std::string& out_path) const {
+    if (!is_valid()) return false;
+    int fd = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+
+    std::vector<uint8_t> chunk(kIngestChunkBytes);
+    int64_t off = 0;
+    bool ok = true;
+    while (off < size_bytes_) {
+        int64_t want = std::min<int64_t>((int64_t)kIngestChunkBytes, size_bytes_ - off);
+        int64_t got = read_at(off, chunk.data(), want);
+        if (got <= 0) { ok = false; break; }
+        int64_t written = 0;
+        while (written < got) {
+            ssize_t wr = ::write(fd, chunk.data() + written, (size_t)(got - written));
+            if (wr <= 0) { ok = false; break; }
+            written += wr;
+        }
+        if (!ok) break;
+        off += got;
+    }
+    ::close(fd);
+    return ok && off == size_bytes_;
+}
+
 int64_t TieredMemoryBuffer::read_at(int64_t offset, uint8_t* dst, int64_t nbytes) const {
     if (!is_valid() || !dst || offset < 0 || offset >= size_bytes_ || nbytes <= 0) return 0;
     int64_t to_read = std::min(nbytes, size_bytes_ - offset);
@@ -328,6 +426,22 @@ int64_t TieredVideoStore::ingest_file(const std::string& path, int prefer_storag
     int64_t h = next_handle_++;
     by_handle_[h] = std::move(buf);
     by_path_[path] = h;
+    return h;
+}
+
+int64_t TieredVideoStore::store_memory(
+    const uint8_t* data,
+    size_t size,
+    const std::string& label,
+    int prefer_storage_gpu
+) {
+    auto buf = std::make_shared<TieredMemoryBuffer>();
+    if (!buf->ingest_from_memory(data, size, label, prefer_storage_gpu)) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    int64_t h = next_handle_++;
+    by_handle_[h] = std::move(buf);
     return h;
 }
 

@@ -46,6 +46,13 @@ public:
     // when available so GPU 0 stays free for NVDEC/compute).
     bool ingest_from_file(const std::string& file_path, int prefer_storage_gpu = -1);
 
+    // Store an already-encoded in-memory bitstream (e.g., NVENC remastered output) into the highest
+    // available memory tier (Tier 1 GPU VRAM -> Tier 2 Host RAM -> Tier 3 Disk spill).
+    bool ingest_from_memory(const uint8_t* data, size_t size, const std::string& label, int prefer_storage_gpu = -1);
+
+    // Flush the entire buffer to disk ONCE (sequential 16 MiB chunks).
+    bool flush_to_file(const std::string& out_path) const;
+
     // Random-access read from whichever tier holds the buffer (thread-safe).
     int64_t read_at(int64_t offset, uint8_t* dst, int64_t nbytes) const;
 
@@ -92,6 +99,7 @@ public:
     static TieredVideoStore& instance();
 
     int64_t ingest_file(const std::string& path, int prefer_storage_gpu = -1);
+    int64_t store_memory(const uint8_t* data, size_t size, const std::string& label, int prefer_storage_gpu = -1);
     std::shared_ptr<TieredMemoryBuffer> get(int64_t handle);
     bool release(int64_t handle);
     void release_all();

@@ -1418,11 +1418,57 @@ def run_group_pipeline(
                 )
                 assembly_report = json.loads(report_path.read_text())
             else:
-                assembly_report = execute_edl_direct_render(
-                    splice_plan["edl"], ram_master_mp4, video_filter=fused_vf, group_id=group_id
-                )
-                assembly_report["output_path"] = str(master_mp4)
-                assembly_report["staged_in_ram"] = ram_ws.in_ram
+                assembly_report = None
+                if single_file_mode:
+                    try:
+                        from .gpu_store import GpuVideoStore
+                        gpu_store = GpuVideoStore.instance()
+                        edl_segs = splice_plan["edl"].get("segments", [])
+                        if gpu_store.available and edl_segs:
+                            keep_pairs = [(float(s["start_sec"]), float(s["end_sec"])) for s in edl_segs]
+                            rem = gpu_store.remaster_in_vram(
+                                base_src_path,
+                                keep_pairs,
+                                enable_decomb=fused_gpu_deinterlace,
+                                enable_deblock=True,
+                                compute_gpu=0,
+                                prefer_storage_gpu=-1,
+                            )
+                            out_h = int(rem["output_handle"])
+                            # Flush VRAM output to /dev/shm RAM workspace for Stage 4b lip-sync (zero SSD write!)
+                            flushed = gpu_store.flush_handle_to_file(out_h, str(ram_master_mp4), audio_offset_ms=0.0)
+                            gpu_store.release_handle(out_h)
+                            if flushed:
+                                fused_gpu_deinterlace = True
+                                assembly_report = {
+                                    "mode": "nvdec_cuda_repair_nvenc_vram",
+                                    "output_path": str(master_mp4),
+                                    "staged_in_ram": ram_ws.in_ram,
+                                    "output_tier": rem["output_tier"],
+                                    "output_gpu": rem["output_gpu"],
+                                    "frames_encoded": rem["frames_encoded"],
+                                    "fps": round(float(rem["fps"]), 2),
+                                    "elapsed_sec": round(float(rem["elapsed_sec"]), 2),
+                                    "output_duration_sec": round(float(rem["output_duration_sec"]), 3),
+                                    "cuts": [
+                                        {
+                                            "source": base_src_path,
+                                            "actual_start_sec": s,
+                                            "actual_end_sec": e,
+                                            "duration_sec": round(e - s, 3),
+                                        }
+                                        for s, e in keep_pairs
+                                    ],
+                                }
+                    except Exception:
+                        assembly_report = None
+
+                if assembly_report is None:
+                    assembly_report = execute_edl_direct_render(
+                        splice_plan["edl"], ram_master_mp4, video_filter=fused_vf, group_id=group_id
+                    )
+                    assembly_report["output_path"] = str(master_mp4)
+                    assembly_report["staged_in_ram"] = ram_ws.in_ram
                 report_path.write_text(json.dumps(assembly_report, indent=2))
 
             master_sample_fps = 2.0 if float(assembly_report.get("output_duration_sec", 0.0)) > 600.0 else 6.0

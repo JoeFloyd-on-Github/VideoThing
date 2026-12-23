@@ -37,7 +37,9 @@ if(VIDCLEAN_ENABLE_CUDA)
         cuda/defect_kernels.cu
         cuda/commercial_kernels.cu
         cuda/tiered_memory.cu
+        cuda/remaster_kernels.cu
         src/comdetect.cpp
+        src/gpu_remaster.cpp
     )
     list(APPEND CORE_SOURCES ${CUDA_CORE_SOURCES})
 
