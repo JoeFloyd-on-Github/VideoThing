@@ -41,6 +41,8 @@ interface LiveTelemetry {
   eta_sec: number | null;
   current_pts_sec?: number | null;
   stream_duration_sec?: number | null;
+  output_pts_sec?: number | null;
+  output_duration_sec?: number | null;
 }
 
 interface CommercialBreak {
@@ -495,6 +497,12 @@ export default function App() {
 
   const activeBreak = commercials[selectedBreakIdx] || null;
   const activePreviewTs = draftStart;
+  const totalRemovedSec = commercials.reduce((acc, c, idx) => {
+    const s = idx === selectedBreakIdx ? draftStart : c.start_sec;
+    const e = idx === selectedBreakIdx ? draftEnd : c.end_sec;
+    return acc + Math.max(0, e - s);
+  }, 0);
+  const expectedRuntimeSec = Math.max(0, durationSec - totalRemovedSec);
 
   const saveCurrentBreak = async () => {
     if (!group || !activeBreak) return;
@@ -543,18 +551,28 @@ export default function App() {
 
   const releaseForAutoRemaster = async () => {
     if (!group) return;
-    setBusyMsg('Releasing for GPU VRAM Remaster & Auto Lip-Sync...');
+    setBusyMsg('Starting GPU VRAM Remaster & Auto Lip-Sync...');
     try {
       await fetch(`/api/groups/${group.group_id}/select-method`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ method: selectedMethod }),
       });
-      await fetch(`/api/groups/${group.group_id}/build-master`, { method: 'POST' });
+      const r = await fetch(`/api/groups/${group.group_id}/build-master`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assembly_mode: 'edl_direct_render' }),
+      });
+      if (!r.ok) {
+        const txt = await r.text();
+        setBusyMsg(`Failed to start mastering: ${txt}`);
+        return;
+      }
       setTab('output');
       await fetchGroupDetail(group.group_id);
-    } finally {
       setBusyMsg(null);
+    } catch (e: unknown) {
+      setBusyMsg(`Failed to start mastering: ${e instanceof Error ? e.message : String(e)}`);
     }
   };
 
@@ -854,6 +872,26 @@ export default function App() {
                 </div>
               ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                {/* Runtime & Cut Summary Bar */}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
+                  <div className="card" style={{ padding: '10px 14px' }}>
+                    <div style={{ fontSize: 11, color: '#94a3b8' }}>Original Runtime</div>
+                    <div className="mono" style={{ fontSize: 17, fontWeight: 700, marginTop: 2 }}>{fmtTime(durationSec)}</div>
+                  </div>
+                  <div className="card" style={{ padding: '10px 14px', borderColor: 'rgba(239,68,68,0.35)' }}>
+                    <div style={{ fontSize: 11, color: '#fca5a5' }}>Commercial Time Removed ({commercials.length} breaks)</div>
+                    <div className="mono" style={{ fontSize: 17, fontWeight: 700, color: '#f87171', marginTop: 2 }}>
+                      −{fmtTime(totalRemovedSec)}
+                    </div>
+                  </div>
+                  <div className="card" style={{ padding: '10px 14px', borderColor: 'rgba(16,185,129,0.4)' }}>
+                    <div style={{ fontSize: 11, color: '#6ee7b7' }}>Expected Clean Output Runtime</div>
+                    <div className="mono" style={{ fontSize: 17, fontWeight: 700, color: '#34d399', marginTop: 2 }}>
+                      {fmtTime(expectedRuntimeSec)}
+                    </div>
+                  </div>
+                </div>
+
                 {/* Interactive Mouse Timeline */}
                 <div className="card" style={{ padding: 16 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
@@ -1189,11 +1227,64 @@ export default function App() {
             {tab === 'output' && (
               <div className="card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div style={{ fontWeight: 700, fontSize: 16 }}>Single-Pass GPU VRAM Remaster &amp; Output</div>
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: 16 }}>Single-Pass GPU VRAM Remaster &amp; Output</div>
+                    <div className="mono" style={{ fontSize: 12, color: '#94a3b8', marginTop: 3 }}>
+                      Original {fmtTime(durationSec)} − {fmtTime(totalRemovedSec)} commercials → Expected Output <strong style={{ color: '#34d399' }}>{fmtTime(expectedRuntimeSec)}</strong> · Method: <strong style={{ color: '#38bdf8' }}>{selectedMethod}</strong>
+                    </div>
+                  </div>
                   <button className="btn btn-primary" onClick={releaseForAutoRemaster} disabled={isProcessing}>
                     <Play size={14} /> Run GPU Remaster + Auto Lip-Sync
                   </button>
                 </div>
+
+                {/* Live Output File Position Monitor while mastering is active */}
+                {isProcessing && (
+                  <div
+                    style={{
+                      padding: 16,
+                      borderRadius: 10,
+                      background: 'rgba(14,165,233,0.1)',
+                      border: '1px solid rgba(56,189,248,0.4)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 14 }}>
+                        <Loader2 size={15} className="spin" color="#38bdf8" />
+                        <span>Current Output File Position:</span>
+                        <span className="mono" style={{ color: '#34d399', fontSize: 16 }}>
+                          {fmtTime(telem?.output_pts_sec ?? 0)} / {fmtTime(telem?.output_duration_sec ?? expectedRuntimeSec)}
+                        </span>
+                      </div>
+                      <div className="mono" style={{ fontSize: 13, color: '#38bdf8', fontWeight: 700 }}>
+                        {telem?.fps ? `${telem.fps.toFixed(1)} fps` : 'Starting GPU...'}
+                        {telem?.eta_sec != null ? ` · ETA ${fmtTime(telem.eta_sec)}` : ''}
+                      </div>
+                    </div>
+
+                    <div style={{ height: 12, borderRadius: 6, background: '#090d16', overflow: 'hidden', border: '1px solid rgba(56,189,248,0.3)' }}>
+                      <div
+                        style={{
+                          width: `${Math.min(100, telem?.stage_progress_pct ?? 0)}%`,
+                          height: '100%',
+                          background: 'linear-gradient(90deg, #0ea5e9, #34d399)',
+                          transition: 'width 0.4s ease',
+                        }}
+                      />
+                    </div>
+
+                    <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: '#94a3b8' }}>
+                      <span>00:00.00</span>
+                      <span>
+                        {telem?.frames_processed ? `${telem.frames_processed.toLocaleString()} / ${(telem.total_frames || 0).toLocaleString()} frames (${(telem.stage_progress_pct || 0).toFixed(1)}%)` : 'Initializing NVDEC -> CUDA -> NVENC...'}
+                      </span>
+                      <span>{fmtTime(telem?.output_duration_sec ?? expectedRuntimeSec)}</span>
+                    </div>
+                  </div>
+                )}
 
                 {group.lossless_master?.assembly_report ? (
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12 }}>

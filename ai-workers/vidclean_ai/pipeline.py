@@ -54,6 +54,8 @@ def update_live_telemetry(
     eta_sec: float | None = None,
     current_pts_sec: float | None = None,
     stream_duration_sec: float | None = None,
+    output_pts_sec: float | None = None,
+    output_duration_sec: float | None = None,
 ) -> None:
     if not group_id:
         return
@@ -74,6 +76,8 @@ def update_live_telemetry(
             "eta_sec": round(max(0.0, float(eta_sec)), 1) if eta_sec is not None else None,
             "current_pts_sec": round(float(current_pts_sec), 2) if current_pts_sec is not None else prev.get("current_pts_sec"),
             "stream_duration_sec": round(float(stream_duration_sec), 2) if stream_duration_sec is not None else prev.get("stream_duration_sec"),
+            "output_pts_sec": round(float(output_pts_sec), 2) if output_pts_sec is not None else prev.get("output_pts_sec"),
+            "output_duration_sec": round(float(output_duration_sec), 2) if output_duration_sec is not None else prev.get("output_duration_sec"),
             "updated_at": time.time(),
         }
 
@@ -1459,11 +1463,12 @@ def run_group_pipeline(
                                 el = time.time() - rem_t0
                                 rem_f = max(0, tot_f - f_done)
                                 eta = (rem_f / cur_fps) if cur_fps > 0.1 else None
+                                out_pts_s = (dur_s * f_done / max(1, tot_f)) if dur_s > 0 else 0.0
                                 update_live_telemetry(
                                     group_id,
                                     stage="stage4_assemble",
                                     stage_label=lbl or "Stage 3: GPU VRAM Remaster",
-                                    message=f"GPU VRAM Remaster: {f_done:,} / {tot_f:,} frames ({cur_fps:.1f} fps)",
+                                    message=f"Output {out_pts_s/60.0:.1f}m / {dur_s/60.0:.1f}m · {f_done:,} / {tot_f:,} frames ({cur_fps:.1f} fps)",
                                     stage_progress_pct=pct_s,
                                     overall_progress_pct=70.0 + 0.18 * pct_s,
                                     frames_processed=f_done,
@@ -1473,6 +1478,8 @@ def run_group_pipeline(
                                     eta_sec=eta,
                                     current_pts_sec=cur_pts,
                                     stream_duration_sec=float(versions[0]["analysis"]["stream"]["duration_sec"]),
+                                    output_pts_sec=out_pts_s,
+                                    output_duration_sec=dur_s,
                                 )
 
                             # Honor user's chosen GPU processing method from Same-Frame Processing Lab (if selected)

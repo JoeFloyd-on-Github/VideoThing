@@ -484,23 +484,23 @@ def resume_group(group_id: str, body: ResumeRequest) -> dict[str, Any]:
 
 
 @app.post("/api/groups/{group_id}/build-master")
-def build_master_stage4(group_id: str, body: ResumeRequest) -> dict[str, Any]:
+def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dict[str, Any]:
     """
-    Trigger Stage 4 (Master Assembly in RAM) -> Stage 4b (Face+Speech Lip-Sync Proof & Auto-Resync)
-    ONLY after all Difficult Judgments / commercial cuts have been reviewed and approved.
+    Trigger Stage 4 (GPU VRAM Remaster) -> Stage 4b (Automated Lip-Sync & Co-Located Output).
+    Clicking Build Master / Approve Cuts explicitly approves any remaining pending commercial cuts.
     """
     g = db.load_full_group_state(group_id)
     if not g:
         raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
-    pending_djs = [dj["id"] for dj in g.get("difficult_judgments", []) if dj.get("status") == "pending"]
-    if pending_djs:
-        raise HTTPException(
-            status_code=409,
-            detail=f"{len(pending_djs)} cut(s) still pending review/approval before building the master.",
-        )
+    # Implicitly approve any remaining pending commercial cuts when user explicitly triggers Build Master
+    for dj in g.get("difficult_judgments", []):
+        if dj.get("status") == "pending":
+            db.resolve_decision(group_id, dj["id"], "approved", float(dj.get("nudge_sec") or 0.0), "approved_on_build")
     rec_paths = [v["path"] for v in g["versions"] if v.get("path")]
     if not rec_paths:
         raise HTTPException(status_code=400, detail="No source recordings registered in group")
+
+    assembly_mode = body.assembly_mode if body is not None else "edl_direct_render"
 
     from vidclean_ai.pipeline import _CANCEL_EVENTS, _JOB_LOCK
     with _JOB_LOCK:
@@ -517,7 +517,7 @@ def build_master_stage4(group_id: str, body: ResumeRequest) -> dict[str, Any]:
                 title=g["title"],
                 recording_paths=rec_paths,
                 work_dir=Path(g["work_dir"]),
-                assembly_mode=body.assembly_mode,
+                assembly_mode=assembly_mode,
                 db=db,
                 resume=True,
                 pause_before_stage4=False,
