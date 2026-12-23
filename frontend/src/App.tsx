@@ -292,6 +292,12 @@ export default function App() {
       (['QUEUED', 'SCANNING', 'ANALYZING', 'ASSEMBLING', 'VERIFYING_SYNC', 'RESTORING'].includes(group.status) ||
         group.live_telemetry)
   );
+  const isScanning = Boolean(
+    group &&
+      (['QUEUED', 'SCANNING', 'ANALYZING'].includes(group.status) ||
+        group.live_telemetry?.stage === 'stage1_scan' ||
+        group.live_telemetry?.stage === 'stage2_commercials')
+  );
 
   const activeBreak = commercials[selectedBreakIdx] || null;
   const activePreviewTs = editEdge === 'start' ? draftStart : draftEnd;
@@ -642,6 +648,17 @@ export default function App() {
 
             {/* === TAB 1: COMMERCIALS & INTERACTIVE MOUSE TIMELINE === */}
             {tab === 'commercials' && (
+              isScanning ? (
+                <div className="card" style={{ padding: 28, textAlign: 'center', color: '#94a3b8', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+                  <Loader2 size={24} className="spin" color="#38bdf8" />
+                  <div style={{ fontWeight: 700, fontSize: 15, color: '#e2e8f0' }}>
+                    Scanning Video &amp; Detecting Commercials on GPU...
+                  </div>
+                  <div style={{ fontSize: 12.5, maxWidth: 520 }}>
+                    The interactive commercial timeline and cut editor will unlock automatically as soon as the GPU scan finishes. Watch live progress &amp; stream position above.
+                  </div>
+                </div>
+              ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
                 {/* Interactive Mouse Timeline */}
                 <div className="card" style={{ padding: 16 }}>
@@ -872,6 +889,7 @@ export default function App() {
                   </div>
                 )}
               </div>
+              )
             )}
 
             {/* === TAB 2: PLAIN-ENGLISH SOURCE DIAGNOSTICS & EXACT SAME-FRAME PROCESSING LAB === */}
