@@ -59,28 +59,117 @@ def detect_commercials(
     duration = analysis["stream"]["duration_sec"]
     video_path = analysis["stream"]["path"]
 
-    # AI-First Recursive Bisection Commercial Detector:
-    # When local Ollama VLM is online on real broadcast recordings (>= 3 min), let AI directly
-    # bisect the entire timeline [0, duration] to discover every commercial break and converge
-    # onto exact cut boundaries — rather than relying on brittle black/silence heuristics!
-    if duration >= 180.0 and judge.check_available():
+    # Primary Engine for real broadcasts (>= 3 min):
+    # Custom C++20 + CUDA sm_61 Audio+Video Signal Processing & Logically Consistent DP Break Solver
+    # (`vidclean-core comdetect`): auto-learns corner BUG watermark templates on GPU, extracts 10 Hz
+    # audio loudness/compression/silence + keyframe video signals on GPU, solves globally optimal
+    # asymmetric Start/End breaks with soft sub-30s alignment, and snaps to exact black/silence frames!
+    if duration >= 180.0:
+        import json as _json
+        import os as _os
+        import subprocess as _sub
         from pathlib import Path as _Path
-        show_title = _Path(video_path).stem
-        est_total_probes = max(64, int(duration / 45.0))
 
-        def _on_bisect_prog(done_probes: int, msg: str) -> None:
+        repo_root = _Path(_os.environ.get("VIDCLEAN_ROOT", _Path(__file__).resolve().parents[2]))
+        core_bin = repo_root / "core-cpp" / "build" / "vidclean-core"
+        if core_bin.exists():
             if progress_cb:
-                progress_cb(done_probes, max(done_probes + 1, est_total_probes), msg)
-
-        ai_res = judge.bisect_video_commercials(
-            video_path=video_path,
-            duration_sec=duration,
-            show_title=show_title,
-            progress_cb=_on_bisect_prog,
-            cancel_check=cancel_check,
-        )
-        if ai_res is not None:
-            return ai_res
+                progress_cb(1, 3, "Running CUDA sm_61 Audio+Video Signal Processing & DP Break Solver...")
+            if cancel_check:
+                cancel_check()
+            res_p = _sub.run(
+                [str(core_bin), "comdetect", video_path, "--gpu", "0"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res_p.returncode == 0 and res_p.stdout.strip():
+                try:
+                    cd = _json.loads(res_p.stdout)
+                    breaks = cd.get("breaks") or []
+                    if progress_cb:
+                        progress_cb(3, 3, f"CUDA Signal DP found {len(breaks)} commercial breaks in {cd.get('elapsed_sec', 0.0):.1f}s")
+                    commercials_out: list[dict[str, Any]] = []
+                    djs_out: list[dict[str, Any]] = []
+                    for idx_b, b in enumerate(breaks, start=1):
+                        s_t = float(b["start_sec"])
+                        e_t = float(b["end_sec"])
+                        conf = float(b.get("confidence", 0.8))
+                        needs_rev = bool(b.get("needs_review", True))
+                        reason = str(b.get("reasoning", ""))
+                        eng = f"cuda_signal_dp ({cd.get('dominant_bug_name', 'none')} BUG)"
+                        commercials_out.append({
+                            "id": f"ad_{idx_b}",
+                            "start_sec": s_t,
+                            "end_sec": e_t,
+                            "duration_sec": round(e_t - s_t, 3),
+                            "confidence": conf,
+                            "is_difficult_judgment": needs_rev,
+                            "requires_smart_cut_boundary": False,
+                            "nearest_kf_dist_end_sec": 0.0,
+                            "signals": b,
+                            "vlm_start": {"classification": "commercial_start", "confidence": conf, "reasoning": reason, "engine": eng, "is_difficult_judgment": needs_rev},
+                            "vlm_end": {"classification": "commercial_end", "confidence": conf, "reasoning": reason, "engine": eng, "is_difficult_judgment": needs_rev},
+                        })
+                        # Surface BOTH Start and End cuts for every break in the Cut Inspector UI
+                        djs_out.append({
+                            "id": f"dj_ad_{idx_b}_start",
+                            "category": "commercial_boundary",
+                            "timestamp_sec": s_t,
+                            "end_sec": e_t,
+                            "severity": "medium" if not b.get("snapped_start_black_silence") else "low",
+                            "title": f"Break #{idx_b} — START ({'Needs Review' if needs_rev else 'Snapped Black/Sil'})",
+                            "reasoning": reason,
+                            "engine": eng,
+                            "confidence": conf,
+                            "status": "pending" if needs_rev else "approved",
+                            "recommended_action": "cut_commercial",
+                        })
+                        djs_out.append({
+                            "id": f"dj_ad_{idx_b}_end",
+                            "category": "commercial_boundary",
+                            "timestamp_sec": e_t,
+                            "end_sec": e_t,
+                            "severity": "medium" if not b.get("snapped_end_black_silence") else "low",
+                            "title": f"Break #{idx_b} — END ({'Needs Review' if needs_rev else 'Snapped Black/Sil'})",
+                            "reasoning": reason,
+                            "engine": eng,
+                            "confidence": conf,
+                            "status": "pending" if needs_rev else "approved",
+                            "recommended_action": "cut_commercial",
+                        })
+                    show_segs_out: list[dict[str, Any]] = []
+                    cur_t = 0.0
+                    for idx_c, ad in enumerate(commercials_out):
+                        if ad["start_sec"] - cur_t > 0.5:
+                            show_segs_out.append({
+                                "act": len(show_segs_out) + 1,
+                                "start_sec": round(cur_t, 3),
+                                "end_sec": ad["start_sec"],
+                                "duration_sec": round(ad["start_sec"] - cur_t, 3),
+                            })
+                        cur_t = max(cur_t, ad["end_sec"])
+                    if duration - cur_t > 0.5:
+                        show_segs_out.append({
+                            "act": len(show_segs_out) + 1,
+                            "start_sec": round(cur_t, 3),
+                            "end_sec": round(duration, 3),
+                            "duration_sec": round(duration - cur_t, 3),
+                        })
+                    return {
+                        "program_boundaries": {
+                            "program_start_sec": 0.0,
+                            "program_end_sec": round(duration, 3),
+                            "lead_in_trim": None,
+                            "post_roll_trim": None,
+                        },
+                        "commercials": commercials_out,
+                        "show_segments": show_segs_out,
+                        "difficult_judgments": djs_out,
+                        "detector_engine": "cuda_signal_dp",
+                    }
+                except Exception:
+                    pass
 
     if not timeline:
         return {"commercials": [], "show_segments": [], "difficult_judgments": []}

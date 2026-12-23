@@ -25,6 +25,7 @@ This project runs locally on **Ubuntu 26.04 LTS (Resolute)** with **2× NVIDIA T
 
 - `core-cpp/` — C++20 + CUDA `sm_61` engine (`vidclean-core`):
   - `cuda/defect_kernels.cu`: 64-frame double-buffered GPU ring buffer (`CudaBatchPipeline`), pinned host staging (`cudaHostAlloc`), 2 async CUDA streams, and 3D-grid warp-shuffle + shared-memory block reduction kernels for luma/black, combing, 8×8 blocking, lower-third banner energy, and planar YUV420P / native NV12 chroma dropout detection.
+  - `cuda/commercial_kernels.cu` & `src/comdetect.cpp`: Custom CUDA `sm_61` FP32 audio+video signal-processing commercial break detector (`vidclean-core comdetect`) — auto-learns 4-corner Sobel network BUG templates on GPU, extracts batched BUG NCC / black / letterbox / scene-cut / histogram video signals + 10 Hz GPU audio loudness/crest-compression/silence/flux signals, solves globally consistent asymmetric Start/End breaks with soft sub-30s alignment via 1D Dynamic Programming, and snaps boundaries to exact black/silence/cut frames.
   - `src/analyzer.cpp`: Multithreaded `libavformat`/`libavcodec` GOP/keyframe & pixel-domain scanner (opt-in CUVID hardware decode via `VIDCLEAN_ENABLE_NVDEC=1`; default 20-thread CPU decode + batched CUDA `sm_61`).
   - `src/smartcutter.cpp`: Optional zero-re-encode stream copy + boundary-only smart-cut engine.
 - `ai-workers/vidclean_ai/` — Python workers & SQLite WAL state machine:

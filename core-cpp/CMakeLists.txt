@@ -32,7 +32,11 @@ if(VIDCLEAN_ENABLE_CUDA)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 61)
     endif()
-    list(APPEND CORE_SOURCES cuda/defect_kernels.cu)
+    list(APPEND CORE_SOURCES
+        cuda/defect_kernels.cu
+        cuda/commercial_kernels.cu
+        src/comdetect.cpp
+    )
 endif()
 
 add_executable(vidclean-core ${CORE_SOURCES})

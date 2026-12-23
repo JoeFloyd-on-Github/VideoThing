@@ -1,0 +1,641 @@
+#include "vidclean/commercial_kernels.hpp"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/opt.h>
+#include <libswresample/swresample.h>
+}
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <sstream>
+#include <stdexcept>
+#include <vector>
+
+namespace vidclean {
+
+namespace {
+
+constexpr const char* kCornerNames[4] = {"top_left", "top_right", "bottom_left", "bottom_right"};
+
+double ts_to_sec(int64_t ts, AVRational tb) {
+    if (ts == AV_NOPTS_VALUE) return 0.0;
+    return (double)ts * av_q2d(tb);
+}
+
+// Extract 1 keyframe luma plane near `target_sec`
+bool grab_luma_at(
+    AVFormatContext* fmt,
+    AVCodecContext* dec,
+    int vst_idx,
+    double target_sec,
+    int& out_w,
+    int& out_h,
+    std::vector<uint8_t>& out_y
+) {
+    AVStream* st = fmt->streams[vst_idx];
+    int64_t seek_ts = (int64_t)(target_sec / av_q2d(st->time_base));
+    if (av_seek_frame(fmt, vst_idx, seek_ts, AVSEEK_FLAG_BACKWARD) < 0) return false;
+    avcodec_flush_buffers(dec);
+
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* fr = av_frame_alloc();
+    bool got = false;
+    int tries = 0;
+    while (!got && tries < 180 && av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == vst_idx) {
+            tries++;
+            if (avcodec_send_packet(dec, pkt) == 0) {
+                while (avcodec_receive_frame(dec, fr) == 0) {
+                    out_w = fr->width;
+                    out_h = fr->height;
+                    out_y.resize((size_t)out_w * (size_t)out_h);
+                    for (int y = 0; y < out_h; ++y) {
+                        std::memcpy(out_y.data() + (size_t)y * out_w, fr->data[0] + y * fr->linesize[0], out_w);
+                    }
+                    got = true;
+                    break;
+                }
+            }
+        }
+        av_packet_unref(pkt);
+    }
+    av_frame_free(&fr);
+    av_packet_free(&pkt);
+    return got;
+}
+
+// Snap a boundary `est_sec` within +/-window_sec to exact black-frame + silence + hard-cut frame
+double snap_boundary_exact(
+    AVFormatContext* fmt,
+    AVCodecContext* dec,
+    int vst_idx,
+    double est_sec,
+    double window_sec,
+    const std::vector<CommAudioBin>& audio_bins,
+    bool is_start,
+    CudaCommercialEngine& engine,
+    int dom_corner,
+    bool& snapped_black_sil
+) {
+    snapped_black_sil = false;
+    AVStream* st = fmt->streams[vst_idx];
+    double s0 = std::max(0.0, est_sec - window_sec);
+    double s1 = est_sec + window_sec;
+    int64_t seek_ts = (int64_t)(s0 / av_q2d(st->time_base));
+    if (av_seek_frame(fmt, vst_idx, seek_ts, AVSEEK_FLAG_BACKWARD) < 0) return est_sec;
+    avcodec_flush_buffers(dec);
+
+    // Temporarily decode all frames in this 8s window for exact frame-level snapping
+    AVDiscard old_disc = dec->skip_frame;
+    dec->skip_frame = AVDISCARD_DEFAULT;
+
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* fr = av_frame_alloc();
+
+    std::vector<std::vector<uint8_t>> owned_y;
+    std::vector<double> pts_list;
+    int w = 0, h = 0;
+    double last_kept_pts = -1.0;
+
+    while (av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == vst_idx) {
+            if (avcodec_send_packet(dec, pkt) == 0) {
+                while (avcodec_receive_frame(dec, fr) == 0) {
+                    int64_t best_ts = (fr->best_effort_timestamp != AV_NOPTS_VALUE) ? fr->best_effort_timestamp : fr->pts;
+                    double t = ts_to_sec(best_ts, st->time_base);
+                    if (t < s0 - 0.5) continue;
+                    if (t > s1 + 0.2) {
+                        av_packet_unref(pkt);
+                        goto done_decode;
+                    }
+                    // Sample at ~10 fps inside the 8s window (~80 frames max -> ~20 ms on GPU!)
+                    if (t >= s0 && (last_kept_pts < 0.0 || t - last_kept_pts >= 0.095)) {
+                        w = fr->width;
+                        h = fr->height;
+                        std::vector<uint8_t> buf((size_t)w * (size_t)h);
+                        for (int y = 0; y < h; ++y) {
+                            std::memcpy(buf.data() + (size_t)y * w, fr->data[0] + y * fr->linesize[0], w);
+                        }
+                        owned_y.push_back(std::move(buf));
+                        pts_list.push_back(t);
+                        last_kept_pts = t;
+                        if (owned_y.size() >= 96) {
+                            av_packet_unref(pkt);
+                            goto done_decode;
+                        }
+                    }
+                }
+            }
+        }
+        av_packet_unref(pkt);
+    }
+
+done_decode:
+    dec->skip_frame = old_disc;
+    av_frame_free(&fr);
+    av_packet_free(&pkt);
+
+    if (owned_y.size() < 4 || w <= 0 || h <= 0) return est_sec;
+
+    std::vector<CommVideoSample> samples;
+    std::vector<uint8_t> prev_th;
+    std::vector<float> prev_hi;
+    for (size_t i = 0; i < owned_y.size(); i += 64) {
+        size_t cnt = std::min<size_t>(64, owned_y.size() - i);
+        std::vector<const uint8_t*> ptrs(cnt);
+        std::vector<int> strides(cnt, w);
+        std::vector<double> psub(cnt);
+        for (size_t j = 0; j < cnt; ++j) {
+            ptrs[j] = owned_y[i + j].data();
+            psub[j] = pts_list[i + j];
+        }
+        engine.process_video_batch(ptrs, strides, psub, w, h, samples, prev_th, prev_hi);
+    }
+
+    auto audio_sil_near = [&](double t) -> float {
+        int b = (int)std::round(t * 10.0);
+        float best = 0.0f;
+        for (int k = std::max(0, b - 2); k <= std::min((int)audio_bins.size() - 1, b + 2); ++k) {
+            if (audio_bins[k].is_silence) best = 1.0f;
+        }
+        return best;
+    };
+
+    double best_t = est_sec;
+    double best_sc = -1e9;
+    bool best_bs = false;
+    for (size_t i = 1; i + 1 < samples.size(); ++i) {
+        double t = samples[i].pts_sec;
+        float blk = samples[i].black_score;
+        float sil = audio_sil_near(t);
+        float cut = samples[i].scene_diff * 4.0f + samples[i].hist_diff * 2.0f;
+        float bug_delta = 0.0f;
+        if (dom_corner >= 0) {
+            float b_prev = samples[i - 1].bug_corr[dom_corner];
+            float b_next = samples[i + 1].bug_corr[dom_corner];
+            bug_delta = is_start ? std::max(0.0f, b_prev - b_next) : std::max(0.0f, b_next - b_prev);
+        }
+        double dist_pen = 0.06 * std::abs(t - est_sec);
+        double sc = 3.5 * (blk > 0.75f ? blk : 0.0f) + 2.2 * sil + 1.5 * cut + 2.5 * bug_delta - dist_pen;
+        if (sc > best_sc) {
+            best_sc = sc;
+            best_t = t;
+            best_bs = (blk > 0.70f || sil > 0.5f);
+        }
+    }
+    snapped_black_sil = best_bs;
+    return best_t;
+}
+
+} // namespace
+
+CommDetectResult run_commercial_signal_detection(
+    const std::string& video_path,
+    int cuda_device
+) {
+    auto t_start = std::chrono::steady_clock::now();
+    CommDetectResult result;
+    result.video_path = video_path;
+
+    CudaCommercialEngine engine(cuda_device);
+    if (!engine.is_ready()) {
+        throw std::runtime_error("CUDA Commercial Engine failed to initialize on GPU");
+    }
+
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, video_path.c_str(), nullptr, nullptr) < 0) {
+        throw std::runtime_error("Failed to open video: " + video_path);
+    }
+    if (avformat_find_stream_info(fmt, nullptr) < 0) {
+        avformat_close_input(&fmt);
+        throw std::runtime_error("Failed to probe stream info: " + video_path);
+    }
+
+    int vst_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    int ast_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    if (vst_idx < 0) {
+        avformat_close_input(&fmt);
+        throw std::runtime_error("No video stream found");
+    }
+
+    AVStream* vst = fmt->streams[vst_idx];
+    double duration_sec = (fmt->duration != AV_NOPTS_VALUE) ? (double)fmt->duration / AV_TIME_BASE : 0.0;
+    if (duration_sec <= 0.0 && vst->duration != AV_NOPTS_VALUE) {
+        duration_sec = ts_to_sec(vst->duration, vst->time_base);
+    }
+    result.duration_sec = duration_sec;
+    result.fps = (vst->avg_frame_rate.den > 0) ? av_q2d(vst->avg_frame_rate) : 30.0;
+
+    const AVCodec* vcodec = avcodec_find_decoder(vst->codecpar->codec_id);
+    AVCodecContext* vdec = avcodec_alloc_context3(vcodec);
+    avcodec_parameters_to_context(vdec, vst->codecpar);
+    vdec->thread_count = 8;
+    if (avcodec_open2(vdec, vcodec, nullptr) < 0) {
+        avcodec_free_context(&vdec);
+        avformat_close_input(&fmt);
+        throw std::runtime_error("Failed to open video decoder");
+    }
+
+    // === PASS A: Learn 4-corner persistent network BUG Sobel templates on GPU (~1.5s) ===
+    int n_learn = std::min(60, std::max(12, (int)(duration_sec / 60.0)));
+    std::vector<std::vector<uint8_t>> learn_frames;
+    learn_frames.reserve(n_learn);
+    int lw = 0, lh = 0;
+    for (int i = 0; i < n_learn; ++i) {
+        double frac = 0.05 + 0.90 * ((double)i / (double)std::max(1, n_learn - 1));
+        std::vector<uint8_t> ybuf;
+        int w = 0, h = 0;
+        if (grab_luma_at(fmt, vdec, vst_idx, duration_sec * frac, w, h, ybuf)) {
+            if (lw == 0) { lw = w; lh = h; }
+            if (w == lw && h == lh) learn_frames.push_back(std::move(ybuf));
+        }
+    }
+    if (!learn_frames.empty()) {
+        engine.learn_bug_templates(learn_frames, lw, lh);
+    }
+    int dom_corner = engine.dominant_bug_corner();
+    result.dominant_bug_corner = dom_corner;
+    result.dominant_bug_name = (dom_corner >= 0) ? kCornerNames[dom_corner] : "none";
+    result.bug_template_strength = engine.bug_template_strength();
+
+    // === PASS B: Single sequential packet walk: keyframe-only video -> GPU + 4kHz audio -> GPU ===
+    av_seek_frame(fmt, -1, 0, AVSEEK_FLAG_BACKWARD);
+    avcodec_flush_buffers(vdec);
+    // Decode ONLY keyframes (~2.5s spacing = 15-30x faster than full decode!)
+    vdec->skip_frame = AVDISCARD_NONKEY;
+
+    AVCodecContext* adec = nullptr;
+    SwrContext* swr = nullptr;
+    if (ast_idx >= 0) {
+        AVStream* ast = fmt->streams[ast_idx];
+        const AVCodec* acodec = avcodec_find_decoder(ast->codecpar->codec_id);
+        if (acodec) {
+            adec = avcodec_alloc_context3(acodec);
+            avcodec_parameters_to_context(adec, ast->codecpar);
+            if (avcodec_open2(adec, acodec, nullptr) == 0) {
+                AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
+                swr_alloc_set_opts2(&swr, &mono, AV_SAMPLE_FMT_FLT, 4000,
+                                    &adec->ch_layout, adec->sample_fmt, adec->sample_rate, 0, nullptr);
+                swr_init(swr);
+            } else {
+                avcodec_free_context(&adec);
+            }
+        }
+    }
+
+    std::vector<CommVideoSample> video_samples;
+    std::vector<uint8_t> prev_thumb;
+    std::vector<float> prev_hist;
+    std::vector<std::vector<uint8_t>> batch_y;
+    std::vector<double> batch_pts;
+    int bw = 0, bh = 0;
+
+    std::vector<float> pcm_4khz;
+    pcm_4khz.reserve((size_t)(duration_sec * 4000.0) + 8192);
+
+    auto flush_vbatch = [&]() {
+        if (batch_y.empty() || bw <= 0 || bh <= 0) return;
+        std::vector<const uint8_t*> ptrs(batch_y.size());
+        std::vector<int> strides(batch_y.size(), bw);
+        for (size_t i = 0; i < batch_y.size(); ++i) ptrs[i] = batch_y[i].data();
+        engine.process_video_batch(ptrs, strides, batch_pts, bw, bh, video_samples, prev_thumb, prev_hist);
+        batch_y.clear();
+        batch_pts.clear();
+    };
+
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* fr = av_frame_alloc();
+    std::vector<float> swr_tmp(16384);
+
+    while (av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == vst_idx) {
+            if (avcodec_send_packet(vdec, pkt) == 0) {
+                while (avcodec_receive_frame(vdec, fr) == 0) {
+                    int64_t bts = (fr->best_effort_timestamp != AV_NOPTS_VALUE) ? fr->best_effort_timestamp : fr->pts;
+                    double t = ts_to_sec(bts, vst->time_base);
+                    bw = fr->width;
+                    bh = fr->height;
+                    std::vector<uint8_t> ybuf((size_t)bw * (size_t)bh);
+                    for (int y = 0; y < bh; ++y) {
+                        std::memcpy(ybuf.data() + (size_t)y * bw, fr->data[0] + y * fr->linesize[0], bw);
+                    }
+                    batch_y.push_back(std::move(ybuf));
+                    batch_pts.push_back(t);
+                    if (batch_y.size() >= 64) flush_vbatch();
+                }
+            }
+        } else if (ast_idx >= 0 && pkt->stream_index == ast_idx && adec && swr) {
+            if (avcodec_send_packet(adec, pkt) == 0) {
+                while (avcodec_receive_frame(adec, fr) == 0) {
+                    int max_out = swr_get_out_samples(swr, fr->nb_samples);
+                    if (max_out > (int)swr_tmp.size()) swr_tmp.resize((size_t)max_out + 1024);
+                    uint8_t* out_ptr = reinterpret_cast<uint8_t*>(swr_tmp.data());
+                    int n_out = swr_convert(swr, &out_ptr, max_out, (const uint8_t**)fr->extended_data, fr->nb_samples);
+                    if (n_out > 0) pcm_4khz.insert(pcm_4khz.end(), swr_tmp.begin(), swr_tmp.begin() + n_out);
+                }
+            }
+        }
+        av_packet_unref(pkt);
+    }
+    flush_vbatch();
+    av_frame_free(&fr);
+    av_packet_free(&pkt);
+
+    std::vector<CommAudioBin> audio_bins;
+    if (!pcm_4khz.empty()) {
+        engine.process_audio_bins(pcm_4khz, 4000, audio_bins);
+    }
+
+    result.video_samples_processed = (int)video_samples.size();
+    result.audio_bins_processed = (int)audio_bins.size();
+
+    // === PASS C: Unified 1-Second Multi-Signal Grid + Logically Consistent DP Break Solver ===
+    int T = std::max(1, (int)std::ceil(duration_sec));
+    std::vector<float> g_bug(T, 0.0f);
+    std::vector<float> g_blk(T, 0.0f);
+    std::vector<float> g_cut(T, 0.0f);
+    std::vector<float> g_sil(T, 0.0f);
+    std::vector<float> g_rms(T, -30.0f);
+    std::vector<float> g_crest(T, 15.0f);
+    std::vector<float> g_flux(T, 0.0f);
+    std::vector<float> g_lbox(T, 0.0f);
+
+    // Populate 1s video grid by nearest-neighbor interpolation from keyframe samples
+    if (!video_samples.empty()) {
+        size_t vi = 0;
+        for (int t = 0; t < T; ++t) {
+            while (vi + 1 < video_samples.size() && video_samples[vi + 1].pts_sec <= (double)t + 0.5) vi++;
+            const auto& vs = video_samples[vi];
+            g_bug[t] = (dom_corner >= 0) ? vs.bug_corr[dom_corner] : 0.0f;
+            g_blk[t] = vs.black_score;
+            g_cut[t] = std::min(1.0f, vs.scene_diff * 3.0f + vs.hist_diff * 1.5f);
+            g_lbox[t] = vs.letterbox_score;
+        }
+    }
+
+    // Populate 1s audio grid from 10 Hz GPU audio bins
+    if (!audio_bins.empty()) {
+        for (int t = 0; t < T; ++t) {
+            int b0 = t * 10;
+            int b1 = std::min((int)audio_bins.size(), b0 + 10);
+            if (b0 >= b1) continue;
+            float rms_s = 0.0f, cr_s = 0.0f, fl_m = 0.0f;
+            int sil_c = 0;
+            for (int b = b0; b < b1; ++b) {
+                rms_s += audio_bins[b].rms_db;
+                cr_s += audio_bins[b].crest_db;
+                fl_m = std::max(fl_m, audio_bins[b].flux);
+                if (audio_bins[b].is_silence) sil_c++;
+            }
+            float inv = 1.0f / (float)(b1 - b0);
+            g_rms[t] = rms_s * inv;
+            g_crest[t] = cr_s * inv;
+            g_flux[t] = fl_m;
+            g_sil[t] = (sil_c >= 1) ? std::min(1.0f, sil_c * 0.5f) : 0.0f;
+        }
+    }
+
+    // Compute robust baseline medians (representing main show content)
+    auto median_of = [](std::vector<float> v) -> float {
+        if (v.empty()) return 0.0f;
+        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+        return v[v.size() / 2];
+    };
+    float med_bug = (dom_corner >= 0) ? median_of(g_bug) : 0.0f;
+    float med_rms = median_of(g_rms);
+    float med_crest = median_of(g_crest);
+    float med_cut = median_of(g_cut);
+    bool has_strong_bug = (dom_corner >= 0 && med_bug >= 0.25f);
+
+    // Smooth BUG curve lightly (5s median/mean) to prevent single-frame occlusion noise
+    std::vector<float> s_bug(T, 0.0f);
+    for (int t = 0; t < T; ++t) {
+        float acc = 0.0f; int cnt = 0;
+        for (int k = std::max(0, t - 2); k <= std::min(T - 1, t + 2); ++k) { acc += g_bug[k]; cnt++; }
+        s_bug[t] = (has_strong_bug && med_bug > 1e-3f) ? std::min(1.5f, (acc / cnt) / med_bug) : 0.0f;
+    }
+
+    // Asymmetric Start vs. End boundary scores + per-second interior commercial evidence R_int[t]
+    std::vector<float> S_start(T, 0.0f);
+    std::vector<float> S_end(T, 0.0f);
+    std::vector<float> R_int(T, 0.0f);
+
+    auto mean_win = [&](const std::vector<float>& arr, int a, int b) -> float {
+        a = std::max(0, a); b = std::min(T, b);
+        if (a >= b) return 0.0f;
+        float s = 0.0f;
+        for (int i = a; i < b; ++i) s += arr[i];
+        return s / (float)(b - a);
+    };
+    auto max_win = [&](const std::vector<float>& arr, int a, int b) -> float {
+        a = std::max(0, a); b = std::min(T, b);
+        float m = 0.0f;
+        for (int i = a; i < b; ++i) m = std::max(m, arr[i]);
+        return m;
+    };
+
+    for (int t = 0; t < T; ++t) {
+        // Interior commercial score R_int[t] (positive = looks like commercial, negative = looks like show)
+        float r = 0.0f;
+        if (has_strong_bug) {
+            // Strongest broadcast signal: BUG removed -> +1.15/s; BUG strongly present -> -1.35/s
+            float b_norm = s_bug[t];
+            if (b_norm < 0.45f) r += 1.15f * (1.0f - b_norm / 0.45f);
+            else if (b_norm > 0.65f) r -= 1.35f * std::min(1.0f, (b_norm - 0.65f) / 0.35f);
+        }
+        // Audio loudness + dynamic compression (commercials are louder & have smaller crest factor)
+        float loud_delta = std::clamp((g_rms[t] - med_rms) / 6.0f, -1.0f, 1.5f);
+        float comp_delta = std::clamp((med_crest - g_crest[t]) / 4.0f, -1.0f, 1.5f);
+        // High scene-cut density & frequent silence dips between 15s/30s spots
+        float cut_delta = std::clamp((g_cut[t] - med_cut) / std::max(0.08f, med_cut), -0.5f, 1.5f);
+        float w_aux = has_strong_bug ? 0.22f : 0.75f;
+        r += w_aux * (0.45f * loud_delta + 0.35f * comp_delta + 0.35f * cut_delta);
+        if (!has_strong_bug) r -= 0.18f; // mild show prior when no BUG watermark exists
+        R_int[t] = r;
+
+        // Asymmetric Start boundary score S_start[t]
+        float sil_blk = std::max(max_win(g_sil, t - 2, t + 3), max_win(g_blk, t - 2, t + 3));
+        float bug_before = mean_win(s_bug, t - 12, t - 1);
+        float bug_after = mean_win(s_bug, t + 1, t + 12);
+        float rms_before = mean_win(g_rms, t - 12, t - 1);
+        float rms_after = mean_win(g_rms, t + 1, t + 12);
+        float cut_before = mean_win(g_cut, t - 12, t - 1);
+        float cut_after = mean_win(g_cut, t + 1, t + 12);
+
+        float bug_drop = has_strong_bug ? std::max(0.0f, bug_before - bug_after) : 0.0f;
+        float bug_rise = has_strong_bug ? std::max(0.0f, bug_after - bug_before) : 0.0f;
+        float lbox_jump = std::abs(mean_win(g_lbox, t - 6, t) - mean_win(g_lbox, t, t + 6));
+
+        S_start[t] = 14.0f * bug_drop
+                   + 5.5f * sil_blk
+                   + 2.5f * std::max(0.0f, (rms_after - rms_before) / 5.0f)
+                   + 2.0f * std::max(0.0f, cut_after - cut_before)
+                   + 2.0f * max_win(g_flux, t - 1, t + 2)
+                   + 3.0f * lbox_jump;
+
+        // Asymmetric End boundary score S_end[t] (higher weight on BUG re-insertion + return to show audio)
+        S_end[t] = 16.0f * bug_rise
+                 + 6.0f * sil_blk
+                 + 2.8f * std::max(0.0f, (rms_before - rms_after) / 5.0f)
+                 + 2.2f * std::max(0.0f, cut_before - cut_after)
+                 + 2.0f * max_win(g_flux, t - 1, t + 2)
+                 + 3.0f * lbox_jump;
+    }
+
+    // Prefix sum of R_int for O(1) interval interior scoring
+    std::vector<double> pref_R(T + 1, 0.0);
+    for (int t = 0; t < T; ++t) pref_R[t + 1] = pref_R[t] + (double)R_int[t];
+
+    // Soft duration prior supporting flexible broadcast spot multiples (10s/15s/30s/etc.)
+    // while penalizing implausibly short blips (<45s) and overly long spans (>390s = missed end point!)
+    int min_ad_dur = (T >= 600) ? 45 : 6;
+    int max_ad_dur = (T >= 600) ? 480 : std::max(15, T / 2);
+    int min_show_gap = (T >= 600) ? 150 : 6;
+
+    auto duration_prior = [&](int d) -> double {
+        if (d < min_ad_dur || d > max_ad_dur) return -1e9;
+        double bonus = 0.0;
+        if (T >= 600) {
+            // Soft alignment bonus to 15s / 10s broadcast spot multiples (1/2, 1/3, 1, 2, 2.5, 3... x 30s)
+            double m15 = std::fmod((double)d, 15.0);
+            double dist15 = std::min(m15, 15.0 - m15);
+            double m10 = std::fmod((double)d, 10.0);
+            double dist10 = std::min(m10, 10.0 - m10);
+            bonus += 3.5 * std::exp(-(dist15 * dist15) / 9.0) + 1.5 * std::exp(-(dist10 * dist10) / 6.0);
+            // Penalize breaks longer than 6.5 min (390s) to force finding a missed end point inside!
+            if (d > 390) bonus -= 0.45 * (double)(d - 390);
+            if (d < 75) bonus -= 0.35 * (double)(75 - d);
+        }
+        return bonus;
+    };
+
+    // Global 1D Dynamic Programming (step = 2s for ultra-fast <0.05s solve on 2-hour movie!)
+    int step_s = (T >= 600) ? 2 : 1;
+    int N = (T + step_s - 1) / step_s;
+    std::vector<double> dp(N + 1, 0.0);
+    std::vector<int> prev_state(N + 1, -1); // -1 = stay in show; >= 0 = break starting at index `prev_state[i]`
+
+    double break_entry_threshold = has_strong_bug ? 42.0 : 28.0;
+
+    for (int i = 1; i <= N; ++i) {
+        // Option 1: second `i-1` is part of the show
+        dp[i] = dp[i - 1];
+        prev_state[i] = -1;
+
+        int e_sec = std::min(T - 1, i * step_s);
+        // Option 2: a commercial break ends at `e_sec` and started at `s_sec`
+        int j_min = std::max(0, (e_sec - max_ad_dur) / step_s);
+        int j_max = (e_sec - min_ad_dur) / step_s;
+        for (int j = j_min; j <= j_max; ++j) {
+            int s_sec = j * step_s;
+            int d = e_sec - s_sec;
+            if (d < min_ad_dur || d > max_ad_dur) continue;
+
+            double interior = pref_R[e_sec] - pref_R[s_sec];
+            if (interior <= 0.0) continue; // Interior must look more like commercial than show
+
+            double seg_score = interior + (double)S_start[s_sec] + (double)S_end[e_sec]
+                             + duration_prior(d) - break_entry_threshold;
+            if (seg_score <= 0.0) continue;
+
+            // Enforce minimum show-act gap before this break
+            int prev_ok = std::max(0, j - (min_show_gap / step_s));
+            double cand = dp[prev_ok] + seg_score;
+            if (cand > dp[i]) {
+                dp[i] = cand;
+                prev_state[i] = j;
+            }
+        }
+    }
+
+    // Backtrack globally optimal non-overlapping commercial breaks
+    std::vector<std::pair<int, int>> raw_breaks;
+    int cur = N;
+    while (cur > 0) {
+        if (prev_state[cur] >= 0) {
+            int j = prev_state[cur];
+            int s_sec = j * step_s;
+            int e_sec = std::min(T - 1, cur * step_s);
+            raw_breaks.push_back({s_sec, e_sec});
+            cur = std::max(0, j - (min_show_gap / step_s));
+        } else {
+            cur--;
+        }
+    }
+    std::reverse(raw_breaks.begin(), raw_breaks.end());
+
+    // === PASS D: Exact Frame-Level Boundary Snapping (+/-4s full-frame decode on GPU) ===
+    int ad_idx = 0;
+    for (const auto& [s_est, e_est] : raw_breaks) {
+        // Guard against cutting opening credits (before station turns on BUG) or end credits (after BUG turns off)
+        float b_drop_chk = has_strong_bug ? std::max(0.0f, mean_win(s_bug, s_est - 12, s_est - 1) - mean_win(s_bug, s_est + 1, s_est + 12)) : 1.0f;
+        float b_ret_chk = has_strong_bug ? std::max(0.0f, mean_win(s_bug, e_est + 1, e_est + 12) - mean_win(s_bug, e_est - 12, e_est - 1)) : 1.0f;
+        if (T >= 600 && has_strong_bug) {
+            if (s_est < 180 && b_drop_chk < 0.15f) continue;       // Opening titles before BUG appears
+            if (e_est > T - 150 && b_ret_chk < 0.15f) continue;    // End credits after BUG disappears
+        }
+
+        bool snap_s = false, snap_e = false;
+        double s_exact = snap_boundary_exact(fmt, vdec, vst_idx, (double)s_est, 4.0, audio_bins, true, engine, dom_corner, snap_s);
+        double e_exact = snap_boundary_exact(fmt, vdec, vst_idx, (double)e_est, 4.0, audio_bins, false, engine, dom_corner, snap_e);
+        if (e_exact <= s_exact + 5.0) continue;
+
+        ad_idx++;
+        DetectedBreak brk;
+        brk.id = "ad_" + std::to_string(ad_idx);
+        brk.start_sec = std::round(s_exact * 1000.0) / 1000.0;
+        brk.end_sec = std::round(e_exact * 1000.0) / 1000.0;
+        brk.duration_sec = std::round((brk.end_sec - brk.start_sec) * 1000.0) / 1000.0;
+        brk.start_score = S_start[std::clamp(s_est, 0, T - 1)];
+        brk.end_score = S_end[std::clamp(e_est, 0, T - 1)];
+        double interior = pref_R[std::clamp(e_est, 0, T)] - pref_R[std::clamp(s_est, 0, T)];
+        brk.total_score = std::round((interior + brk.start_score + brk.end_score) * 10.0) / 10.0;
+
+        float b_drop = has_strong_bug ? std::max(0.0f, mean_win(s_bug, s_est - 12, s_est - 1) - mean_win(s_bug, s_est + 1, s_est + 12)) : 0.0f;
+        float b_ret = has_strong_bug ? std::max(0.0f, mean_win(s_bug, e_est + 1, e_est + 12) - mean_win(s_bug, e_est - 12, e_est - 1)) : 0.0f;
+        brk.bug_drop_delta = std::round(b_drop * 1000.0) / 1000.0;
+        brk.bug_return_delta = std::round(b_ret * 1000.0) / 1000.0;
+        brk.loudness_delta_db = std::round((mean_win(g_rms, s_est, e_est) - med_rms) * 100.0) / 100.0;
+        brk.cut_rate_per_min = std::round(mean_win(g_cut, s_est, e_est) * 60.0 * 10.0) / 10.0;
+        brk.snapped_start_black_silence = snap_s;
+        brk.snapped_end_black_silence = snap_e;
+
+        double avg_r = interior / std::max(1.0, brk.duration_sec);
+        brk.confidence = std::round(std::clamp(0.55 + 0.35 * avg_r + (snap_s && snap_e ? 0.08 : 0.0), 0.45, 0.99) * 1000.0) / 1000.0;
+        brk.needs_review = (brk.confidence < 0.82) || (!snap_s) || (!snap_e);
+
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2)
+            << "[CUDA Signal DP: score=" << brk.total_score
+            << ", dur=" << brk.duration_sec << "s";
+        if (has_strong_bug) {
+            oss << ", BUG(" << result.dominant_bug_name << ") drop=" << brk.bug_drop_delta
+                << " return=" << brk.bug_return_delta;
+        }
+        oss << ", loudness=" << (brk.loudness_delta_db >= 0 ? "+" : "") << brk.loudness_delta_db << "dB"
+            << ", snap(S=" << (snap_s ? "black/sil" : "cut")
+            << ",E=" << (snap_e ? "black/sil" : "cut") << ")]";
+        brk.reasoning = oss.str();
+        result.breaks.push_back(std::move(brk));
+    }
+
+    if (swr) swr_free(&swr);
+    if (adec) avcodec_free_context(&adec);
+    avcodec_free_context(&vdec);
+    avformat_close_input(&fmt);
+
+    auto t_end = std::chrono::steady_clock::now();
+    result.elapsed_sec = std::chrono::duration<double>(t_end - t_start).count();
+    return result;
+}
+
+} // namespace vidclean

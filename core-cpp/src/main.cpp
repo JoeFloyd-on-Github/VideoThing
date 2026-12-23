@@ -1,4 +1,7 @@
 #include "vidclean/types.hpp"
+#ifdef VIDCLEAN_HAS_CUDA
+#include "vidclean/commercial_kernels.hpp"
+#endif
 
 #include <nlohmann/json.hpp>
 #include <fstream>
@@ -205,6 +208,59 @@ int main(int argc, char** argv) {
                 std::cout << rj.dump(2) << "\n";
             }
             return 0;
+#ifdef VIDCLEAN_HAS_CUDA
+        } else if (cmd == "comdetect") {
+            if (argc < 3) throw std::runtime_error("Missing input path");
+            std::string input_path = argv[2];
+            std::string out_path;
+            int gpu_id = 0;
+            for (int i = 3; i < argc; ++i) {
+                std::string a = argv[i];
+                if (a == "--out" && i + 1 < argc) out_path = argv[++i];
+                else if (a == "--gpu" && i + 1 < argc) gpu_id = std::stoi(argv[++i]);
+            }
+            auto res = vidclean::run_commercial_signal_detection(input_path, gpu_id);
+            json j;
+            j["compute_backend"] = res.compute_backend;
+            j["video_path"] = res.video_path;
+            j["duration_sec"] = res.duration_sec;
+            j["fps"] = res.fps;
+            j["dominant_bug_corner"] = res.dominant_bug_corner;
+            j["dominant_bug_name"] = res.dominant_bug_name;
+            j["bug_template_strength"] = res.bug_template_strength;
+            j["elapsed_sec"] = res.elapsed_sec;
+            j["video_samples_processed"] = res.video_samples_processed;
+            j["audio_bins_processed"] = res.audio_bins_processed;
+            json brks = json::array();
+            for (const auto& b : res.breaks) {
+                brks.push_back({
+                    {"id", b.id},
+                    {"start_sec", b.start_sec},
+                    {"end_sec", b.end_sec},
+                    {"duration_sec", b.duration_sec},
+                    {"total_score", b.total_score},
+                    {"start_score", b.start_score},
+                    {"end_score", b.end_score},
+                    {"confidence", b.confidence},
+                    {"bug_drop_delta", b.bug_drop_delta},
+                    {"bug_return_delta", b.bug_return_delta},
+                    {"loudness_delta_db", b.loudness_delta_db},
+                    {"cut_rate_per_min", b.cut_rate_per_min},
+                    {"snapped_start_black_silence", b.snapped_start_black_silence},
+                    {"snapped_end_black_silence", b.snapped_end_black_silence},
+                    {"needs_review", b.needs_review},
+                    {"reasoning", b.reasoning},
+                });
+            }
+            j["breaks"] = brks;
+            if (!out_path.empty()) {
+                std::ofstream ofs(out_path);
+                ofs << j.dump(2);
+            } else {
+                std::cout << j.dump(2) << "\n";
+            }
+            return 0;
+#endif
         } else {
             throw std::runtime_error("Unknown command: " + cmd);
         }
