@@ -133,6 +133,8 @@ class CreateGroupRequest(BaseModel):
     recording_paths: list[str]
     assembly_mode: str = "edl_direct_render"
     allow_mismatched: bool = False
+    bypass_commercial_defect_detection: bool = False
+    restore_preset: str = "auto"
 
 
 class ArchiveGroupRequest(BaseModel):
@@ -291,6 +293,8 @@ def create_and_process_group(body: CreateGroupRequest) -> dict[str, Any]:
                 assembly_mode=body.assembly_mode,
                 db=db,
                 resume=False,
+                bypass_commercial_defect_detection=body.bypass_commercial_defect_detection and len(paths) == 1,
+                restore_preset=body.restore_preset,
             )
         except Exception as exc:
             db.update_group_status(group_id, "FAILED", "failed", 0.0, last_error=str(exc))
@@ -415,23 +419,32 @@ def archive_group(group_id: str, body: ArchiveGroupRequest) -> dict[str, Any]:
 
 @app.post("/api/groups/{group_id}/resume")
 def resume_group(group_id: str, body: ResumeRequest) -> dict[str, Any]:
-    """Resume an interrupted or failed group directly from its last SQLite checkpoint."""
+    """Resume a stopped, interrupted, or failed group asynchronously from its last SQLite/Stage 1 checkpoint."""
     g = db.load_full_group_state(group_id)
     if not g:
         raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
-    rec_paths = [v["path"] for v in g["versions"]]
+    rec_paths = [v["path"] for v in g["versions"] if v.get("path")]
     if not rec_paths:
         raise HTTPException(status_code=400, detail="No source recordings registered in group")
-    state = run_group_pipeline(
-        group_id=group_id,
-        title=g["title"],
-        recording_paths=rec_paths,
-        work_dir=Path(g["work_dir"]),
-        assembly_mode=body.assembly_mode,
-        db=db,
-        resume=True,
-    )
-    return state
+
+    db.update_group_status(group_id, "SCANNING", "stage1_scan", 5.0, last_error=None)
+
+    def _worker() -> None:
+        try:
+            run_group_pipeline(
+                group_id=group_id,
+                title=g["title"],
+                recording_paths=rec_paths,
+                work_dir=Path(g["work_dir"]),
+                assembly_mode=body.assembly_mode,
+                db=db,
+                resume=True,
+            )
+        except Exception as exc:
+            db.update_group_status(group_id, "FAILED", "failed", 0.0, last_error=str(exc))
+
+    threading.Thread(target=_worker, name=f"vidclean-resume-{group_id}", daemon=True).start()
+    return {"group_id": group_id, "status": "SCANNING", "resumed": True}
 
 
 @app.post("/api/groups/{group_id}/judgments/{dj_id}")

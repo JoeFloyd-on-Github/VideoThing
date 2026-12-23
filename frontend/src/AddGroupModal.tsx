@@ -28,6 +28,8 @@ function fmtSize(bytes: number): string {
 export default function AddGroupModal({ onClose, onCreated }: AddGroupModalProps) {
   const [title, setTitle] = useState('');
   const [assemblyMode, setAssemblyMode] = useState<'edl_direct_render' | 'smart_cut_lossless'>('edl_direct_render');
+  const [bypassCommercials, setBypassCommercials] = useState(false);
+  const [restorePreset, setRestorePreset] = useState('decomb_qtgmc_or_ivtc');
   const [browse, setBrowse] = useState<FsBrowseResult | null>(null);
   const [browseErr, setBrowseErr] = useState<string | null>(null);
   const [manualPath, setManualPath] = useState('');
@@ -125,6 +127,8 @@ export default function AddGroupModal({ onClose, onCreated }: AddGroupModalProps
           recording_paths: selectedPaths,
           assembly_mode: assemblyMode,
           allow_mismatched: allowMismatched,
+          bypass_commercial_defect_detection: selectedPaths.length === 1 && bypassCommercials,
+          restore_preset: restorePreset,
         }),
       });
       const data = await res.json();
@@ -294,12 +298,42 @@ export default function AddGroupModal({ onClose, onCreated }: AddGroupModalProps
             </div>
 
             {selectedPaths.length === 1 && (
-              <div className="validation-banner ok">
-                <CheckCircle2 size={15} />
-                <span>
-                  <strong>Single-file mode:</strong> Limited to commercial detection &amp; removal, lip-sync verification,
-                  compression artifact removal, and interlacing artifact removal (multi-version splicing skipped).
-                </span>
+              <div className="validation-banner ok" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <CheckCircle2 size={15} />
+                  <span>
+                    <strong>Single-file mode:</strong> Limited to commercial detection &amp; removal, lip-sync verification,
+                    compression artifact removal, and interlacing artifact removal (multi-version splicing skipped).
+                  </span>
+                </div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer', color: '#f1f5f9' }}>
+                  <input
+                    id="bypass-commercials-checkbox"
+                    type="checkbox"
+                    checked={bypassCommercials}
+                    onChange={(e) => setBypassCommercials(e.target.checked)}
+                  />
+                  <span>
+                    <strong>Bypass commercial &amp; defect detection</strong> — proceed directly to interlacing/compression artifact repair &amp; lip-sync verification
+                  </span>
+                </label>
+                {bypassCommercials && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, width: '100%' }}>
+                    <span style={{ fontSize: 12, color: '#94a3b8' }}>Repair Preset:</span>
+                    <select
+                      id="direct-restore-preset-select"
+                      className="text-input"
+                      style={{ maxWidth: 420 }}
+                      value={restorePreset}
+                      onChange={(e) => setRestorePreset(e.target.value)}
+                    >
+                      <option value="decomb_qtgmc_or_ivtc">Decomb / Deinterlace (bwdif_cuda + h264_nvenc)</option>
+                      <option value="ivtc_decimate_23976">IVTC 3:2 Pulldown Removal (23.976 fps)</option>
+                      <option value="temporal_deblock_antialias">Compression Deblock &amp; Anti-Alias</option>
+                      <option value="light_archival_denoise">Light Archival Denoise &amp; Deband</option>
+                    </select>
+                  </div>
+                )}
               </div>
             )}
 

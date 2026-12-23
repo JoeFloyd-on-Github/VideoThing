@@ -117,6 +117,27 @@ export default function App() {
     }
   };
 
+  const handleResumeGroup = async () => {
+    if (!group) return;
+    setBusy(`Resuming "${group.title}" from last checkpoint...`);
+    setBannerMsg(null);
+    try {
+      const res = await fetch(`/api/groups/${group.group_id}/resume`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assembly_mode: assemblyMode }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to resume processing');
+      await loadAll(group.group_id);
+      setBannerMsg(`Resumed "${group.title}" from its last saved checkpoint (reusing completed Stage 1 scans).`);
+    } catch (err) {
+      setBannerMsg(`Resume failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleDeleteGroup = async (target: { group_id: string; title: string }) => {
     setBusy(`Removing "${target.title}" and cleaning processing artifacts...`);
     setBannerMsg(null);
@@ -336,6 +357,8 @@ export default function App() {
                   )}
                   {g.lipsync_passed ? (
                     <span className="badge badge-ok">Sync OK</span>
+                  ) : ['SCANNING', 'AI_JUDGING', 'ALIGNED', 'ASSEMBLING', 'VERIFYING_SYNC', 'CANCELLED', 'FAILED'].includes(g.status) ? (
+                    <span className="badge badge-muted">Sync Pending</span>
                   ) : (
                     <span className="badge badge-err">Sync Fail</span>
                   )}
@@ -425,6 +448,17 @@ export default function App() {
                 title="Immediately stop all active scan/AI/render processes for this group"
               >
                 <XCircle size={14} /> Stop Processing
+              </button>
+            )}
+            {group && (group.status === 'CANCELLED' || group.status === 'FAILED') && (
+              <button
+                id="resume-group-btn"
+                className="btn btn-primary"
+                onClick={handleResumeGroup}
+                disabled={!!busy}
+                title="Resume from the last saved Stage 1 / SQLite checkpoint without recomputing completed scans"
+              >
+                <Play size={14} /> Resume from Checkpoint
               </button>
             )}
             {group && (
@@ -573,6 +607,15 @@ export default function App() {
                     disabled={!!busy}
                   >
                     <XCircle size={13} /> Stop Processing
+                  </button>
+                )}
+                {(group.status === 'CANCELLED' || group.status === 'FAILED') && (
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={handleResumeGroup}
+                    disabled={!!busy}
+                  >
+                    <Play size={13} /> Resume from Checkpoint
                   </button>
                 )}
               </div>

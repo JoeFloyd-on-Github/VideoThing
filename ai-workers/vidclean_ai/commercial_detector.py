@@ -46,6 +46,8 @@ def detect_commercials(
     judge: OllamaJudge | None = None,
     min_ad_sec: float = 4.0,
     max_ad_sec: float = 360.0,
+    progress_cb: Any = None,
+    cancel_check: Any = None,
 ) -> dict[str, Any]:
     """
     Detect commercial breaks using black-frame/silence gates, loudness shifts,
@@ -199,12 +201,18 @@ def detect_commercials(
     commercials: list[dict[str, Any]] = []
     difficult_judgments: list[dict[str, Any]] = []
 
+    total_vlm_calls = max(1, len(raw_candidates) * 2)
+    done_vlm_calls = 0
     for idx, cand in enumerate(raw_candidates):
+        if cancel_check:
+            cancel_check()
         s_t = cand["start_sec"]
         e_t = cand["end_sec"]
         kf_dist_s = _nearest_keyframe_distance(keyframes, s_t)
         kf_dist_e = _nearest_keyframe_distance(keyframes, e_t)
 
+        if progress_cb:
+            progress_cb(done_vlm_calls, total_vlm_calls, f"VLM judging break {idx + 1}/{len(raw_candidates)} start @ {s_t:.1f}s")
         vlm_start = judge.adjudicate_commercial_boundary(
             video_path, s_t, "start",
             {
@@ -217,6 +225,11 @@ def detect_commercials(
                 "nearest_kf_dist_sec": round(kf_dist_s, 3),
             },
         )
+        done_vlm_calls += 1
+        if cancel_check:
+            cancel_check()
+        if progress_cb:
+            progress_cb(done_vlm_calls, total_vlm_calls, f"VLM judging break {idx + 1}/{len(raw_candidates)} end @ {e_t:.1f}s")
         vlm_end = judge.adjudicate_commercial_boundary(
             video_path, e_t, "end",
             {
@@ -229,6 +242,9 @@ def detect_commercials(
                 "nearest_kf_dist_sec": round(kf_dist_e, 3),
             },
         )
+        done_vlm_calls += 1
+        if progress_cb:
+            progress_cb(done_vlm_calls, total_vlm_calls, f"Completed break {idx + 1}/{len(raw_candidates)} VLM checks")
 
         combined_conf = round(0.5 * (vlm_start["confidence"] + vlm_end["confidence"]), 3)
         is_diff = bool(vlm_start["is_difficult_judgment"] or vlm_end["is_difficult_judgment"] or combined_conf < 0.82)

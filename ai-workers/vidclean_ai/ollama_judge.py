@@ -8,8 +8,11 @@ with a deterministic signal-fusion fallback when Ollama is unreachable.
 from __future__ import annotations
 
 import base64
+from collections import Counter
+import hashlib
 import json
 import os
+import random
 import subprocess
 import tempfile
 from pathlib import Path
@@ -55,13 +58,44 @@ class OllamaJudge:
         fast_model: str = "qwen3.5:9b",
         heavy_model: str = "qwen3-vl:32b",
         timeout_sec: float = 25.0,
+        jitter_passes: int | None = None,
     ):
         self.host = (host or os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")).rstrip("/")
         self.fast_model = os.environ.get("VIDCLEAN_VLM_FAST", fast_model)
         self.heavy_model = os.environ.get("VIDCLEAN_VLM_HEAVY", heavy_model)
         self.num_ctx = int(os.environ.get("VIDCLEAN_VLM_NUM_CTX", "8192"))
+        self.jitter_passes = max(1, int(jitter_passes if jitter_passes is not None else os.environ.get("VIDCLEAN_VLM_JITTER_PASSES", "3")))
         self.timeout_sec = timeout_sec
         self._available: bool | None = None
+
+    @staticmethod
+    def _jitter_offsets(
+        base_offsets: tuple[float, ...],
+        seed_key: str,
+        pass_idx: int,
+        max_jitter_sec: float = 0.18,
+    ) -> tuple[float, ...]:
+        """
+        Return unbiased jittered frame offsets for multi-pass VLM consensus.
+        Pass 0 uses nominal offsets; passes >= 1 apply deterministic pseudo-random
+        uniform jitter (+/-max_jitter_sec) while preserving strict chronological order.
+        """
+        if pass_idx <= 0:
+            return tuple(round(x, 3) for x in base_offsets)
+        digest = hashlib.sha256(f"{seed_key}:pass={pass_idx}".encode("utf-8")).digest()
+        rng = random.Random(int.from_bytes(digest[:8], "little"))
+        jittered = [off + rng.uniform(-max_jitter_sec, max_jitter_sec) for off in base_offsets]
+        jittered.sort()
+        # Ensure at least 0.08s spacing between adjacent frames in the 2x2 grid
+        for i in range(1, len(jittered)):
+            if jittered[i] - jittered[i - 1] < 0.08:
+                jittered[i] = jittered[i - 1] + 0.08
+        return tuple(round(x, 3) for x in jittered)
+
+    @staticmethod
+    def _fmt_offsets(offsets: tuple[float, ...]) -> str:
+        labels = ("top-left", "top-right", "bottom-left", "bottom-right")
+        return ", ".join(f"{lbl}: t{off:+.2f}s" for lbl, off in zip(labels, offsets))
 
     def check_available(self) -> bool:
         if self._available is not None:
@@ -145,27 +179,94 @@ class OllamaJudge:
         else falls back transparently to multi-signal heuristic adjudication.
         """
         if self.check_available():
-            img_b64 = self.extract_contact_sheet_b64(video_path, timestamp_sec)
-            if img_b64:
+            base_offsets = (-1.0, -0.25, 0.25, 1.0)
+            seed_key = f"{Path(video_path).name}:{timestamp_sec:.2f}:{direction}"
+            pass_results: list[dict[str, Any]] = []
+            last_prompt = ""
+            last_img = ""
+
+            for p_idx in range(self.jitter_passes):
+                offs = self._jitter_offsets(base_offsets, seed_key, p_idx, max_jitter_sec=0.18)
+                img_b64 = self.extract_contact_sheet_b64(video_path, timestamp_sec, offsets=offs)
+                if not img_b64:
+                    continue
                 prompt = (
                     f"You are inspecting a 2x2 frame grid around t={timestamp_sec:.2f}s "
-                    f"(top-left: t-1.0s, top-right: t-0.25s, bottom-left: t+0.25s, bottom-right: t+1.0s) "
+                    f"({self._fmt_offsets(offs)}) "
                     f"for a candidate commercial {direction}. "
                     f"Measured signals: {json.dumps(signals)}. "
                     "Determine if this is a clean commercial transition, a network bumper ('We'll be right back'), "
                     "or show content. Flag is_difficult_judgment=true if ambiguous, bumper-adjacent, or split-screen."
                 )
-                res = self._call_ollama_vision(self.fast_model, prompt, img_b64, BOUNDARY_SCHEMA)
-                if res:
-                    model_used = self.fast_model
-                    # Escalate low-confidence boundaries to the heavier 27B/32B model on P40!
-                    if res.get("confidence", 0.0) < 0.80:
-                        heavy = self._call_ollama_vision(self.heavy_model, prompt, img_b64, BOUNDARY_SCHEMA)
-                        if heavy:
-                            res = heavy
-                            model_used = self.heavy_model
-                    res["engine"] = f"ollama:{model_used}"
-                    return res
+                r_pass = self._call_ollama_vision(self.fast_model, prompt, img_b64, BOUNDARY_SCHEMA)
+                if not r_pass:
+                    continue
+                r_pass["_offsets"] = list(offs)
+                pass_results.append(r_pass)
+                last_prompt, last_img = prompt, img_b64
+
+                # Stop early after pass 0 ONLY when the call is unmistakably clear & high-confidence
+                is_clear = (
+                    p_idx == 0
+                    and not r_pass.get("is_difficult_judgment", False)
+                    and float(r_pass.get("confidence", 0.0)) >= 0.85
+                    and r_pass.get("classification") != "uncertain"
+                    and not signals.get("bumper_cue", False)
+                    and not signals.get("mid_gop_cut", False)
+                )
+                if is_clear:
+                    break
+
+            if pass_results:
+                if len(pass_results) == 1:
+                    res = {k: v for k, v in pass_results[0].items() if not k.startswith("_")}
+                else:
+                    cls_votes = Counter(r.get("classification", "uncertain") for r in pass_results)
+                    top_cls, top_cnt = cls_votes.most_common(1)[0]
+                    agree_ratio = top_cnt / len(pass_results)
+                    winning = [r for r in pass_results if r.get("classification") == top_cls]
+                    mean_conf = sum(float(r.get("confidence", 0.5)) for r in winning) / len(winning)
+                    # Penalize confidence on split votes across jittered frames
+                    adj_conf = round(min(0.98, max(0.25, mean_conf * (0.75 + 0.25 * agree_ratio))), 3)
+                    nudges = [float(r.get("suggested_nudge_sec", 0.0) or 0.0) for r in winning]
+                    avg_nudge = round(sum(nudges) / len(nudges), 3)
+                    diff_votes = sum(1 for r in pass_results if r.get("is_difficult_judgment", False))
+                    # Unanimous high-confidence agreement resolves frame-selection ambiguity; split votes stay flagged
+                    is_diff = (
+                        agree_ratio < 1.0
+                        or top_cls == "uncertain"
+                        or adj_conf < 0.82
+                        or diff_votes > len(pass_results) / 2.0
+                    )
+                    tally_str = ", ".join(f"{cnt}/{len(pass_results)} {cls}" for cls, cnt in cls_votes.most_common())
+                    res = {
+                        "classification": top_cls,
+                        "confidence": adj_conf,
+                        "is_difficult_judgment": is_diff,
+                        "reasoning": f"[{len(pass_results)}-pass jittered consensus: {tally_str}] {winning[0].get('reasoning', '')}",
+                        "suggested_nudge_sec": avg_nudge,
+                        "jitter_passes": [
+                            {
+                                "offsets": r["_offsets"],
+                                "classification": r.get("classification"),
+                                "confidence": r.get("confidence"),
+                                "is_difficult_judgment": r.get("is_difficult_judgment"),
+                            }
+                            for r in pass_results
+                        ],
+                    }
+
+                model_used = self.fast_model
+                # Escalate low-confidence boundaries to the heavier 27B/32B model on P40!
+                if float(res.get("confidence", 0.0)) < 0.80 and last_img:
+                    heavy = self._call_ollama_vision(self.heavy_model, last_prompt, last_img, BOUNDARY_SCHEMA)
+                    if heavy:
+                        if "jitter_passes" in res:
+                            heavy["jitter_passes"] = res["jitter_passes"]
+                        res = heavy
+                        model_used = self.heavy_model
+                res["engine"] = f"ollama:{model_used}" + (f" ({len(pass_results)}x jitter)" if len(pass_results) > 1 else "")
+                return res
 
         # Deterministic signal-fusion fallback (used in cloud testing without local Ollama)
         has_black = signals.get("black_fade", False)
@@ -223,17 +324,58 @@ class OllamaJudge:
         """Confirm whether a pixel-domain dropout or lower-third banner is a real unwanted artifact."""
         center = 0.5 * (defect["start_sec"] + defect["end_sec"])
         if self.check_available():
-            img_b64 = self.extract_contact_sheet_b64(video_path, center, offsets=(-0.8, 0.0, 0.2, 0.8))
-            if img_b64:
+            base_offsets = (-0.8, 0.0, 0.2, 0.8)
+            seed_key = f"{Path(video_path).name}:defect:{center:.2f}:{defect.get('type', '')}"
+            pass_results: list[dict[str, Any]] = []
+
+            for p_idx in range(self.jitter_passes):
+                offs = self._jitter_offsets(base_offsets, seed_key, p_idx, max_jitter_sec=0.14)
+                img_b64 = self.extract_contact_sheet_b64(video_path, center, offsets=offs)
+                if not img_b64:
+                    continue
                 prompt = (
-                    f"Inspect this 2x2 grid around t={center:.2f}s for a candidate {defect['type']} "
-                    f"in region {defect['region']}. Confirm whether it is an unwanted MPEG-2 dropout / "
-                    "network promo banner OR legitimate show content (like subtitles or plot graphics)."
+                    f"Inspect this 2x2 grid around t={center:.2f}s ({self._fmt_offsets(offs)}) "
+                    f"for a candidate {defect['type']} in region {defect['region']}. "
+                    "Confirm whether it is an unwanted MPEG-2 dropout / network promo banner "
+                    "OR legitimate show content (like subtitles or plot graphics)."
                 )
-                res = self._call_ollama_vision(self.fast_model, prompt, img_b64, DEFECT_SCHEMA)
-                if res:
-                    res["engine"] = f"ollama:{self.fast_model}"
-                    return res
+                r_pass = self._call_ollama_vision(self.fast_model, prompt, img_b64, DEFECT_SCHEMA)
+                if not r_pass:
+                    continue
+                r_pass["_offsets"] = list(offs)
+                pass_results.append(r_pass)
+                if p_idx == 0 and float(r_pass.get("confidence", 0.0)) >= 0.85 and r_pass.get("confirmed_defect", True):
+                    break
+
+            if pass_results:
+                if len(pass_results) == 1:
+                    res = {k: v for k, v in pass_results[0].items() if not k.startswith("_")}
+                else:
+                    cat_votes = Counter(r.get("defect_category", "false_positive") for r in pass_results)
+                    top_cat, top_cnt = cat_votes.most_common(1)[0]
+                    conf_votes = sum(1 for r in pass_results if r.get("confirmed_defect", False))
+                    confirmed = conf_votes >= (len(pass_results) + 1) // 2
+                    agree_ratio = top_cnt / len(pass_results)
+                    winning = [r for r in pass_results if r.get("defect_category") == top_cat]
+                    mean_conf = sum(float(r.get("confidence", 0.5)) for r in winning) / len(winning)
+                    tally_str = ", ".join(f"{cnt}/{len(pass_results)} {cat}" for cat, cnt in cat_votes.most_common())
+                    res = {
+                        "confirmed_defect": confirmed,
+                        "defect_category": top_cat,
+                        "confidence": round(min(0.98, max(0.25, mean_conf * (0.75 + 0.25 * agree_ratio))), 3),
+                        "reasoning": f"[{len(pass_results)}-pass jittered consensus: {tally_str}] {winning[0].get('reasoning', '')}",
+                        "jitter_passes": [
+                            {
+                                "offsets": r["_offsets"],
+                                "confirmed_defect": r.get("confirmed_defect"),
+                                "defect_category": r.get("defect_category"),
+                                "confidence": r.get("confidence"),
+                            }
+                            for r in pass_results
+                        ],
+                    }
+                res["engine"] = f"ollama:{self.fast_model}" + (f" ({len(pass_results)}x jitter)" if len(pass_results) > 1 else "")
+                return res
 
         cat = "baked_mpeg2_dropout" if defect["type"] == "baked_dropout" else (
             "promo_banner" if defect["type"] == "transient_banner" else "static_bug"

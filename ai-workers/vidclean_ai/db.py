@@ -332,6 +332,89 @@ class VidCleanDB:
             ).fetchone()
             return dict(row) if row else None
 
+    def register_pending_version(
+        self,
+        group_id: str,
+        version_id: str,
+        label: str,
+        filename: str,
+        file_path: str,
+        file_size: int = 0,
+        fingerprint: str = "",
+    ) -> None:
+        """Register a pending source file in SQLite before scanning starts so cancelled groups remain resumable."""
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO versions (
+                    group_id, version_id, label, filename, file_path, file_size_bytes, file_fingerprint,
+                    scan_status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                ON CONFLICT(group_id, version_id) DO NOTHING
+                """,
+                (group_id, version_id, label, filename, file_path, file_size, fingerprint, now),
+            )
+            conn.commit()
+
+    def save_version_stage1(
+        self,
+        group_id: str,
+        version_id: str,
+        label: str,
+        filename: str,
+        file_path: str,
+        file_size: int,
+        fingerprint: str,
+        analysis_file_path: str,
+        analysis: dict[str, Any],
+    ) -> None:
+        """Checkpoint Stage 1 scan immediately so stopping during Stage 2 resumes directly at Stage 2."""
+        now = _now_iso()
+        tl = analysis.get("timeline", [])
+        tl_thin = tl[:: max(1, len(tl) // 120)] if tl else []
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO versions (
+                    group_id, version_id, label, filename, file_path, file_size_bytes, file_fingerprint,
+                    scan_status, analysis_file_path, stream_json, deinterlace_json, quality_json,
+                    static_bugs_json, timeline_preview_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'stage1_done', ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(group_id, version_id) DO UPDATE SET
+                    label = excluded.label,
+                    filename = excluded.filename,
+                    file_path = excluded.file_path,
+                    file_size_bytes = excluded.file_size_bytes,
+                    file_fingerprint = excluded.file_fingerprint,
+                    scan_status = 'stage1_done',
+                    analysis_file_path = excluded.analysis_file_path,
+                    stream_json = excluded.stream_json,
+                    deinterlace_json = excluded.deinterlace_json,
+                    quality_json = excluded.quality_json,
+                    static_bugs_json = excluded.static_bugs_json,
+                    timeline_preview_json = excluded.timeline_preview_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    group_id,
+                    version_id,
+                    label,
+                    filename,
+                    file_path,
+                    file_size,
+                    fingerprint,
+                    analysis_file_path,
+                    json.dumps(analysis.get("stream", {})),
+                    json.dumps(analysis.get("deinterlace", {})),
+                    json.dumps(analysis.get("quality", {})),
+                    json.dumps(analysis.get("static_bugs", [])),
+                    json.dumps(tl_thin),
+                    now,
+                ),
+            )
+            conn.commit()
+
     def save_version_analysis(
         self,
         group_id: str,

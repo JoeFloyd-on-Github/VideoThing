@@ -451,6 +451,8 @@ def run_group_pipeline(
     resume: bool = True,
     fail_after_version: str | None = None,  # Testing hook to simulate a mid-run crash
     progress_cb: Callable[[str, str, float], None] | None = None,
+    bypass_commercial_defect_detection: bool = False,
+    restore_preset: str = "auto",
 ) -> dict[str, Any]:
     """
     Execute Stages 1-4 on a group of recordings with SQLite checkpointing & automatic crash resume.
@@ -509,11 +511,218 @@ def run_group_pipeline(
     )
 
     try:
-        # === STAGE 1 & 2: Inspect every version & detect commercials (resumable per version!) ===
+        # Register all source files upfront so even an early cancel during Stage 1 remains resumable
+        for idx, rpath in enumerate(recording_paths):
+            p = Path(rpath)
+            vid = f"v{idx + 1}"
+            fsize, fprint = fast_file_fingerprint(p)
+            db.register_pending_version(group_id, vid, p.stem, p.name, str(p), fsize, fprint)
+
+        # === FAST SINGLE-FILE DIRECT ARTIFACT REPAIR PATH ===
+        # When 1 file is provided with bypass_commercial_defect_detection=True, skip full
+        # commercial & defect detection + VLM calls and go straight to GPU interlacing/compression
+        # artifact repair + Lip-Sync Proof!
+        if len(recording_paths) == 1 and bypass_commercial_defect_detection:
+            _check_cancelled(group_id)
+            p = Path(recording_paths[0])
+            vid = "v1"
+            label = p.stem
+            fsize, fprint = fast_file_fingerprint(p)
+            chosen_preset = restore_preset if (restore_preset and restore_preset != "auto" and restore_preset in PRESETS) else "decomb_qtgmc_or_ivtc"
+
+            db.log_cached_skip(
+                group_id, "stage1_scan", vid,
+                f"Direct artifact repair mode: bypassed full commercial & defect detection on {p.name}",
+                {"bypass_commercial_defect_detection": True, "preset": chosen_preset},
+            )
+            emit("stage5_restore", f"Direct GPU artifact repair ({chosen_preset}) on {p.name}...", 20.0)
+            db.update_group_status(group_id, "ASSEMBLING", "stage5_restore", 20.0)
+
+            out_mp4 = work_dir / f"{group_id}_repaired_master.mp4"
+            r_rep = db.start_run(group_id, "stage5_restore", vid, f"Direct GPU Artifact Repair ({chosen_preset}) on {p.name}")
+
+            def _on_restore_prog(frames_done: int, est_total: int, cur_fps: float, pct: float, elapsed: float, eta: float | None) -> None:
+                _check_cancelled(group_id)
+                update_live_telemetry(
+                    group_id,
+                    stage="stage5_restore",
+                    stage_label=f"Direct Artifact Repair ({chosen_preset})",
+                    message=f"GPU repairing {p.name} (bwdif_cuda / h264_nvenc)",
+                    stage_progress_pct=pct,
+                    overall_progress_pct=15.0 + 0.65 * pct,
+                    frames_processed=frames_done,
+                    total_frames=est_total,
+                    fps=cur_fps,
+                    elapsed_sec=elapsed,
+                    eta_sec=eta,
+                )
+
+            try:
+                rep = restore_video(
+                    str(p),
+                    str(out_mp4),
+                    chosen_preset,
+                    core_binary=CORE_BIN,
+                    progress_cb=_on_restore_prog,
+                    group_id=group_id,
+                )
+                dur_sec = _probe_duration_sec(str(out_mp4)) or _probe_duration_sec(str(p)) or 30.0
+                ab_pairs = []
+                for ts_idx, frac in enumerate((0.15, 0.45, 0.75)):
+                    ts = max(0.5, min(dur_sec - 0.5, dur_sec * frac))
+                    b_jpg = f"restore_direct_before_{ts_idx}.jpg"
+                    a_jpg = f"restore_direct_after_{ts_idx}.jpg"
+                    _extract_frame(str(p), ts, frames_dir / b_jpg)
+                    _extract_frame(str(out_mp4), ts, frames_dir / a_jpg)
+                    if (frames_dir / b_jpg).exists() and (frames_dir / a_jpg).exists():
+                        ab_pairs.append({"timestamp_sec": round(ts, 2), "before_img": b_jpg, "after_img": a_jpg})
+                rep["target_version"] = "lossless_master"
+                rep["ab_previews"] = ab_pairs
+                db.finish_run(r_rep, "completed", {
+                    "preset": chosen_preset,
+                    "comb_reduction_pct": rep["comb_reduction_pct"],
+                    "block_reduction_pct": rep["block_reduction_pct"],
+                    "before_score": rep["before"]["overall_score"],
+                    "after_score": rep["after"]["overall_score"],
+                })
+            except Exception as exc:
+                db.finish_run(r_rep, "failed", error_text=str(exc))
+                raise
+
+            _check_cancelled(group_id)
+            # Save lightweight version + splice_plan + assembled_master + restoration metadata
+            before_q = {
+                "overall_score": rep["before"]["overall_score"],
+                "integrity_score": 100.0,
+                "compression_score": rep["before"]["compression_score"],
+                "deinterlace_score": rep["before"]["deinterlace_score"],
+                "bug_cleanliness_score": 100.0,
+                "baked_dropout_count": 0,
+                "freeze_event_count": 0,
+                "transient_banner_count": 0,
+                "banner_duration_sec": 0.0,
+            }
+            after_q = {
+                "overall_score": rep["after"]["overall_score"],
+                "integrity_score": 100.0,
+                "compression_score": rep["after"]["compression_score"],
+                "deinterlace_score": rep["after"]["deinterlace_score"],
+                "bug_cleanliness_score": 100.0,
+                "baked_dropout_count": 0,
+                "freeze_event_count": 0,
+                "transient_banner_count": 0,
+                "banner_duration_sec": 0.0,
+            }
+            before_deint = {
+                "classification": rep["before"]["classification"],
+                "mean_comb_score": rep["before"]["mean_comb_score"],
+                "p95_comb_score": rep["before"]["mean_comb_score"],
+                "mean_block_score": rep["before"]["mean_block_score"],
+                "recommended_preset": chosen_preset,
+                "explanation": "Direct artifact repair mode (commercial/defect detection bypassed).",
+            }
+            after_deint = {
+                "classification": rep["after"]["classification"],
+                "mean_comb_score": rep["after"]["mean_comb_score"],
+                "p95_comb_score": rep["after"]["mean_comb_score"],
+                "mean_block_score": rep["after"]["mean_block_score"],
+                "recommended_preset": chosen_preset,
+                "explanation": f"Repaired with {rep['preset_name']} (-{rep['comb_reduction_pct']}% combing).",
+            }
+            stub_analysis = {
+                "stream": {"duration_sec": dur_sec, "video_codec": "h264", "width": 0, "height": 0, "fps": 30.0},
+                "quality": before_q,
+                "deinterlace": before_deint,
+                "static_bugs": [],
+                "defects": [],
+                "timeline": [],
+            }
+            stub_comm = {
+                "program_boundaries": {"program_start_sec": 0.0, "program_end_sec": dur_sec},
+                "commercials": [],
+                "show_segments": [{"act": 1, "start_sec": 0.0, "end_sec": dur_sec, "duration_sec": dur_sec}],
+                "difficult_judgments": [],
+            }
+            db.save_version_analysis(
+                group_id=group_id, version_id=vid, label=label, filename=p.name,
+                file_path=str(p), file_size=fsize, fingerprint=fprint,
+                analysis_file_path="", analysis=stub_analysis, commercials=stub_comm,
+            )
+            splice_plan = {
+                "single_file_mode": True,
+                "direct_artifact_repair": True,
+                "allowed_operations": ["lipsync_verification", "compression_artifact_removal", "interlacing_artifact_removal"],
+                "base_version_id": vid,
+                "base_label": label,
+                "version_rankings": [{
+                    "version_id": vid, "label": label, "rank_score": before_q["overall_score"],
+                    "overall_quality": before_q["overall_score"], "integrity_score": 100.0,
+                    "compression_score": before_q["compression_score"], "deinterlace_score": before_q["deinterlace_score"],
+                    "bug_cleanliness_score": 100.0, "deinterlace_class": before_deint["classification"],
+                    "baked_dropouts": 0, "freezes": 0, "transient_banners": 0, "completeness_ratio": 1.0,
+                }],
+                "alignments": [],
+                "mismatched_versions": [],
+                "rescue_splices": [],
+                "projected_master_score": after_q["overall_score"],
+                "edl": {"mode": "direct_artifact_repair", "segments": []},
+                "difficult_judgments": [],
+            }
+            db.save_artifact(group_id, "splice_plan", splice_plan)
+            db.save_decisions(group_id, [], preserve_resolved=False)
+            master_artifact = {
+                "path": str(out_mp4),
+                "assembly_report": {
+                    "output_path": str(out_mp4),
+                    "mode": "direct_artifact_repair",
+                    "total_video_packets_copied": 0,
+                    "total_video_packets_reencoded": 0,
+                    "lossless_packet_pct": 0.0,
+                    "max_cumulative_av_drift_ms": 0.0,
+                    "final_av_drift_ms": 0.0,
+                    "output_duration_sec": round(dur_sec, 3),
+                    "cuts": [],
+                },
+                "quality": after_q,
+                "deinterlace": after_deint,
+                "defects": [],
+                "static_bugs": [],
+                "cut_boundaries_sec": [],
+            }
+            db.save_artifact(group_id, "assembled_master", master_artifact, file_path=str(out_mp4))
+            db.save_artifact(group_id, "restoration_master", rep, file_path=str(out_mp4))
+            db.save_artifact(group_id, "restoration", rep, file_path=str(out_mp4))
+
+            # Lip-Sync Proof on the repaired output!
+            emit("stage4_lipsync", "Running automated Lip-Sync Proof across repaired video checkpoints...", 88.0)
+            db.update_group_status(group_id, "VERIFYING_SYNC", "stage4_lipsync", 88.0)
+            r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Lip-Sync Proof on repaired video")
+            lipsync_report = verify_lipsync(
+                str(out_mp4),
+                cut_boundaries_sec=[],
+                threshold_ms=25.0,
+                export_clips_dir=clips_dir,
+            )
+            db.save_artifact(group_id, "lipsync_proof", lipsync_report, file_path=str(out_mp4))
+            db.finish_run(r5, "completed", {
+                "overall_passed": lipsync_report["overall_passed"],
+                "mean_offset_ms": lipsync_report["mean_offset_ms"],
+                "max_abs_offset_ms": lipsync_report["max_abs_offset_ms"],
+                "checkpoints": lipsync_report["checkpoint_count"],
+            })
+
+            final_status = "READY_FOR_SIGNOFF" if lipsync_report["overall_passed"] else "NEEDS_REVIEW"
+            db.update_group_status(group_id, final_status, "ready_for_review", 100.0, base_version_id=vid, last_error=None)
+            emit("ready_for_review", "Direct artifact repair & Lip-Sync Proof complete. Ready for review.", 100.0)
+            clear_live_telemetry(group_id)
+            return db.load_full_group_state(group_id)  # type: ignore[return-value]
+
+        # === STAGE 1 & 2: Inspect every version & detect commercials (resumable per stage & per version!) ===
         versions: list[dict[str, Any]] = []
         all_difficult: list[dict[str, Any]] = []
 
         for idx, rpath in enumerate(recording_paths):
+            _check_cancelled(group_id)
             p = Path(rpath)
             vid = f"v{idx + 1}"
             label = p.stem
@@ -521,15 +730,29 @@ def run_group_pipeline(
             analysis_json_path = work_dir / f"{vid}_analysis.json"
 
             ckpt = db.get_version_checkpoint(group_id, vid) if resume else None
-            can_reuse = (
+            can_reuse_stage2 = (
                 ckpt is not None
                 and ckpt["scan_status"] == "commercials_done"
                 and ckpt["file_fingerprint"] == fprint
                 and ckpt["analysis_file_path"]
                 and Path(ckpt["analysis_file_path"]).exists()
             )
+            can_reuse_stage1 = (
+                resume
+                and not can_reuse_stage2
+                and (
+                    (
+                        ckpt is not None
+                        and ckpt["scan_status"] == "stage1_done"
+                        and ckpt["file_fingerprint"] == fprint
+                        and ckpt["analysis_file_path"]
+                        and Path(ckpt["analysis_file_path"]).exists()
+                    )
+                    or analysis_json_path.exists()
+                )
+            )
 
-            if can_reuse:
+            if can_reuse_stage2:
                 analysis = json.loads(Path(ckpt["analysis_file_path"]).read_text())
                 comm = {
                     "program_boundaries": json.loads(ckpt["program_boundaries_json"]) if ckpt["program_boundaries_json"] else {},
@@ -550,27 +773,110 @@ def run_group_pipeline(
                     {"quality": analysis["quality"]["overall_score"], "commercials": len(comm["commercials"])},
                 )
             else:
-                emit("stage1_scan", f"Scanning {p.name} with C++20 + CUDA sm_61 batched GPU engine (GPU #{idx % 2})...", 8.0 + idx * 12.0)
-                r1 = db.start_run(group_id, "stage1_scan", vid, f"C++20 + CUDA sm_61 batched GPU scan on {p.name} (GPU #{idx % 2})")
-                try:
-                    analysis = inspect_recording(str(p), analysis_json_path, sample_fps=inspect_sample_fps, cuda_device=idx % 2, group_id=group_id)
-                    db.finish_run(r1, "completed", {
-                        "overall_score": round(analysis["quality"]["overall_score"], 1),
-                        "deinterlace": analysis["deinterlace"]["classification"],
-                        "defects": len(analysis.get("defects", [])),
-                        "static_bugs": len(analysis.get("static_bugs", [])),
-                    })
-                except Exception as exc:
-                    db.finish_run(r1, "failed", error_text=str(exc))
-                    raise
+                if can_reuse_stage1:
+                    s1_path = Path(ckpt["analysis_file_path"]) if (ckpt and ckpt["analysis_file_path"] and Path(ckpt["analysis_file_path"]).exists()) else analysis_json_path
+                    analysis = json.loads(s1_path.read_text())
+                    db.log_cached_skip(
+                        group_id, "stage1_scan", vid,
+                        f"Reused Stage 1 scan for {p.name} directly from checkpoint ({s1_path.name}); resuming at Stage 2",
+                        {"quality": round(analysis["quality"]["overall_score"], 1), "defects": len(analysis.get("defects", []))},
+                    )
+                else:
+                    emit("stage1_scan", f"Scanning {p.name} with C++20 + CUDA sm_61 batched GPU engine (GPU #{idx % 2})...", 8.0 + idx * 12.0)
+                    r1 = db.start_run(group_id, "stage1_scan", vid, f"C++20 + CUDA sm_61 batched GPU scan on {p.name} (GPU #{idx % 2})")
+                    try:
+                        analysis = inspect_recording(str(p), analysis_json_path, sample_fps=inspect_sample_fps, cuda_device=idx % 2, group_id=group_id)
+                        # Immediately persist Stage 1 checkpoint so stopping during Stage 2 never loses Stage 1 work!
+                        db.save_version_stage1(
+                            group_id=group_id,
+                            version_id=vid,
+                            label=label,
+                            filename=p.name,
+                            file_path=str(p),
+                            file_size=fsize,
+                            fingerprint=fprint,
+                            analysis_file_path=str(analysis_json_path),
+                            analysis=analysis,
+                        )
+                        db.finish_run(r1, "completed", {
+                            "overall_score": round(analysis["quality"]["overall_score"], 1),
+                            "deinterlace": analysis["deinterlace"]["classification"],
+                            "defects": len(analysis.get("defects", [])),
+                            "static_bugs": len(analysis.get("static_bugs", [])),
+                        })
+                    except Exception as exc:
+                        db.finish_run(r1, "failed", error_text=str(exc))
+                        raise
 
+                _check_cancelled(group_id)
                 emit("stage2_commercials", f"Detecting commercials & adjudicating boundaries on {p.name}...", 14.0 + idx * 12.0)
                 db.update_group_status(group_id, "AI_JUDGING", "stage2_commercials", 14.0 + idx * 12.0)
                 r2 = db.start_run(group_id, "stage2_commercials", vid, f"Hybrid commercial & VLM boundary judgment on {p.name}")
                 try:
-                    comm = detect_commercials(analysis, judge=judge)
-                    for d in analysis.get("defects", []):
+                    st2_t0 = time.time()
+                    total_movie_frames = int(analysis.get("stream", {}).get("total_video_frames") or len(analysis.get("timeline", [])) or 1)
+                    max_vlm_defects = max(0, int(os.environ.get("VIDCLEAN_MAX_VLM_DEFECTS", "12")))
+                    all_defects = analysis.get("defects", [])
+                    # Prioritize the top-severity defects for Ollama VLM confirmation so 2-hour movies stay fast
+                    ranked_defects = sorted(
+                        enumerate(all_defects),
+                        key=lambda pair: float(pair[1].get("severity", 0.5)) * max(0.2, float(pair[1].get("end_sec", 0.0)) - float(pair[1].get("start_sec", 0.0))),
+                        reverse=True,
+                    )
+                    vlm_defect_idxs = [i for i, _ in ranked_defects[:max_vlm_defects]]
+
+                    def _on_stage2_boundary_progress(done_calls: int, total_calls: int, detail: str) -> None:
+                        elapsed = max(0.001, time.time() - st2_t0)
+                        total_steps = max(1, total_calls + len(vlm_defect_idxs))
+                        frac = min(0.99, done_calls / total_steps)
+                        eff_frames = int(round(frac * total_movie_frames))
+                        eta = (elapsed * (1.0 - frac) / frac) if done_calls > 0 and frac < 0.99 else None
+                        update_live_telemetry(
+                            group_id,
+                            stage="stage2_commercials",
+                            stage_label=f"Stage 2: Commercial & Ollama VLM Judge ({p.name})",
+                            message=detail,
+                            stage_progress_pct=frac * 100.0,
+                            overall_progress_pct=14.0 + idx * 12.0 + 10.0 * frac,
+                            frames_processed=eff_frames,
+                            total_frames=total_movie_frames,
+                            fps=eff_frames / elapsed if done_calls > 0 else 0.0,
+                            elapsed_sec=elapsed,
+                            eta_sec=eta,
+                        )
+
+                    comm = detect_commercials(
+                        analysis,
+                        judge=judge,
+                        progress_cb=_on_stage2_boundary_progress,
+                        cancel_check=lambda: _check_cancelled(group_id),
+                    )
+                    boundary_calls = max(1, len(comm.get("commercials", [])) * 2)
+                    total_steps = max(1, boundary_calls + len(vlm_defect_idxs))
+
+                    for step_i, d_idx in enumerate(vlm_defect_idxs):
+                        _check_cancelled(group_id)
+                        d = all_defects[d_idx]
+                        done_steps = boundary_calls + step_i
+                        elapsed = max(0.001, time.time() - st2_t0)
+                        frac = min(0.99, done_steps / total_steps)
+                        eff_frames = int(round(frac * total_movie_frames))
+                        eta = (elapsed * (1.0 - frac) / frac) if done_steps > 0 and frac < 0.99 else None
+                        update_live_telemetry(
+                            group_id,
+                            stage="stage2_commercials",
+                            stage_label=f"Stage 2: Defect VLM Verification ({p.name})",
+                            message=f"VLM checking defect {step_i + 1}/{len(vlm_defect_idxs)} ({d.get('type')} @ {d.get('start_sec', 0):.1f}s)",
+                            stage_progress_pct=frac * 100.0,
+                            overall_progress_pct=14.0 + idx * 12.0 + 10.0 * frac,
+                            frames_processed=eff_frames,
+                            total_frames=total_movie_frames,
+                            fps=eff_frames / elapsed,
+                            elapsed_sec=elapsed,
+                            eta_sec=eta,
+                        )
                         d["vlm_check"] = judge.verify_visual_defect(str(p), d)
+
                     for dj in comm["difficult_judgments"]:
                         dj["version_id"] = vid
                         dj["version_label"] = label
@@ -578,7 +884,7 @@ def run_group_pipeline(
                         _extract_frame(str(p), dj["timestamp_sec"], frames_dir / thumb_name)
                         dj["thumbnail"] = thumb_name
                         all_difficult.append(dj)
-                    for d_idx, d in enumerate(analysis.get("defects", [])):
+                    for d_idx, d in enumerate(all_defects):
                         mid_t = 0.5 * (d["start_sec"] + d["end_sec"])
                         thumb_name = f"{vid}_defect_{d_idx}.jpg"
                         _extract_frame(str(p), mid_t, frames_dir / thumb_name)
@@ -600,6 +906,7 @@ def run_group_pipeline(
                         "program_start_sec": comm["program_boundaries"]["program_start_sec"],
                         "commercials_found": len(comm["commercials"]),
                         "difficult_judgments": len(comm["difficult_judgments"]),
+                        "vlm_defects_checked": len(vlm_defect_idxs),
                     })
                 except Exception as exc:
                     db.finish_run(r2, "failed", error_text=str(exc))

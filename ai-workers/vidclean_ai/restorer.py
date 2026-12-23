@@ -96,11 +96,14 @@ def restore_video(
     output_path: str,
     preset_key: str,
     core_binary: str = _DEFAULT_CORE_BIN,
+    progress_cb: Any = None,
+    group_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Run Stage 5 restoration (copying original audio untouched as Track 1!)
     and verify quantitative before/after artifact reduction via vidclean-core.
     """
+    import time
     preset = PRESETS.get(preset_key, PRESETS["temporal_deblock_antialias"])
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -108,6 +111,65 @@ def restore_video(
     # Generate companion VapourSynth script for Dual-P40 execution
     vpy_path = out_p.with_suffix(".vpy")
     generate_p40_vapoursynth_script(input_path, preset_key, vpy_path)
+
+    # Probe duration & fps for live progress/ETA streaming
+    est_frames = 0
+    try:
+        pr = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=avg_frame_rate:format=duration",
+                "-of", "json", input_path,
+            ],
+            capture_output=True, text=True, timeout=10,
+        )
+        if pr.returncode == 0:
+            pj = json.loads(pr.stdout or "{}")
+            dur = float((pj.get("format") or {}).get("duration") or 0.0)
+            fr_s = ((pj.get("streams") or [{}])[0]).get("avg_frame_rate") or "30/1"
+            if "/" in fr_s:
+                fn, fd = fr_s.split("/")
+                fps_v = float(fn) / max(1.0, float(fd))
+            else:
+                fps_v = float(fr_s)
+            est_frames = max(1, int(round(dur * fps_v)))
+    except Exception:
+        est_frames = 0
+
+    def _run_ffmpeg_with_progress(cmd_list: list[str]) -> bool:
+        t0 = time.time()
+        ff_state = {"frame": 0.0, "fps": 0.0}
+        if progress_cb:
+            full_cmd = cmd_list[:4] + ["-progress", "pipe:2", "-nostats"] + cmd_list[4:]
+            proc = subprocess.Popen(full_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if proc.stderr is not None:
+                for raw in iter(proc.stderr.readline, b""):
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k, v = k.strip(), v.strip()
+                    if k == "frame":
+                        try:
+                            ff_state["frame"] = float(v)
+                        except ValueError:
+                            pass
+                    elif k == "fps":
+                        try:
+                            ff_state["fps"] = float(v)
+                        except ValueError:
+                            pass
+                    elif k == "progress":
+                        frames_done = int(ff_state["frame"])
+                        elapsed = max(0.001, time.time() - t0)
+                        cur_fps = ff_state["fps"] if ff_state["fps"] > 0.1 else (frames_done / elapsed)
+                        pct = min(100.0, 100.0 * frames_done / est_frames) if est_frames > 0 else 0.0
+                        eta = max(0.0, (est_frames - frames_done) / cur_fps) if (est_frames > frames_done and cur_fps > 0.1) else None
+                        progress_cb(frames_done, est_frames, cur_fps, pct, elapsed, eta)
+            proc.wait()
+            return proc.returncode == 0 and out_p.exists() and out_p.stat().st_size > 0
+        res = subprocess.run(cmd_list, capture_output=True)
+        return res.returncode == 0 and out_p.exists() and out_p.stat().st_size > 0
 
     # Zero-copy GPU-resident CUDA pipeline for deinterlacing (decode -> bwdif_cuda -> h264_nvenc in VRAM),
     # NVENC hardware encoding for CPU filter chains, with automatic libx264 fallback.
@@ -124,8 +186,7 @@ def restore_video(
             "-movflags", "+faststart",
             str(out_p),
         ]
-        res = subprocess.run(gpu_cmd, capture_output=True)
-        gpu_ok = (res.returncode == 0 and out_p.exists() and out_p.stat().st_size > 0)
+        gpu_ok = _run_ffmpeg_with_progress(gpu_cmd)
     else:
         nvenc_cmd = [
             "ffmpeg", "-y", "-v", "error",
@@ -138,8 +199,7 @@ def restore_video(
             "-movflags", "+faststart",
             str(out_p),
         ]
-        res = subprocess.run(nvenc_cmd, capture_output=True)
-        gpu_ok = (res.returncode == 0 and out_p.exists() and out_p.stat().st_size > 0)
+        gpu_ok = _run_ffmpeg_with_progress(nvenc_cmd)
 
     if not gpu_ok:
         cmd = [
@@ -153,13 +213,15 @@ def restore_video(
             "-movflags", "+faststart",
             str(out_p),
         ]
-        subprocess.run(cmd, check=True)
+        if not _run_ffmpeg_with_progress(cmd):
+            subprocess.run(cmd, check=True)
 
-    # Measure before vs. after metrics using vidclean-core inspect
+    # Measure before vs. after metrics using vidclean-core inspect (fast sample rate for full-length movies)
+    verify_fps = "2.0" if est_frames > 18000 else "6"
     before_json = out_p.with_suffix(".before.json")
     after_json = out_p.with_suffix(".after.json")
-    subprocess.run([core_binary, "inspect", input_path, "--out", str(before_json), "--sample-fps", "6"], check=True)
-    subprocess.run([core_binary, "inspect", str(out_p), "--out", str(after_json), "--sample-fps", "6"], check=True)
+    subprocess.run([core_binary, "inspect", input_path, "--out", str(before_json), "--sample-fps", verify_fps], check=True)
+    subprocess.run([core_binary, "inspect", str(out_p), "--out", str(after_json), "--sample-fps", verify_fps], check=True)
 
     b_data = json.loads(before_json.read_text())
     a_data = json.loads(after_json.read_text())

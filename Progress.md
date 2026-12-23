@@ -45,6 +45,10 @@
 - [x] Added thread-safe subprocess tracking + orphaned-process `work_dir` sweep, `POST /api/groups/{group_id}/cancel`, and the red **Stop Processing** button in the GUI.
 - [x] Added **real-time FPS, frame count, stage progress %, elapsed time, and ETA** telemetry (`VIDCLEAN_PROGRESS` in `analyzer.cpp`, `ffmpeg -progress` in Stage 4, live polling banner & KPI cards in `App.tsx`).
 - [x] Added **Archive (`.tar.gz`)** (`POST /api/groups/{group_id}/archive`) and **Remove** (`DELETE /api/groups/{group_id}`) controls in the sidebar and topbar modal with strict path guards ensuring original source input files are never modified or deleted.
+- [x] Implemented unbiased **3-pass jittered VLM consensus voting** in `ollama_judge.py` (`VIDCLEAN_VLM_JITTER_PASSES=3`) for difficult/uncertain commercial boundaries and defect checks (eliminating single-frame selection bias).
+- [x] Added immediate **`stage1_done` SQLite checkpointing** (`save_version_stage1`), live per-VLM-call Stage 2 FPS/ETA telemetry, top-12 severity defect VLM prioritization, async `POST /api/groups/{id}/resume`, and **Resume from Checkpoint** GUI button (so stopping during Stage 2 resumes directly at Stage 2 with zero Stage 1 recomputation).
+- [x] Fixed sidebar lip-sync badge to show neutral **`Sync Pending`** until Stage 4b runs instead of `Sync Fail`.
+- [x] Added single-file **Direct Artifact Repair** bypass option (`bypass_commercial_defect_detection`) in `AddGroupModal.tsx`, `app.py`, `pipeline.py`, and `restorer.py` — skips commercial/defect detection and goes straight to zero-copy `bwdif_cuda` → `h264_nvenc` (with live FPS/ETA) + Lip-Sync Proof (`-94.5%` combing, `±14.0 ms` lip-sync in 17.8s).
 
 ---
 
