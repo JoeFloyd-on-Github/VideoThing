@@ -210,7 +210,7 @@ __global__ void extract_video_global_kernel(
     }
 }
 
-// Kernel 4: Batched 4-corner Sobel BUG Normalized Cross-Correlation (NCC) on GPU
+// Kernel 4: Batched 4-corner Sobel BUG Normalized Cross-Correlation (NCC) + top_left rating-box edge density on GPU
 __global__ void extract_bug_ncc_kernel(
     const uint8_t* __restrict__ batch_y,
     int n_frames,
@@ -218,53 +218,69 @@ __global__ void extract_bug_ncc_kernel(
     int h,
     const float* __restrict__ templates_in, // [4, kCornerPixels]
     const float* __restrict__ tpl_norms,    // [4]
-    float* __restrict__ metrics_out         // [n_frames, 8], writes slots 3..6
+    float* __restrict__ metrics_out         // [n_frames, 8], writes slots 3..6 (+ slot 7 = top_left_edge_density)
 ) {
     int f = blockIdx.x;
     int corner = blockIdx.y;
     if (f >= n_frames || corner >= 4) return;
 
     float t_norm = tpl_norms[corner];
-    if (t_norm < 1e-3f) {
-        if (threadIdx.x == 0) metrics_out[f * 8 + 3 + corner] = 0.0f;
-        return;
-    }
-
     const uint8_t* fy = batch_y + (size_t)f * (size_t)w * (size_t)h;
     const float* tpl = templates_in + corner * kCornerPixels;
 
     __shared__ float s_dot[256];
     __shared__ float s_en[256];
+    __shared__ float s_tl_hi[256];
 
     float loc_dot = 0.0f;
     float loc_en = 0.0f;
+    float loc_tl_hi = 0.0f;
+
+    if (t_norm < 1e-3f && corner != 0) {
+        if (threadIdx.x == 0) metrics_out[f * 8 + 3 + corner] = 0.0f;
+        return;
+    }
+
     for (int i = threadIdx.x; i < kCornerPixels; i += blockDim.x) {
-        float tv = tpl[i];
-        if (tv <= 0.0f) continue; // Sparse masked correlation — ignores moving background pixels!
+        float tv = (t_norm >= 1e-3f) ? tpl[i] : 0.0f;
+        if (tv <= 0.0f && corner != 0) continue; // Sparse masked correlation for non-TL corners
         int cx = i % kCornerW;
         int cy = i / kCornerW;
         float fm = corner_sobel_mag(fy, w, h, corner, cx, cy);
-        loc_dot += fm * tv;
-        loc_en += fm * fm;
+        if (corner == 0 && fm > 28.0f) {
+            loc_tl_hi += 1.0f; // Crisp high-contrast edge pixel (TV-G / TV-PG / TV-14 rating box)
+        }
+        if (tv > 0.0f) {
+            loc_dot += fm * tv;
+            loc_en += fm * fm;
+        }
     }
     s_dot[threadIdx.x] = loc_dot;
     s_en[threadIdx.x] = loc_en;
+    s_tl_hi[threadIdx.x] = loc_tl_hi;
     __syncthreads();
 
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
         if (threadIdx.x < s) {
             s_dot[threadIdx.x] += s_dot[threadIdx.x + s];
             s_en[threadIdx.x] += s_en[threadIdx.x + s];
+            s_tl_hi[threadIdx.x] += s_tl_hi[threadIdx.x + s];
         }
         __syncthreads();
     }
 
     if (threadIdx.x == 0) {
-        float denom = sqrtf(s_en[0]) * t_norm + 1e-6f;
-        float ncc = s_dot[0] / denom;
-        // Also softly weight by magnitude match so dark/blank corners don't falsely correlate
-        float mag_ratio = fminf(1.0f, sqrtf(s_en[0]) / (t_norm * 0.65f + 1e-6f));
-        metrics_out[f * 8 + 3 + corner] = fmaxf(0.0f, fminf(1.0f, ncc * mag_ratio));
+        if (t_norm >= 1e-3f) {
+            float denom = sqrtf(s_en[0]) * t_norm + 1e-6f;
+            float ncc = s_dot[0] / denom;
+            float mag_ratio = fminf(1.0f, sqrtf(s_en[0]) / (t_norm * 0.65f + 1e-6f));
+            metrics_out[f * 8 + 3 + corner] = fmaxf(0.0f, fminf(1.0f, ncc * mag_ratio));
+        } else {
+            metrics_out[f * 8 + 3 + corner] = 0.0f;
+        }
+        if (corner == 0) {
+            metrics_out[f * 8 + 7] = s_tl_hi[0] / (float)kCornerPixels;
+        }
     }
 }
 
@@ -444,16 +460,32 @@ bool CudaCommercialEngine::process_video_batch(
         s.luma_mean = h_metrics[i * 8 + 1];
         s.letterbox_score = h_metrics[i * 8 + 2];
         for (int c = 0; c < 4; ++c) s.bug_corr[c] = h_metrics[i * 8 + 3 + c];
+        s.top_left_edge_density = h_metrics[i * 8 + 7];
 
         const uint8_t* cur_th = h_thumbs.data() + i * kThumbPixels;
         const float* cur_hi = h_hists.data() + i * 16;
 
         if (prev_thumb_64x36.size() == (size_t)kThumbPixels) {
             double l1 = 0.0;
+            double tl_l1 = 0.0;
+            int tl_cnt = 0;
             for (int p = 0; p < kThumbPixels; ++p) {
-                l1 += std::abs((int)cur_th[p] - (int)prev_thumb_64x36[p]);
+                int diff = std::abs((int)cur_th[p] - (int)prev_thumb_64x36[p]);
+                l1 += diff;
+                int tx = p % kThumbW;
+                int ty = p / kThumbW;
+                if (tx < 13 && ty < 7) {
+                    tl_l1 += diff;
+                    tl_cnt++;
+                }
             }
             s.scene_diff = (float)(l1 / (255.0 * kThumbPixels));
+            double main_mean = l1 / (double)kThumbPixels;
+            double tl_mean = tl_l1 / (double)std::max(1, tl_cnt);
+            // High when top_left stays static while the main picture is moving (typical TV-G / TV-PG rating box)
+            s.top_left_static = (main_mean > 4.0)
+                ? (float)std::clamp(1.0 - tl_mean / std::max(8.0, main_mean), 0.0, 1.0)
+                : 0.0f;
         }
         if (prev_hist_16.size() == 16) {
             double hl1 = 0.0;

@@ -14,6 +14,8 @@ struct CommVideoSample {
     float bug_corr[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // TL, TR, BL, BR Sobel NCC vs learned BUG template
     float scene_diff = 0.0f;                      // L1 diff vs previous sample (64x36 thumb)
     float hist_diff = 0.0f;                       // 16-bin luma histogram L1 diff vs previous sample
+    float top_left_edge_density = 0.0f;           // crisp Sobel edge fraction in top_left (TV-G/TV-PG rating box)
+    float top_left_static = 0.0f;                 // temporal stillness of top_left vs moving main frame
 };
 
 struct CommAudioBin {

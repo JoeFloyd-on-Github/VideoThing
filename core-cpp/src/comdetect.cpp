@@ -1037,6 +1037,72 @@ CommDetectResult run_commercial_signal_detection(
         result.breaks.push_back(std::move(brk));
     }
 
+    // === PASS E: Transient Top-Left Rating-BUG (TV-G / TV-PG / TV-14) END-Inspection Trigger ===
+    // A transient rating BUG in top_left is NOT reliable as a primary marker, but when seen
+    // (4-25s static crisp graphic burst in top_left while scene moves, when top_left is not the persistent BUG),
+    // it triggers an inspection of the prior ~15s for a commercial END if one has not already occurred there.
+    if (T >= 600 && !(has_strong_bug && dom_corner == 0) && !video_samples.empty()) {
+        std::vector<float> tl_edges;
+        tl_edges.reserve(video_samples.size());
+        for (const auto& vs : video_samples) tl_edges.push_back(vs.top_left_edge_density);
+        float med_tl_edge = median_of(tl_edges);
+
+        std::vector<double> rating_onsets;
+        for (size_t i = 0; i < video_samples.size(); ) {
+            bool is_tl_box = (video_samples[i].top_left_edge_density > med_tl_edge + 0.035f)
+                          && (video_samples[i].top_left_static >= 0.45f);
+            if (is_tl_box) {
+                size_t j = i;
+                while (j < video_samples.size()
+                       && video_samples[j].top_left_edge_density > med_tl_edge + 0.020f) {
+                    j++;
+                }
+                double dur_box = video_samples[j - 1].pts_sec - video_samples[i].pts_sec;
+                // Typical broadcast rating box lasts 4s - 25s right after returning from commercial
+                if (dur_box >= 3.5 && dur_box <= 28.0) {
+                    rating_onsets.push_back(video_samples[i].pts_sec);
+                }
+                i = j;
+            } else {
+                i++;
+            }
+        }
+
+        for (double t_rating : rating_onsets) {
+            // Skip if a commercial END already occurred within the prior ~15s (or +4s)
+            bool has_recent_end = false;
+            for (const auto& b : result.breaks) {
+                if (b.end_sec >= t_rating - 15.0 && b.end_sec <= t_rating + 4.0) {
+                    has_recent_end = true;
+                    break;
+                }
+            }
+            if (has_recent_end) continue;
+
+            // If this rating-BUG onset falls inside a detected break (meaning END may have been placed too late),
+            // inspect the prior ~15s at 20 fps for a corroborated fade-in commercial END gate!
+            for (auto& b : result.breaks) {
+                if (t_rating >= b.start_sec + 45.0 && t_rating <= b.end_sec - 15.0) {
+                    bool r_bs = false;
+                    float r_fade = 0.0f;
+                    double r_end = snap_boundary_exact(
+                        fmt, vdec, vst_idx, std::max(b.start_sec + 45.0, t_rating - 4.0), 6.5,
+                        audio_bins, false, engine, dom_corner, luma_stats, r_bs, r_fade, 0.048
+                    );
+                    if (r_bs && r_fade >= 0.22f && r_end > b.start_sec + 45.0 && r_end < t_rating + 2.0) {
+                        b.end_sec = std::round(r_end * 1000.0) / 1000.0;
+                        b.duration_sec = std::round((b.end_sec - b.start_sec) * 1000.0) / 1000.0;
+                        b.end_fade_score = std::round(r_fade * 1000.0) / 1000.0;
+                        b.snapped_end_black_silence = true;
+                        b.deep_inspected_end = true;
+                        b.reasoning += " [rating_bug_triggered_end@" + std::to_string((int)std::round(t_rating)) + "s]";
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     if (swr) swr_free(&swr);
     if (adec) avcodec_free_context(&adec);
     avcodec_free_context(&vdec);
