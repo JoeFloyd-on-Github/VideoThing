@@ -530,11 +530,16 @@ int64_t extract_audio_f32_tiered(
     }
 
     SwrContext* swr = nullptr;
+    AVChannelLayout swr_in_layout{};
+    av_channel_layout_copy(&swr_in_layout, &adec->ch_layout);
+    int swr_in_fmt = adec->sample_fmt;
+    int swr_in_rate = adec->sample_rate;
     AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
     swr_alloc_set_opts2(&swr, &mono, AV_SAMPLE_FMT_FLT, sample_rate,
-                        &adec->ch_layout, adec->sample_fmt, adec->sample_rate, 0, nullptr);
+                        &swr_in_layout, (AVSampleFormat)swr_in_fmt, swr_in_rate, 0, nullptr);
     if (!swr || swr_init(swr) < 0) {
         if (swr) swr_free(&swr);
+        av_channel_layout_uninit(&swr_in_layout);
         avcodec_free_context(&adec);
         return 0;
     }
@@ -561,7 +566,24 @@ int64_t extract_audio_f32_tiered(
                         av_packet_unref(pkt);
                         goto done_audio;
                     }
+                    if (fr->nb_samples <= 0 || !fr->extended_data || !fr->extended_data[0] || fr->ch_layout.nb_channels <= 0 || fr->sample_rate <= 0) {
+                        continue;
+                    }
+                    if (!swr || av_channel_layout_compare(&swr_in_layout, &fr->ch_layout) != 0 || fr->format != swr_in_fmt || fr->sample_rate != swr_in_rate) {
+                        if (swr) swr_free(&swr);
+                        av_channel_layout_uninit(&swr_in_layout);
+                        av_channel_layout_copy(&swr_in_layout, &fr->ch_layout);
+                        swr_in_fmt = fr->format;
+                        swr_in_rate = fr->sample_rate;
+                        if (swr_alloc_set_opts2(&swr, &mono, AV_SAMPLE_FMT_FLT, sample_rate,
+                                                &swr_in_layout, (AVSampleFormat)swr_in_fmt, swr_in_rate, 0, nullptr) < 0
+                            || !swr || swr_init(swr) < 0) {
+                            if (swr) swr_free(&swr);
+                            continue;
+                        }
+                    }
                     int max_out = swr_get_out_samples(swr, fr->nb_samples);
+                    if (max_out <= 0) continue;
                     if (max_out > (int)tmp.size()) tmp.resize((size_t)max_out + 1024);
                     uint8_t* op = reinterpret_cast<uint8_t*>(tmp.data());
                     int n_out = swr_convert(swr, &op, max_out, (const uint8_t**)fr->extended_data, fr->nb_samples);
@@ -585,7 +607,8 @@ int64_t extract_audio_f32_tiered(
 done_audio:
     av_frame_free(&fr);
     av_packet_free(&pkt);
-    swr_free(&swr);
+    av_channel_layout_uninit(&swr_in_layout);
+    if (swr) swr_free(&swr);
     avcodec_free_context(&adec);
     return total_written;
 }

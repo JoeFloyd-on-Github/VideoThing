@@ -602,6 +602,9 @@ CommDetectResult run_comdetect_on_format(
 
     AVCodecContext* adec = nullptr;
     SwrContext* swr = nullptr;
+    AVChannelLayout swr_in_layout{};
+    int swr_in_fmt = AV_SAMPLE_FMT_NONE;
+    int swr_in_rate = 0;
     if (ast_idx >= 0) {
         AVStream* ast = fmt->streams[ast_idx];
         const AVCodec* acodec = avcodec_find_decoder(ast->codecpar->codec_id);
@@ -610,9 +613,14 @@ CommDetectResult run_comdetect_on_format(
             avcodec_parameters_to_context(adec, ast->codecpar);
             if (avcodec_open2(adec, acodec, nullptr) == 0) {
                 AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
+                av_channel_layout_copy(&swr_in_layout, &adec->ch_layout);
+                swr_in_fmt = adec->sample_fmt;
+                swr_in_rate = adec->sample_rate;
                 swr_alloc_set_opts2(&swr, &mono, AV_SAMPLE_FMT_FLT, 4000,
-                                    &adec->ch_layout, adec->sample_fmt, adec->sample_rate, 0, nullptr);
-                swr_init(swr);
+                                    &swr_in_layout, (AVSampleFormat)swr_in_fmt, swr_in_rate, 0, nullptr);
+                if (swr && swr_init(swr) < 0) {
+                    swr_free(&swr);
+                }
             } else {
                 avcodec_free_context(&adec);
             }
@@ -656,10 +664,29 @@ CommDetectResult run_comdetect_on_format(
                     }
                 }
             }
-        } else if (ast_idx >= 0 && pkt->stream_index == ast_idx && adec && swr) {
+        } else if (ast_idx >= 0 && pkt->stream_index == ast_idx && adec) {
             if (avcodec_send_packet(adec, pkt) == 0) {
                 while (avcodec_receive_frame(adec, fr) == 0) {
+                    if (fr->nb_samples <= 0 || !fr->extended_data || !fr->extended_data[0] || fr->ch_layout.nb_channels <= 0 || fr->sample_rate <= 0) {
+                        continue;
+                    }
+                    // Broadcast AC3 frequently switches between 5.1 (6ch) and 2.0 (2ch) at commercial boundaries!
+                    if (!swr || av_channel_layout_compare(&swr_in_layout, &fr->ch_layout) != 0 || fr->format != swr_in_fmt || fr->sample_rate != swr_in_rate) {
+                        if (swr) swr_free(&swr);
+                        av_channel_layout_uninit(&swr_in_layout);
+                        av_channel_layout_copy(&swr_in_layout, &fr->ch_layout);
+                        swr_in_fmt = fr->format;
+                        swr_in_rate = fr->sample_rate;
+                        AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
+                        if (swr_alloc_set_opts2(&swr, &mono, AV_SAMPLE_FMT_FLT, 4000,
+                                                &swr_in_layout, (AVSampleFormat)swr_in_fmt, swr_in_rate, 0, nullptr) < 0
+                            || !swr || swr_init(swr) < 0) {
+                            if (swr) swr_free(&swr);
+                            continue;
+                        }
+                    }
                     int max_out = swr_get_out_samples(swr, fr->nb_samples);
+                    if (max_out <= 0) continue;
                     if (max_out > (int)swr_tmp.size()) swr_tmp.resize((size_t)max_out + 1024);
                     uint8_t* out_ptr = reinterpret_cast<uint8_t*>(swr_tmp.data());
                     int n_out = swr_convert(swr, &out_ptr, max_out, (const uint8_t**)fr->extended_data, fr->nb_samples);
@@ -1072,6 +1099,7 @@ CommDetectResult run_comdetect_on_format(
         }
     }
 
+    av_channel_layout_uninit(&swr_in_layout);
     if (swr) swr_free(&swr);
     if (adec) avcodec_free_context(&adec);
     avcodec_free_context(&vdec);
