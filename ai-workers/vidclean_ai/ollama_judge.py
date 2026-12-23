@@ -380,7 +380,8 @@ class OllamaJudge:
                 )
             return rec
 
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        vlm_workers = max(1, int(os.environ.get("VIDCLEAN_VLM_PARALLEL", "4")))
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=vlm_workers)
         try:
             # Phase 1: Level-by-level parallel recursive bisection over [0, duration_sec]
             f_left = pool.submit(_probe, min(5.0, duration_sec * 0.05), "endpoint_start")
@@ -511,8 +512,8 @@ class OllamaJudge:
                 trail_ref = _refine_transition(c_l, c_r, "start")
                 program_end_sec = trail_ref["timestamp_sec"]
 
-            # Pair remaining ("start", ...) with ("end", ...) into commercial breaks
-            ad_idx = 0
+            # Pair remaining ("start", ...) with ("end", ...) into candidate breaks
+            cand_pairs: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]] = []
             t_i = 0
             while t_i < len(transitions):
                 if transitions[t_i][0] != "start":
@@ -522,22 +523,34 @@ class OllamaJudge:
                 if t_i + 1 < len(transitions) and transitions[t_i + 1][0] == "end":
                     _, e_l, e_r = transitions[t_i + 1]
                     t_i += 2
+                    cand_pairs.append((s_l, s_r, e_l, e_r))
                 else:
                     t_i += 1
-                    continue
 
-                # Pre-refinement confirmation: if only 1 isolated probe triggered this candidate break,
-                # verify with 1 quick check +/-20s away so single-frame false positives never waste 20 probes!
+            # Confirm isolated single-probe breaks in parallel across all 4 slots
+            confirm_futs: list[tuple[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]], Any]] = []
+            for pair in cand_pairs:
+                s_l, s_r, e_l, e_r = pair
                 comm_inside = [p for p in labeled if s_r["ts"] - 0.1 <= p["ts"] <= e_l["ts"] + 0.1 and p["regime"] == "commercial"]
                 if is_full_broadcast and len(comm_inside) < 2:
                     check_t = s_r["ts"] + 22.0 if (s_r["ts"] + 22.0 < e_r["ts"] - 5.0) else max(s_l["ts"] + 5.0, s_r["ts"] - 22.0)
-                    chk = _probe(check_t, "confirm_break")
-                    if chk["regime"] == "show":
-                        continue
+                    confirm_futs.append((pair, pool.submit(_probe, check_t, "confirm_break")))
+                else:
+                    confirm_futs.append((pair, None))
 
-                # Refine start and end boundaries concurrently across 2 GPU slots!
-                fut_s = pool.submit(_refine_transition, s_l, s_r, "start")
-                fut_e = pool.submit(_refine_transition, e_l, e_r, "end")
+            confirmed_pairs = [
+                pair for pair, fut in confirm_futs
+                if fut is None or fut.result()["regime"] != "show"
+            ]
+
+            # Refine ALL confirmed break start/end boundaries concurrently across all 4 GPU slots!
+            refine_futs = [
+                (pool.submit(_refine_transition, s_l, s_r, "start"), pool.submit(_refine_transition, e_l, e_r, "end"))
+                for s_l, s_r, e_l, e_r in confirmed_pairs
+            ]
+
+            ad_idx = 0
+            for fut_s, fut_e in refine_futs:
                 vlm_s = fut_s.result()
                 vlm_e = fut_e.result()
                 s_t = vlm_s["timestamp_sec"]
