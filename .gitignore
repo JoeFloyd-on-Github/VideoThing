@@ -1,0 +1,12 @@
+.venv/
+core-cpp/build/
+frontend/node_modules/
+frontend/dist/
+data/
+samples/**/*.mp4
+samples/*.mp4
+samples/**/*.rgb
+samples/**/*.f32
+__pycache__/
+*.pyc
+.pytest_cache/

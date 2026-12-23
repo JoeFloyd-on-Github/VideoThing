@@ -23,6 +23,8 @@ set(CORE_SOURCES
 )
 
 if(VIDCLEAN_ENABLE_CUDA)
+    # Work around glibc >= 2.41 C23 cospi/sinpi/rsqrt noexcept collision with CUDA 12.8
+    string(APPEND CMAKE_CUDA_FLAGS " -I${CMAKE_CURRENT_SOURCE_DIR}/cuda/compat")
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)

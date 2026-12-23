@@ -3,7 +3,7 @@
   "show_duration_sec": 42.0,
   "recordings": {
     "Starlight_S01E01_AiringA_NBC.mp4": {
-      "path": "/home/antigravity/vidclean/samples/Starlight_S01E01_AiringA_NBC.mp4",
+      "path": "/home/jfloyd/GitHub/VideoThing/samples/Starlight_S01E01_AiringA_NBC.mp4",
       "commercials": [
         [
           14.0,
@@ -29,7 +29,7 @@
       "static_bug_corner": "bottom_right"
     },
     "Starlight_S01E01_AiringB_Rerun.mp4": {
-      "path": "/home/antigravity/vidclean/samples/Starlight_S01E01_AiringB_Rerun.mp4",
+      "path": "/home/jfloyd/GitHub/VideoThing/samples/Starlight_S01E01_AiringB_Rerun.mp4",
       "commercials": [
         [
           14.0,
@@ -55,7 +55,7 @@
       "static_bug_corner": "bottom_right"
     },
     "Starlight_S01E01_AiringC_BadDeinterlace.mp4": {
-      "path": "/home/antigravity/vidclean/samples/Starlight_S01E01_AiringC_BadDeinterlace.mp4",
+      "path": "/home/jfloyd/GitHub/VideoThing/samples/Starlight_S01E01_AiringC_BadDeinterlace.mp4",
       "commercials": [
         [
           14.0,

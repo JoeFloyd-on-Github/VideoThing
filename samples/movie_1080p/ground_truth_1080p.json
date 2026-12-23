@@ -5,7 +5,7 @@
   "movie_duration_sec": 45.0,
   "versions": {
     "MidnightSignal_V1_CinemaHD_Bug_DropoutAct2_BannerAct3.mp4": {
-      "path": "/home/antigravity/vidclean/samples/movie_1080p/MidnightSignal_V1_CinemaHD_Bug_DropoutAct2_BannerAct3.mp4",
+      "path": "/home/jfloyd/GitHub/VideoThing/samples/movie_1080p/MidnightSignal_V1_CinemaHD_Bug_DropoutAct2_BannerAct3.mp4",
       "lead_in_sec": 4.2,
       "post_roll_sec": 3.5,
       "commercials_rec_sec": [
@@ -31,7 +31,7 @@
       }
     },
     "MidnightSignal_V2_PremiumNoBug_DropoutFreezeAct1.mp4": {
-      "path": "/home/antigravity/vidclean/samples/movie_1080p/MidnightSignal_V2_PremiumNoBug_DropoutFreezeAct1.mp4",
+      "path": "/home/jfloyd/GitHub/VideoThing/samples/movie_1080p/MidnightSignal_V2_PremiumNoBug_DropoutFreezeAct1.mp4",
       "lead_in_sec": 7.5,
       "post_roll_sec": 2.0,
       "commercials_rec_sec": [
@@ -57,7 +57,7 @@
       }
     },
     "MidnightSignal_V3_NoBugAct1_BlockyBannerAct2.mp4": {
-      "path": "/home/antigravity/vidclean/samples/movie_1080p/MidnightSignal_V3_NoBugAct1_BlockyBannerAct2.mp4",
+      "path": "/home/jfloyd/GitHub/VideoThing/samples/movie_1080p/MidnightSignal_V3_NoBugAct1_BlockyBannerAct2.mp4",
       "lead_in_sec": 1.8,
       "post_roll_sec": 4.0,
       "commercials_rec_sec": [
@@ -80,7 +80,7 @@
       }
     },
     "MidnightSignal_V4_BadDeinterlace_BakedCombing.mp4": {
-      "path": "/home/antigravity/vidclean/samples/movie_1080p/MidnightSignal_V4_BadDeinterlace_BakedCombing.mp4",
+      "path": "/home/jfloyd/GitHub/VideoThing/samples/movie_1080p/MidnightSignal_V4_BadDeinterlace_BakedCombing.mp4",
       "lead_in_sec": 5.6,
       "post_roll_sec": 1.5,
       "commercials_rec_sec": [
