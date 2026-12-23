@@ -42,6 +42,9 @@ struct DetectedBreak {
     double cut_rate_per_min = 0.0;
     bool snapped_start_black_silence = false;
     bool snapped_end_black_silence = false;
+    double start_fade_score = 0.0;
+    double end_fade_score = 0.0;
+    bool deep_inspected_end = false;
     bool needs_review = false;
     std::string reasoning;
 };

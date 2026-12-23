@@ -73,7 +73,7 @@ bool grab_luma_at(
     return got;
 }
 
-// Snap a boundary `est_sec` within +/-window_sec to exact black-frame + silence + hard-cut frame
+// Snap a boundary `est_sec` within +/-window_sec to exact black-frame + silence + fade-gate frame
 double snap_boundary_exact(
     AVFormatContext* fmt,
     AVCodecContext* dec,
@@ -84,9 +84,12 @@ double snap_boundary_exact(
     bool is_start,
     CudaCommercialEngine& engine,
     int dom_corner,
-    bool& snapped_black_sil
+    bool& snapped_black_sil,
+    float& out_fade_score,
+    double sample_step_sec = 0.095
 ) {
     snapped_black_sil = false;
+    out_fade_score = 0.0f;
     AVStream* st = fmt->streams[vst_idx];
     double s0 = std::max(0.0, est_sec - window_sec);
     double s1 = est_sec + window_sec;
@@ -94,7 +97,7 @@ double snap_boundary_exact(
     if (av_seek_frame(fmt, vst_idx, seek_ts, AVSEEK_FLAG_BACKWARD) < 0) return est_sec;
     avcodec_flush_buffers(dec);
 
-    // Temporarily decode all frames in this 8s window for exact frame-level snapping
+    // Temporarily decode all frames in this window for exact frame-level snapping
     AVDiscard old_disc = dec->skip_frame;
     dec->skip_frame = AVDISCARD_DEFAULT;
 
@@ -105,6 +108,7 @@ double snap_boundary_exact(
     std::vector<double> pts_list;
     int w = 0, h = 0;
     double last_kept_pts = -1.0;
+    size_t max_frames = std::max<size_t>(96, (size_t)((2.0 * window_sec) / std::max(0.02, sample_step_sec)) + 16);
 
     while (av_read_frame(fmt, pkt) >= 0) {
         if (pkt->stream_index == vst_idx) {
@@ -117,8 +121,7 @@ double snap_boundary_exact(
                         av_packet_unref(pkt);
                         goto done_decode;
                     }
-                    // Sample at ~10 fps inside the 8s window (~80 frames max -> ~20 ms on GPU!)
-                    if (t >= s0 && (last_kept_pts < 0.0 || t - last_kept_pts >= 0.095)) {
+                    if (t >= s0 && (last_kept_pts < 0.0 || t - last_kept_pts >= sample_step_sec)) {
                         w = fr->width;
                         h = fr->height;
                         std::vector<uint8_t> buf((size_t)w * (size_t)h);
@@ -128,7 +131,7 @@ double snap_boundary_exact(
                         owned_y.push_back(std::move(buf));
                         pts_list.push_back(t);
                         last_kept_pts = t;
-                        if (owned_y.size() >= 96) {
+                        if (owned_y.size() >= max_frames) {
                             av_packet_unref(pkt);
                             goto done_decode;
                         }
@@ -182,6 +185,8 @@ done_decode:
 
     int best_gate_start = -1, best_gate_end = -1;
     double best_gate_sc = -1e9;
+    float best_gate_fade = 0.0f;
+    int ramp_samples = std::max(4, (int)std::round(1.2 / std::max(0.02, sample_step_sec)));
     for (size_t i = 0; i < dir_samples.size(); ) {
         if (dir_samples[i].black_score >= 0.78f) {
             size_t j = i;
@@ -190,24 +195,24 @@ done_decode:
                 max_sil = std::max(max_sil, audio_sil_near(dir_samples[j].pts_sec));
                 j++;
             }
-            double gate_dur = std::abs(dir_samples[j - 1].pts_sec - dir_samples[i].pts_sec) + 0.1;
+            double gate_dur = std::abs(dir_samples[j - 1].pts_sec - dir_samples[i].pts_sec) + sample_step_sec;
             double gate_mid = 0.5 * (dir_samples[i].pts_sec + dir_samples[j - 1].pts_sec);
 
-            // Measure directional fade-out ramp immediately preceding the gate (up to 1.2s = 12 samples).
+            // Measure directional fade-out ramp immediately preceding the gate (up to 1.2s).
             // In forward time this detects Show -> Fade-Out -> Black;
             // in reverse time this identically detects Black -> Fade-In -> Show!
             float fade_ramp_score = 0.0f;
             int pre_end = (int)i;
-            int pre_start = std::max(0, pre_end - 12);
+            int pre_start = std::max(0, pre_end - ramp_samples);
             if (pre_end - pre_start >= 3) {
                 int dec_steps = 0, total_steps = 0;
                 for (int k = pre_start; k + 1 < pre_end; ++k) {
                     total_steps++;
-                    if (dir_samples[k].luma_mean > dir_samples[k + 1].luma_mean + 0.5f) {
+                    if (dir_samples[k].luma_mean > dir_samples[k + 1].luma_mean + 0.35f) {
                         dec_steps++;
                     }
                 }
-                float drop_mag = std::clamp((dir_samples[pre_start].luma_mean - dir_samples[pre_end].luma_mean) / 40.0f, 0.0f, 1.0f);
+                float drop_mag = std::clamp((dir_samples[pre_start].luma_mean - dir_samples[pre_end].luma_mean) / 35.0f, 0.0f, 1.0f);
                 float mono_frac = (total_steps > 0) ? ((float)dec_steps / (float)total_steps) : 0.0f;
                 fade_ramp_score = drop_mag * mono_frac;
             }
@@ -216,10 +221,11 @@ done_decode:
                         + 3.0 * std::min(1.5, gate_dur)
                         + 2.5 * fade_ramp_score
                         - 0.04 * std::abs(gate_mid - est_sec);
-            if (max_sil >= 0.8f && gate_dur >= 0.25 && g_sc > best_gate_sc) {
+            if (max_sil >= 0.8f && gate_dur >= 0.22 && g_sc > best_gate_sc) {
                 best_gate_sc = g_sc;
                 best_gate_start = (int)i;
                 best_gate_end = (int)(j - 1);
+                best_gate_fade = fade_ramp_score;
             }
             i = j;
         } else {
@@ -228,6 +234,7 @@ done_decode:
     }
     if (best_gate_start >= 0 && best_gate_end >= best_gate_start) {
         snapped_black_sil = true;
+        out_fade_score = best_gate_fade;
         // Narrow to the pure-black core (black_score >= 0.96, studio-range luma_mean <= 20.0 since BT.709 black Y=16)
         // so fade-out (forward) / fade-in (reverse) ramps of the show are never chopped off!
         int core_start = best_gate_start;
@@ -282,7 +289,8 @@ double find_true_end_before_delayed_bug(
     const std::vector<CommAudioBin>& audio_bins,
     CudaCommercialEngine& engine,
     int dom_corner,
-    bool& snapped_black_sil
+    bool& snapped_black_sil,
+    float& out_fade_score
 ) {
     // 1. Collect all deep-digital-silence clusters (<-52 dBFS) in [max(s_exact + 45, e_bug - 65), e_bug + 4]
     double search_lo = std::max(s_exact + 45.0, e_bug_sec - 65.0);
@@ -313,17 +321,116 @@ double find_true_end_before_delayed_bug(
     for (auto it = deep_clusters.rbegin(); it != deep_clusters.rend(); ++it) {
         double cand_t = it->first;
         bool is_bs = false;
+        float cand_fade = 0.0f;
         double snapped = snap_boundary_exact(
-            fmt, dec, vst_idx, cand_t, 2.5, audio_bins, false, engine, dom_corner, is_bs
+            fmt, dec, vst_idx, cand_t, 2.5, audio_bins, false, engine, dom_corner, is_bs, cand_fade
         );
         if (is_bs) {
             snapped_black_sil = true;
+            out_fade_score = cand_fade;
             return snapped;
         }
     }
 
     // Fallback: standard +/-4s snap around e_bug_sec
-    return snap_boundary_exact(fmt, dec, vst_idx, e_bug_sec, 4.0, audio_bins, false, engine, dom_corner, snapped_black_sil);
+    return snap_boundary_exact(fmt, dec, vst_idx, e_bug_sec, 4.0, audio_bins, false, engine, dom_corner, snapped_black_sil, out_fade_score);
+}
+
+// Deeper inspection pass triggered automatically when a detected commercial END lacks a clear fade-in
+// (`end_fade_score < 0.20`). Scans a wider +/-45s window at 20 fps (~0.048s spacing) across ALL silence
+// clusters (both standard and deep silence) to verify whether a true fade-in gate exists nearby or
+// whether the show genuinely returned via a hard cut (which is then flagged `needs_review = true`).
+double deep_inspect_end_for_fade_in(
+    AVFormatContext* fmt,
+    AVCodecContext* dec,
+    int vst_idx,
+    double s_exact,
+    double e_init,
+    double duration_sec,
+    const std::vector<CommAudioBin>& audio_bins,
+    CudaCommercialEngine& engine,
+    int dom_corner,
+    bool& snapped_black_sil,
+    float& io_fade_score
+) {
+    // First re-evaluate the initial END at high temporal resolution (20 fps) to catch fast 0.25-0.4s fade-ins
+    bool hi_bs = false;
+    float hi_fade = 0.0f;
+    double best_t = snap_boundary_exact(
+        fmt, dec, vst_idx, e_init, 3.0, audio_bins, false, engine, dom_corner, hi_bs, hi_fade, 0.048
+    );
+    if (hi_bs && hi_fade >= 0.22f) {
+        snapped_black_sil = true;
+        io_fade_score = hi_fade;
+        return best_t;
+    }
+
+    // Still no clear fade-in -> scan wider window [max(s_exact + 45, e_init - 45), min(dur - 5, e_init + 45)]
+    // across ALL silence clusters (>= 0.20s) at 20 fps to locate any missed fade-in splice gate.
+    double search_lo = std::max(s_exact + 45.0, e_init - 45.0);
+    double search_hi = std::min(duration_sec - 5.0, e_init + 45.0);
+    int b_lo = std::max(0, (int)std::floor(search_lo * 10.0));
+    int b_hi = std::min((int)audio_bins.size() - 1, (int)std::ceil(search_hi * 10.0));
+
+    std::vector<double> sil_centers;
+    for (int b = b_lo; b <= b_hi; ) {
+        if (audio_bins[b].is_silence || audio_bins[b].is_deep_silence) {
+            int j = b;
+            while (j <= b_hi && (audio_bins[j].is_silence || audio_bins[j].is_deep_silence)) j++;
+            double c_dur = (j - b) * 0.1;
+            double c_mid = (0.5 * (b + j - 1) + 0.5) * 0.1;
+            if (c_dur >= 0.20) {
+                sil_centers.push_back(c_mid);
+            }
+            b = j;
+        } else {
+            b++;
+        }
+    }
+
+    auto has_post_deep_sil = [&](double t_cand) -> bool {
+        int a = std::max(0, (int)std::floor((t_cand + 2.5) * 10.0));
+        int z = std::min((int)audio_bins.size() - 1, (int)std::ceil((t_cand + 22.0) * 10.0));
+        int run = 0;
+        for (int k = a; k <= z; ++k) {
+            if (audio_bins[k].is_deep_silence) {
+                if (++run >= 3) return true;
+            } else {
+                run = 0;
+            }
+        }
+        return false;
+    };
+
+    double winner_t = hi_bs ? best_t : e_init;
+    float winner_fade = hi_bs ? std::max(io_fade_score, hi_fade) : io_fade_score;
+    bool winner_bs = snapped_black_sil || hi_bs;
+    double winner_sc = -1e9;
+
+    // Evaluate from latest to earliest (latest continuous fade-in gate = true return to show)
+    for (auto it = sil_centers.rbegin(); it != sil_centers.rend(); ++it) {
+        double cand_c = *it;
+        if (std::abs(cand_c - e_init) < 2.0) continue; // already checked above at 20 fps
+        bool c_bs = false;
+        float c_fade = 0.0f;
+        double c_t = snap_boundary_exact(
+            fmt, dec, vst_idx, cand_c, 2.5, audio_bins, false, engine, dom_corner, c_bs, c_fade, 0.048
+        );
+        if (!c_bs || c_fade < 0.25f) continue;
+        // Prefer candidates followed by continuous show audio (no further deep-silence commercial gates)
+        bool post_ad_gate = has_post_deep_sil(c_t);
+        double sc = 6.0 * c_fade + (post_ad_gate ? -3.0 : 2.5) - 0.03 * std::abs(c_t - e_init);
+        if (sc > winner_sc && c_fade >= winner_fade + 0.15f) {
+            winner_sc = sc;
+            winner_t = c_t;
+            winner_fade = c_fade;
+            winner_bs = true;
+        }
+    }
+
+    snapped_black_sil = winner_bs;
+    io_fade_score = winner_fade;
+    return winner_t;
 }
 
 } // namespace
@@ -758,10 +865,21 @@ CommDetectResult run_commercial_signal_detection(
         }
 
         bool snap_s = false, snap_e = false;
-        double s_exact = snap_boundary_exact(fmt, vdec, vst_idx, (double)s_est, 4.0, audio_bins, true, engine, dom_corner, snap_s);
+        float fade_s = 0.0f, fade_e = 0.0f;
+        bool deep_inspected_e = false;
+        double s_exact = snap_boundary_exact(fmt, vdec, vst_idx, (double)s_est, 4.0, audio_bins, true, engine, dom_corner, snap_s, fade_s);
         double e_exact = has_strong_bug
-            ? find_true_end_before_delayed_bug(fmt, vdec, vst_idx, s_exact, (double)e_est, audio_bins, engine, dom_corner, snap_e)
-            : snap_boundary_exact(fmt, vdec, vst_idx, (double)e_est, 4.0, audio_bins, false, engine, dom_corner, snap_e);
+            ? find_true_end_before_delayed_bug(fmt, vdec, vst_idx, s_exact, (double)e_est, audio_bins, engine, dom_corner, snap_e, fade_e)
+            : snap_boundary_exact(fmt, vdec, vst_idx, (double)e_est, 4.0, audio_bins, false, engine, dom_corner, snap_e, fade_e);
+
+        // If commercial END lacks a clear fade-in from black (fade_e < 0.20), trigger deeper 20 fps inspection
+        // across a wider +/-45s silence-cluster window to verify whether a true fade-in gate exists nearby.
+        if (fade_e < 0.20f) {
+            deep_inspected_e = true;
+            e_exact = deep_inspect_end_for_fade_in(
+                fmt, vdec, vst_idx, s_exact, e_exact, duration_sec, audio_bins, engine, dom_corner, snap_e, fade_e
+            );
+        }
         if (e_exact <= s_exact + 5.0) continue;
 
         ad_idx++;
@@ -783,10 +901,14 @@ CommDetectResult run_commercial_signal_detection(
         brk.cut_rate_per_min = std::round(mean_win(g_cut, s_est, e_est) * 60.0 * 10.0) / 10.0;
         brk.snapped_start_black_silence = snap_s;
         brk.snapped_end_black_silence = snap_e;
+        brk.start_fade_score = std::round(fade_s * 1000.0) / 1000.0;
+        brk.end_fade_score = std::round(fade_e * 1000.0) / 1000.0;
+        brk.deep_inspected_end = deep_inspected_e;
 
         double avg_r = interior / std::max(1.0, brk.duration_sec);
         brk.confidence = std::round(std::clamp(0.55 + 0.35 * avg_r + (snap_s && snap_e ? 0.08 : 0.0), 0.45, 0.99) * 1000.0) / 1000.0;
-        brk.needs_review = (brk.confidence < 0.82) || (!snap_s) || (!snap_e);
+        bool missing_end_fade_in = (fade_e < 0.20f);
+        brk.needs_review = (brk.confidence < 0.82) || (!snap_s) || (!snap_e) || missing_end_fade_in;
 
         std::ostringstream oss;
         oss << std::fixed << std::setprecision(2)
@@ -797,6 +919,8 @@ CommDetectResult run_commercial_signal_detection(
                 << " return=" << brk.bug_return_delta;
         }
         oss << ", loudness=" << (brk.loudness_delta_db >= 0 ? "+" : "") << brk.loudness_delta_db << "dB"
+            << ", fade(S=" << brk.start_fade_score << ",E=" << brk.end_fade_score << ")"
+            << (deep_inspected_e ? (missing_end_fade_in ? ", deep_inspect=no_fade_in(review)" : ", deep_inspect=fade_in_found") : "")
             << ", snap(S=" << (snap_s ? "black/sil" : "cut")
             << ",E=" << (snap_e ? "black/sil" : "cut") << ")]";
         brk.reasoning = oss.str();

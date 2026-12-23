@@ -248,6 +248,9 @@ int main(int argc, char** argv) {
                     {"cut_rate_per_min", b.cut_rate_per_min},
                     {"snapped_start_black_silence", b.snapped_start_black_silence},
                     {"snapped_end_black_silence", b.snapped_end_black_silence},
+                    {"start_fade_score", b.start_fade_score},
+                    {"end_fade_score", b.end_fade_score},
+                    {"deep_inspected_end", b.deep_inspected_end},
                     {"needs_review", b.needs_review},
                     {"reasoning", b.reasoning},
                 });

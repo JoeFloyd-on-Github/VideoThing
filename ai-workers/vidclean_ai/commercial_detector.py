@@ -125,17 +125,23 @@ def detect_commercials(
                             "status": "pending" if needs_rev else "approved",
                             "recommended_action": "cut_commercial",
                         })
+                        no_end_fade = float(b.get("end_fade_score", 0.0)) < 0.20
+                        end_title = (
+                            f"Break #{idx_b} — END (No Fade-In — Deep Inspected)"
+                            if (b.get("deep_inspected_end") and no_end_fade)
+                            else f"Break #{idx_b} — END ({'Needs Review' if needs_rev else 'Snapped Fade-In'})"
+                        )
                         djs_out.append({
                             "id": f"dj_ad_{idx_b}_end",
                             "category": "commercial_boundary",
                             "timestamp_sec": e_t,
                             "end_sec": e_t,
-                            "severity": "medium" if not b.get("snapped_end_black_silence") else "low",
-                            "title": f"Break #{idx_b} — END ({'Needs Review' if needs_rev else 'Snapped Black/Sil'})",
+                            "severity": "high" if no_end_fade else ("medium" if not b.get("snapped_end_black_silence") else "low"),
+                            "title": end_title,
                             "reasoning": reason,
                             "engine": eng,
                             "confidence": conf,
-                            "status": "pending" if needs_rev else "approved",
+                            "status": "pending" if (needs_rev or no_end_fade) else "approved",
                             "recommended_action": "cut_commercial",
                         })
                     show_segs_out: list[dict[str, Any]] = []
