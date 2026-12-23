@@ -246,6 +246,23 @@ def detect_commercials(
         if progress_cb:
             progress_cb(done_vlm_calls, total_vlm_calls, f"Completed break {idx + 1}/{len(raw_candidates)} VLM checks")
 
+        # Apply converged bisecting cut-point refinement whenever VLM converged cleanly!
+        if (
+            isinstance(vlm_start.get("refined_timestamp_sec"), (int, float))
+            and not vlm_start.get("is_difficult_judgment", True)
+            and abs(float(vlm_start["refined_timestamp_sec"]) - s_t) <= 10.0
+        ):
+            s_t = round(float(vlm_start["refined_timestamp_sec"]), 3)
+            kf_dist_s = _nearest_keyframe_distance(keyframes, s_t)
+        if (
+            isinstance(vlm_end.get("refined_timestamp_sec"), (int, float))
+            and not vlm_end.get("is_difficult_judgment", True)
+            and abs(float(vlm_end["refined_timestamp_sec"]) - e_t) <= 10.0
+            and float(vlm_end["refined_timestamp_sec"]) > s_t + 3.0
+        ):
+            e_t = round(float(vlm_end["refined_timestamp_sec"]), 3)
+            kf_dist_e = _nearest_keyframe_distance(keyframes, e_t)
+
         combined_conf = round(0.5 * (vlm_start["confidence"] + vlm_end["confidence"]), 3)
         is_diff = bool(vlm_start["is_difficult_judgment"] or vlm_end["is_difficult_judgment"] or combined_conf < 0.82)
 

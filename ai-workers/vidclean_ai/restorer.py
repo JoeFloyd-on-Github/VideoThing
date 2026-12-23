@@ -91,6 +91,48 @@ clip.set_output()
     return out_script
 
 
+def probe_nvenc_rate_args(source_path: str) -> list[str]:
+    """
+    Build source-matched `h264_nvenc` rate-control flags so repaired/cut outputs stay close
+    to the source file size (~1.0-1.15x) instead of inflating 2.5-3x under uncapped `-cq 18`.
+    """
+    src_kbps = 0
+    try:
+        pr = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=bit_rate:format=bit_rate",
+                "-of", "json", source_path,
+            ],
+            capture_output=True, text=True, timeout=10,
+        )
+        if pr.returncode == 0:
+            pj = json.loads(pr.stdout or "{}")
+            st_br = int(((pj.get("streams") or [{}])[0]).get("bit_rate") or 0)
+            fmt_br = int((pj.get("format") or {}).get("bit_rate") or 0)
+            raw_bps = st_br if st_br > 0 else max(0, fmt_br - 256_000)
+            if raw_bps > 0:
+                src_kbps = raw_bps // 1000
+    except Exception:
+        src_kbps = 0
+
+    if src_kbps <= 0:
+        target_kbps = 6000
+    else:
+        target_kbps = max(2200, min(14000, src_kbps))
+    max_kbps = int(round(target_kbps * 1.25))
+    buf_kbps = max_kbps * 2
+    return [
+        "-c:v", "h264_nvenc",
+        "-preset", "p5",
+        "-rc", "vbr",
+        "-cq", "22",
+        "-b:v", f"{target_kbps}k",
+        "-maxrate", f"{max_kbps}k",
+        "-bufsize", f"{buf_kbps}k",
+    ]
+
+
 def restore_video(
     input_path: str,
     output_path: str,
@@ -138,13 +180,41 @@ def restore_video(
     except Exception:
         est_frames = 0
 
+    def _register_proc(proc: subprocess.Popen[bytes]) -> None:
+        if not group_id:
+            return
+        try:
+            from . import pipeline as _pl
+            with _pl._JOB_LOCK:
+                _pl._ACTIVE_PROCS.setdefault(group_id, set()).add(proc)
+        except Exception:
+            pass
+
+    def _unregister_proc(proc: subprocess.Popen[bytes]) -> None:
+        if not group_id:
+            return
+        try:
+            from . import pipeline as _pl
+            with _pl._JOB_LOCK:
+                _pl._ACTIVE_PROCS.get(group_id, set()).discard(proc)
+        except Exception:
+            pass
+
+    def _check_cancel() -> None:
+        if not group_id:
+            return
+        from . import pipeline as _pl
+        _pl._check_cancelled(group_id)
+
     def _run_ffmpeg_with_progress(cmd_list: list[str]) -> bool:
+        _check_cancel()
         t0 = time.time()
         ff_state = {"frame": 0.0, "fps": 0.0}
-        if progress_cb:
-            full_cmd = cmd_list[:4] + ["-progress", "pipe:2", "-nostats"] + cmd_list[4:]
-            proc = subprocess.Popen(full_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if proc.stderr is not None:
+        full_cmd = (cmd_list[:4] + ["-progress", "pipe:2", "-nostats"] + cmd_list[4:]) if progress_cb else cmd_list
+        proc = subprocess.Popen(full_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        _register_proc(proc)
+        try:
+            if progress_cb and proc.stderr is not None:
                 for raw in iter(proc.stderr.readline, b""):
                     line = raw.decode("utf-8", errors="replace").strip()
                     if "=" not in line:
@@ -169,12 +239,14 @@ def restore_video(
                         eta = max(0.0, (est_frames - frames_done) / cur_fps) if (est_frames > frames_done and cur_fps > 0.1) else None
                         progress_cb(frames_done, est_frames, cur_fps, pct, elapsed, eta)
             proc.wait()
-            return proc.returncode == 0 and out_p.exists() and out_p.stat().st_size > 0
-        res = subprocess.run(cmd_list, capture_output=True)
-        return res.returncode == 0 and out_p.exists() and out_p.stat().st_size > 0
+        finally:
+            _unregister_proc(proc)
+        _check_cancel()
+        return proc.returncode == 0 and out_p.exists() and out_p.stat().st_size > 0
 
     # Zero-copy GPU-resident CUDA pipeline for deinterlacing (decode -> bwdif_cuda -> h264_nvenc in VRAM),
-    # NVENC hardware encoding for CPU filter chains, with automatic libx264 fallback.
+    # source-matched NVENC bitrate control so outputs don't bloat 2.5-3x, with automatic libx264 fallback.
+    nvenc_rate_args = probe_nvenc_rate_args(input_path)
     gpu_ok = False
     if preset_key == "decomb_qtgmc_or_ivtc":
         gpu_cmd = [
@@ -183,7 +255,7 @@ def restore_video(
             "-i", input_path,
             "-vf", "bwdif_cuda=mode=send_frame:parity=auto:deint=all",
             "-fps_mode", "passthrough",
-            "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "18",
+            *nvenc_rate_args,
             "-c:a", "copy",
             "-movflags", "+faststart",
             str(out_p),
@@ -195,7 +267,7 @@ def restore_video(
             "-i", input_path,
             "-vf", preset["ffmpeg_vf"],
             "-fps_mode", "passthrough",
-            "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "18",
+            *nvenc_rate_args,
             "-pix_fmt", "yuv420p",
             "-c:a", "copy",
             "-movflags", "+faststart",
@@ -204,12 +276,13 @@ def restore_video(
         gpu_ok = _run_ffmpeg_with_progress(nvenc_cmd)
 
     if not gpu_ok:
+        _check_cancel()
         cmd = [
             "ffmpeg", "-y", "-v", "error",
             "-i", input_path,
             "-vf", preset["ffmpeg_vf"],
             "-fps_mode", "passthrough",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "20",
             "-pix_fmt", "yuv420p",
             "-c:a", "copy",  # Preserve original audio bit-exact as Track 1!
             "-movflags", "+faststart",
@@ -224,41 +297,44 @@ def restore_video(
     after_json = out_p.with_suffix(".after.json")
 
     def _run_inspect(vpath: str, out_json: Path, phase_label: str) -> dict[str, Any]:
+        _check_cancel()
         cmd_i = [core_binary, "inspect", vpath, "--out", str(out_json), "--sample-fps", verify_fps]
-        if verify_progress_cb is None:
-            subprocess.run(cmd_i, check=True)
-            return json.loads(out_json.read_text())
         t_start = time.time()
         proc = subprocess.Popen(cmd_i, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        _register_proc(proc)
         stderr_tail: list[str] = []
-        if proc.stderr is not None:
-            for raw in iter(proc.stderr.readline, b""):
-                line = raw.decode("utf-8", errors="replace").strip()
-                if line.startswith("VIDCLEAN_PROGRESS "):
-                    try:
-                        p = json.loads(line[len("VIDCLEAN_PROGRESS "):])
-                        frames_done = int(p.get("frames_decoded", 0))
-                        total_f = int(p.get("total_frames", 0))
-                        cur_fps = float(p.get("fps", 0.0))
-                        pct = float(p.get("pct", 0.0))
-                        elapsed = float(p.get("elapsed_sec", max(0.001, time.time() - t_start)))
-                        eta = p.get("eta_sec")
-                        verify_progress_cb(
-                            phase_label,
-                            frames_done,
-                            total_f,
-                            cur_fps,
-                            pct,
-                            elapsed,
-                            float(eta) if eta is not None else None,
-                        )
-                    except Exception:
-                        pass
-                elif line:
-                    stderr_tail.append(line)
-                    if len(stderr_tail) > 20:
-                        stderr_tail.pop(0)
-        rc = proc.wait()
+        try:
+            if proc.stderr is not None:
+                for raw in iter(proc.stderr.readline, b""):
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if verify_progress_cb is not None and line.startswith("VIDCLEAN_PROGRESS "):
+                        try:
+                            p = json.loads(line[len("VIDCLEAN_PROGRESS "):])
+                            frames_done = int(p.get("frames_decoded", 0))
+                            total_f = int(p.get("total_frames", 0))
+                            cur_fps = float(p.get("fps", 0.0))
+                            pct = float(p.get("pct", 0.0))
+                            elapsed = float(p.get("elapsed_sec", max(0.001, time.time() - t_start)))
+                            eta = p.get("eta_sec")
+                            verify_progress_cb(
+                                phase_label,
+                                frames_done,
+                                total_f,
+                                cur_fps,
+                                pct,
+                                elapsed,
+                                float(eta) if eta is not None else None,
+                            )
+                        except Exception:
+                            pass
+                    elif line:
+                        stderr_tail.append(line)
+                        if len(stderr_tail) > 20:
+                            stderr_tail.pop(0)
+            rc = proc.wait()
+        finally:
+            _unregister_proc(proc)
+        _check_cancel()
         if rc != 0 or not out_json.exists():
             raise RuntimeError(f"vidclean-core inspect failed (rc={rc}): {' | '.join(stderr_tail[-4:])}")
         return json.loads(out_json.read_text())

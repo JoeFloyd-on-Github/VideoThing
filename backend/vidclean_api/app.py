@@ -21,7 +21,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -473,7 +473,31 @@ def trigger_restoration(group_id: str, body: RestoreRequest) -> dict[str, Any]:
     g = db.load_full_group_state(group_id)
     if not g:
         raise HTTPException(status_code=404, detail="Group not found")
-    return run_stage5_restoration(g, preset_key=body.preset_key, target_version=body.target_version, db=db)
+    # Clear any stale cancel flag and run Stage 5 asynchronously so Stop/Delete stay responsive!
+    from vidclean_ai.pipeline import _CANCEL_EVENTS, _JOB_LOCK
+    with _JOB_LOCK:
+        ev = _CANCEL_EVENTS.get(group_id)
+        if ev is not None:
+            ev.clear()
+    db.update_group_status(group_id, "ASSEMBLING", "stage5_restore", 90.0)
+
+    def _worker() -> None:
+        try:
+            run_stage5_restoration(g, preset_key=body.preset_key, target_version=body.target_version, db=db)
+            fresh = db.load_full_group_state(group_id)
+            if fresh and fresh.get("status") == "ASSEMBLING":
+                pending = sum(1 for d in fresh.get("difficult_judgments", []) if d.get("status") == "pending")
+                sync_ok = bool((fresh.get("lipsync_proof") or {}).get("overall_passed", False))
+                final_st = "READY_FOR_SIGNOFF" if (pending == 0 and sync_ok) else "NEEDS_REVIEW"
+                db.update_group_status(group_id, final_st, "ready_for_review", 100.0)
+        except Exception as exc:
+            print(f"[vidclean] Stage 5 restoration error for {group_id}: {exc}")
+            fresh = db.load_full_group_state(group_id)
+            if fresh and fresh.get("status") == "ASSEMBLING":
+                db.update_group_status(group_id, "NEEDS_REVIEW", "stage5_restore", 90.0, last_error=str(exc))
+
+    threading.Thread(target=_worker, name=f"vidclean-restore-{group_id}", daemon=True).start()
+    return {"group_id": group_id, "status": "ASSEMBLING", "started": True}
 
 
 @app.post("/api/groups/{group_id}/signoff")
@@ -529,6 +553,84 @@ def signoff_group(group_id: str, body: SignOffRequest) -> dict[str, Any]:
     db.update_group_status(group_id, "SIGNED_OFF", "signed_off", 100.0)
     db.finish_run(run_id, "completed", {"action": body.action, "quarantined_count": len(quarantined)})
     return signoff_rec
+
+
+@app.get("/api/groups/{group_id}/frame-at")
+def get_frame_at_timestamp(group_id: str, ts: float, version_id: str | None = None):
+    """
+    Extract a crisp 640x360 JPEG frame at exact timestamp `ts` directly in memory (zero disk writes)
+    for live post-nudge cut-point preview in the Difficult Judgments UI.
+    """
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="Group not found")
+    versions = g.get("versions") or []
+    base_vid = (g.get("splice_plan") or {}).get("base_version_id")
+    target_v = None
+    if version_id:
+        target_v = next((v for v in versions if v.get("version_id") == version_id), None)
+    if target_v is None and base_vid:
+        target_v = next((v for v in versions if v.get("version_id") == base_vid), None)
+    if target_v is None and versions:
+        target_v = versions[0]
+    if not target_v or not Path(target_v["path"]).exists():
+        raise HTTPException(status_code=404, detail="Source video not found")
+
+    safe_ts = max(0.0, float(ts))
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-ss", f"{safe_ts:.3f}",
+        "-i", str(target_v["path"]),
+        "-frames:v", "1",
+        "-vf", "scale=640:360:force_original_aspect_ratio=decrease",
+        "-q:v", "3",
+        "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True, timeout=10)
+    if res.returncode != 0 or not res.stdout:
+        raise HTTPException(status_code=500, detail="Failed to extract preview frame")
+    return Response(content=res.stdout, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/groups/{group_id}/nudge-clip")
+def get_nudge_preview_clip(group_id: str, ts: float, version_id: str | None = None):
+    """
+    Render a playable 4-second video clip centered at the nudged cut point [ts - 2.0s, ts + 2.0s]
+    directly in memory (fragmented MP4 via pipe:1, zero disk writes) so the user can watch & hear
+    the exact cut transition before applying the nudge.
+    """
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="Group not found")
+    versions = g.get("versions") or []
+    base_vid = (g.get("splice_plan") or {}).get("base_version_id")
+    target_v = None
+    if version_id:
+        target_v = next((v for v in versions if v.get("version_id") == version_id), None)
+    if target_v is None and base_vid:
+        target_v = next((v for v in versions if v.get("version_id") == base_vid), None)
+    if target_v is None and versions:
+        target_v = versions[0]
+    if not target_v or not Path(target_v["path"]).exists():
+        raise HTTPException(status_code=404, detail="Source video not found")
+
+    safe_ts = max(0.0, float(ts))
+    start_sec = max(0.0, safe_ts - 2.0)
+    dur_sec = 4.0
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-ss", f"{start_sec:.3f}", "-t", f"{dur_sec:.3f}",
+        "-i", str(target_v["path"]),
+        "-vf", "scale=640:360:force_original_aspect_ratio=decrease",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "frag_keyframe+empty_moov+faststart",
+        "-f", "mp4", "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True, timeout=20)
+    if res.returncode != 0 or not res.stdout:
+        raise HTTPException(status_code=500, detail="Failed to render nudge preview clip")
+    return Response(content=res.stdout, media_type="video/mp4", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/media/{group_id}/frames/{filename}")

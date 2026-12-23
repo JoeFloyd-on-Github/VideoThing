@@ -50,6 +50,19 @@ DEFECT_SCHEMA = {
     "required": ["confirmed_defect", "defect_category", "confidence", "reasoning"],
 }
 
+POINT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "content_type": {
+            "type": "string",
+            "enum": ["show", "commercial", "network_bumper", "black_transition", "uncertain"],
+        },
+        "confidence": {"type": "number"},
+        "reasoning": {"type": "string"},
+    },
+    "required": ["content_type", "confidence", "reasoning"],
+}
+
 
 class OllamaJudge:
     def __init__(
@@ -59,12 +72,14 @@ class OllamaJudge:
         heavy_model: str = "qwen3-vl:32b",
         timeout_sec: float = 25.0,
         jitter_passes: int | None = None,
+        bisect_max_steps: int | None = None,
     ):
         self.host = (host or os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")).rstrip("/")
         self.fast_model = os.environ.get("VIDCLEAN_VLM_FAST", fast_model)
         self.heavy_model = os.environ.get("VIDCLEAN_VLM_HEAVY", heavy_model)
         self.num_ctx = int(os.environ.get("VIDCLEAN_VLM_NUM_CTX", "8192"))
         self.jitter_passes = max(1, int(jitter_passes if jitter_passes is not None else os.environ.get("VIDCLEAN_VLM_JITTER_PASSES", "3")))
+        self.bisect_max_steps = max(3, min(13, int(bisect_max_steps if bisect_max_steps is not None else os.environ.get("VIDCLEAN_VLM_BISECT_MAX_STEPS", "13"))))
         self.timeout_sec = timeout_sec
         self._available: bool | None = None
 
@@ -166,6 +181,149 @@ class OllamaJudge:
         except Exception:
             return None
 
+    def _classify_point_vlm(
+        self,
+        video_path: str,
+        ts: float,
+        direction: str,
+        seed_key: str,
+        step_idx: int,
+    ) -> dict[str, Any] | None:
+        """Classify a tight jittered 2x2 contact sheet centered at `ts` as show vs. commercial."""
+        offs = self._jitter_offsets((-0.30, -0.10, 0.10, 0.30), seed_key, step_idx, max_jitter_sec=0.06)
+        img_b64 = self.extract_contact_sheet_b64(video_path, ts, offsets=offs)
+        if not img_b64:
+            return None
+        prompt = (
+            f"You are pinpointing a commercial {direction} cut point via bisecting search. "
+            f"This 2x2 frame grid is centered at t={ts:.2f}s ({self._fmt_offsets(offs)}). "
+            "Classify whether this moment is main movie/TV 'show' content, a 'commercial' ad, "
+            "a 'network_bumper' ('We'll be right back' / promo), a 'black_transition', or 'uncertain'."
+        )
+        r = self._call_ollama_vision(self.fast_model, prompt, img_b64, POINT_SCHEMA)
+        if r:
+            r["_offsets"] = list(offs)
+        return r
+
+    def refine_cut_point_bisect(
+        self,
+        video_path: str,
+        est_ts: float,
+        direction: str,  # "start" (show -> commercial) or "end" (commercial -> show)
+        signals: dict[str, Any],
+        max_steps: int | None = None,
+        initial_margin_sec: float = 5.0,
+    ) -> dict[str, Any] | None:
+        """
+        Outside-in jittered bisecting search (up to 13 steps) to pinpoint a commercial cut boundary.
+        Starts strictly outside the expected cut region [est_ts - margin, est_ts + margin] and
+        converges onto the exact transition using unbiased jittered binary search.
+        """
+        if not self.check_available():
+            return None
+        budget = max(3, min(13, int(max_steps if max_steps is not None else self.bisect_max_steps)))
+        seed_key = f"bisect:{Path(video_path).name}:{est_ts:.2f}:{direction}"
+        digest = hashlib.sha256(seed_key.encode("utf-8")).digest()
+        rng = random.Random(int.from_bytes(digest[:8], "little"))
+
+        left_regime = {"show"} if direction == "start" else {"commercial", "network_bumper"}
+        right_regime = {"commercial", "network_bumper"} if direction == "start" else {"show"}
+
+        lo = max(0.35, est_ts - initial_margin_sec)
+        hi = est_ts + initial_margin_sec
+        steps_trace: list[dict[str, Any]] = []
+        step_num = 0
+
+        def _probe(t_val: float, tag: str) -> tuple[str, float, str]:
+            nonlocal step_num
+            step_num += 1
+            r = self._classify_point_vlm(video_path, t_val, direction, seed_key, step_num)
+            ctype = str((r or {}).get("content_type", "uncertain"))
+            conf = float((r or {}).get("confidence", 0.0))
+            reason = str((r or {}).get("reasoning", ""))
+            steps_trace.append({
+                "step": step_num,
+                "probe": tag,
+                "ts": round(t_val, 3),
+                "lo": round(lo, 3),
+                "hi": round(hi, 3),
+                "content_type": ctype,
+                "confidence": round(conf, 3),
+            })
+            return ctype, conf, reason
+
+        # Step 1-2: Verify outer bracket endpoints (expand outward once if needed)
+        lo_type, lo_conf, _ = _probe(lo, "outer_left")
+        if lo_type not in left_regime and lo > 0.5 and step_num < budget - 2:
+            lo = max(0.35, lo - initial_margin_sec)
+            lo_type, lo_conf, _ = _probe(lo, "expand_left")
+
+        hi_type, hi_conf, _ = _probe(hi, "outer_right")
+        if hi_type not in right_regime and step_num < budget - 2:
+            hi = hi + initial_margin_sec
+            hi_type, hi_conf, _ = _probe(hi, "expand_right")
+
+        bracket_valid = (lo_type in left_regime) and (hi_type in right_regime)
+        bumper_seen = (lo_type == "network_bumper") or (hi_type == "network_bumper")
+        uncertain_hits = 0
+        confs: list[float] = [c for c in (lo_conf, hi_conf) if c > 0.0]
+
+        # Steps 3..13: Converge via jittered bisecting search until width <= 0.25s or budget exhausted
+        while bracket_valid and step_num < budget and (hi - lo) > 0.25:
+            width = hi - lo
+            jitter = rng.uniform(-0.08, 0.08) * width
+            mid = max(lo + 0.05, min(hi - 0.05, 0.5 * (lo + hi) + jitter))
+            m_type, m_conf, _ = _probe(mid, "bisect")
+            if m_conf > 0.0:
+                confs.append(m_conf)
+            if m_type == "network_bumper":
+                bumper_seen = True
+
+            if m_type in left_regime:
+                lo = mid
+            elif m_type in right_regime:
+                hi = mid
+            elif m_type == "black_transition":
+                # Black gate sits right on the cut; narrow slightly around it
+                lo = max(lo, mid - 0.25 * width)
+                hi = min(hi, mid + 0.25 * width)
+            else:
+                uncertain_hits += 1
+                if uncertain_hits >= 2:
+                    break
+                # Nudge slightly off-center on next probe to escape ambiguous frame
+                lo = max(lo, mid - 0.35 * width)
+
+        refined_ts = round(0.5 * (lo + hi), 3) if bracket_valid else round(est_ts, 3)
+        bracket_width = round(hi - lo, 3)
+        mean_conf = round(sum(confs) / max(1, len(confs)), 3) if confs else 0.5
+        converged = bracket_valid and bracket_width <= 0.60 and uncertain_hits < 2 and mean_conf >= 0.72
+
+        if bumper_seen:
+            cls = "network_bumper"
+        elif converged:
+            cls = "commercial_start" if direction == "start" else "commercial_end"
+        else:
+            cls = "uncertain"
+
+        is_diff = (not converged) or bumper_seen or bool(signals.get("mid_gop_cut", False))
+        return {
+            "classification": cls,
+            "confidence": round(min(0.98, mean_conf if converged else min(mean_conf, 0.72)), 3),
+            "is_difficult_judgment": is_diff,
+            "refined_timestamp_sec": refined_ts,
+            "suggested_nudge_sec": round(refined_ts - est_ts, 3),
+            "bracket_width_sec": bracket_width,
+            "bisect_steps": steps_trace,
+            "reasoning": (
+                f"[{len(steps_trace)}-step outside-in bisecting search: "
+                f"bracket {lo:.2f}s..{hi:.2f}s (Δ={bracket_width:.2f}s), "
+                f"refined={refined_ts:.2f}s, nudge={refined_ts - est_ts:+.2f}s"
+                f"{', converged' if converged else ', needs human verification'}]"
+            ),
+            "engine": f"ollama:{self.fast_model} ({len(steps_trace)}-step bisect)",
+        }
+
     def adjudicate_commercial_boundary(
         self,
         video_path: str,
@@ -175,10 +333,21 @@ class OllamaJudge:
     ) -> dict[str, Any]:
         """
         Inspect a candidate commercial cut boundary.
-        Uses live Ollama VLM (fast -> heavy escalation) when available,
-        else falls back transparently to multi-signal heuristic adjudication.
+        Uses live Ollama VLM (fast -> outside-in 13-step bisecting refinement on any ambiguous
+        or bumper-adjacent cut -> heavy escalation) when available, else falls back transparently
+        to multi-signal heuristic adjudication.
         """
         if self.check_available():
+            # Run up to 13-step outside-in jittered bisecting search to converge on exact cut point!
+            bisect_res = self.refine_cut_point_bisect(
+                video_path,
+                timestamp_sec,
+                direction,
+                signals,
+                max_steps=self.bisect_max_steps,
+            )
+            if bisect_res is not None:
+                return bisect_res
             base_offsets = (-1.0, -0.25, 0.25, 1.0)
             seed_key = f"{Path(video_path).name}:{timestamp_sec:.2f}:{direction}"
             pass_results: list[dict[str, Any]] = []

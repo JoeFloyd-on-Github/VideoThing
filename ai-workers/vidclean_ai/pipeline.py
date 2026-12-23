@@ -23,9 +23,9 @@ from typing import Any, Callable
 
 from .commercial_detector import detect_commercials
 from .db import DEFAULT_DB_PATH, VidCleanDB, fast_file_fingerprint
-from .lipsync_verifier import verify_lipsync
+from .lipsync_verifier import apply_lipsync_correction, verify_lipsync
 from .ollama_judge import OllamaJudge
-from .restorer import PRESETS, restore_video
+from .restorer import PRESETS, generate_p40_vapoursynth_script, probe_nvenc_rate_args, restore_video
 from .version_aligner import plan_best_master_splice
 
 
@@ -190,12 +190,29 @@ def cancel_group_processing(group_id: str, db: VidCleanDB | None = None) -> dict
         db.mark_interrupted_runs(group_id)
         g = db.load_full_group_state(group_id)
         if g:
-            # Also sweep any orphaned child process (e.g. across a uvicorn --reload) referencing this group's work_dir
-            wdir = g.get("work_dir")
-            if wdir:
-                res_pk = subprocess.run(["pkill", "-f", str(wdir)], capture_output=True)
-                if res_pk.returncode == 0 and killed == 0:
-                    killed += 1
+            # Safely sweep ONLY orphaned worker binaries (ffmpeg, vidclean-core, vspipe) referencing
+            # this group's work_dir or group_id — never killing unrelated shells or curl/API callers!
+            wdir = str(g.get("work_dir") or "")
+            my_pid = os.getpid()
+            try:
+                ps_out = subprocess.check_output(["ps", "-eo", "pid,comm,args"], text=True, timeout=5)
+                for line in ps_out.splitlines()[1:]:
+                    parts = line.strip().split(None, 2)
+                    if len(parts) < 3:
+                        continue
+                    pid_s, comm, args = parts
+                    if comm not in ("ffmpeg", "vidclean-core", "vspipe"):
+                        continue
+                    if (wdir and wdir in args) or (group_id in args):
+                        pid_i = int(pid_s)
+                        if pid_i != my_pid:
+                            try:
+                                os.kill(pid_i, 15)  # SIGTERM
+                                killed += 1
+                            except ProcessLookupError:
+                                pass
+            except Exception:
+                pass
             if g.get("status") not in ("READY_FOR_SIGNOFF", "NEEDS_REVIEW", "SIGNED_OFF"):
                 db.update_group_status(group_id, "CANCELLED", "cancelled", g.get("progress_pct", 0.0), last_error="Stopped by user")
     clear_live_telemetry(group_id)
@@ -393,11 +410,16 @@ def execute_edl_direct_render(
                 eta_sec=eta,
             )
 
+    nvenc_rate_args = probe_nvenc_rate_args(segments[0]["source_path"])
+    # If video_filter already uploads to CUDA VRAM (e.g., hwupload_cuda,bwdif_cuda), keep frames
+    # directly in GPU memory into h264_nvenc without forcing a CPU pixel format conversion!
+    is_cuda_vf = bool(video_filter and "hwupload_cuda" in video_filter)
     nvenc_cmd = list(cmd) + [
         "-progress", "pipe:2", "-nostats",
         "-filter_complex", ";".join(filter_parts),
         "-map", v_map, "-map", "[acat]",
-        "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "18", "-pix_fmt", "yuv420p",
+        *nvenc_rate_args,
+        *([] if is_cuda_vf else ["-pix_fmt", "yuv420p"]),
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart",
         str(output_path),
@@ -407,11 +429,15 @@ def execute_edl_direct_render(
     )
     if nv_res.returncode != 0 or not output_path.exists() or output_path.stat().st_size == 0:
         t0_render = time.time()
+        # Fallback to CPU filter if CUDA filter failed
+        fb_filter_parts = list(filter_parts)
+        if is_cuda_vf and fb_filter_parts:
+            fb_filter_parts[-1] = "[vcat]bwdif=mode=send_frame:parity=auto:deint=all[vout]"
         cpu_cmd = list(cmd) + [
             "-progress", "pipe:2", "-nostats",
-            "-filter_complex", ";".join(filter_parts),
+            "-filter_complex", ";".join(fb_filter_parts),
             "-map", v_map, "-map", "[acat]",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
             "-movflags", "+faststart",
             str(output_path),
@@ -746,13 +772,25 @@ def run_group_pipeline(
                 elapsed_sec=0.0,
                 eta_sec=None,
             )
-            r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Lip-Sync Proof on repaired video")
+            r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Face+Speech Lip-Sync Proof & auto-resync on repaired video")
             lipsync_report = verify_lipsync(
                 str(out_mp4),
                 cut_boundaries_sec=[],
                 threshold_ms=25.0,
                 export_clips_dir=clips_dir,
             )
+            rec_shift = float(lipsync_report.get("recommended_audio_shift_ms") or 0.0)
+            if abs(rec_shift) >= 25.0:
+                tmp_sync = out_mp4.with_name(out_mp4.stem + "_resynced.mp4")
+                if apply_lipsync_correction(str(out_mp4), str(tmp_sync), rec_shift):
+                    tmp_sync.replace(out_mp4)
+                    lipsync_report = verify_lipsync(
+                        str(out_mp4),
+                        cut_boundaries_sec=[],
+                        threshold_ms=25.0,
+                        export_clips_dir=clips_dir,
+                    )
+                    lipsync_report["auto_resync_applied_ms"] = rec_shift
             db.save_artifact(group_id, "lipsync_proof", lipsync_report, file_path=str(out_mp4))
             db.finish_run(r5, "completed", {
                 "overall_passed": lipsync_report["overall_passed"],
@@ -1031,8 +1069,23 @@ def run_group_pipeline(
             "donors": [s["donor_version_id"] for s in splice_plan["rescue_splices"]],
         })
 
-        # === STAGE 4: Master Assembly (Direct EDL Render OR Optional Lossless Smart-Cut) ===
-        emit("stage4_assemble", f"Assembling Master via {assembly_mode}...", 74.0)
+        # === STAGE 4: Master Assembly (Fused GPU-Resident Single-Pass EDL + Deinterlace when needed) ===
+        fused_gpu_deinterlace = False
+        fused_preset_key = "decomb_qtgmc_or_ivtc"
+        fused_vf: str | None = None
+        if single_file_mode and assembly_mode != "smart_cut_lossless":
+            src_deint = versions[0]["analysis"].get("deinterlace", {})
+            if src_deint.get("classification") in ("still_interlaced_combed", "telecine_cadence_3_2"):
+                fused_gpu_deinterlace = True
+                fused_preset_key = src_deint.get("recommended_preset") or "decomb_qtgmc_or_ivtc"
+                # Keep frames in GPU VRAM from bwdif_cuda directly into h264_nvenc — zero intermediate file!
+                fused_vf = "format=nv12,hwupload_cuda,bwdif_cuda=mode=send_frame:parity=auto:deint=all"
+
+        emit(
+            "stage4_assemble",
+            f"Assembling Master via {assembly_mode}{' + fused GPU bwdif_cuda' if fused_gpu_deinterlace else ''}...",
+            74.0,
+        )
         db.update_group_status(group_id, "ASSEMBLING", "stage4_assemble", 74.0, base_version_id=base_vid)
 
         edl_path = work_dir / "master_edl.json"
@@ -1040,7 +1093,12 @@ def run_group_pipeline(
         master_mp4 = work_dir / f"{group_id}_lossless_master.mp4"
         report_path = work_dir / "assembly_report.json"
 
-        r4 = db.start_run(group_id, "stage4_assemble", "master", f"Master assembly ({assembly_mode}) across {len(splice_plan['edl']['segments'])} EDL segments")
+        r4 = db.start_run(
+            group_id,
+            "stage4_assemble",
+            "master",
+            f"Master assembly ({assembly_mode}{' + fused GPU bwdif_cuda' if fused_gpu_deinterlace else ''}) across {len(splice_plan['edl']['segments'])} EDL segments",
+        )
         if assembly_mode == "smart_cut_lossless":
             subprocess.run(
                 [CORE_BIN, "smartcut", "--edl", str(edl_path), "--out", str(master_mp4), "--report", str(report_path)],
@@ -1048,10 +1106,19 @@ def run_group_pipeline(
             )
             assembly_report = json.loads(report_path.read_text())
         else:
-            assembly_report = execute_edl_direct_render(splice_plan["edl"], master_mp4, group_id=group_id)
+            assembly_report = execute_edl_direct_render(
+                splice_plan["edl"], master_mp4, video_filter=fused_vf, group_id=group_id
+            )
             report_path.write_text(json.dumps(assembly_report, indent=2))
 
-        master_analysis = inspect_recording(str(master_mp4), work_dir / "master_analysis.json", sample_fps=6.0)
+        master_sample_fps = 2.0 if float(assembly_report.get("output_duration_sec", 0.0)) > 600.0 else 6.0
+        master_analysis = inspect_recording(
+            str(master_mp4),
+            work_dir / "master_analysis.json",
+            sample_fps=master_sample_fps,
+            group_id=group_id,
+            stage_label="Stage 4: Verifying Assembled Master",
+        )
         cut_boundaries = []
         acc = 0.0
         for c in assembly_report["cuts"][:-1]:
@@ -1070,6 +1137,7 @@ def run_group_pipeline(
         db.save_artifact(group_id, "assembled_master", master_artifact, file_path=str(master_mp4))
         db.finish_run(r4, "completed", {
             "mode": assembly_mode,
+            "fused_gpu_deinterlace": fused_gpu_deinterlace,
             "master_quality": round(master_analysis["quality"]["overall_score"], 1),
             "dropouts": master_analysis["quality"]["baked_dropout_count"],
             "banners": master_analysis["quality"]["transient_banner_count"],
@@ -1077,28 +1145,108 @@ def run_group_pipeline(
             "duration_sec": assembly_report["output_duration_sec"],
         })
 
-        # === STAGE 4b: Automated Lip-Sync Proof ===
-        emit("stage4_lipsync", "Running automated Lip-Sync Proof across every cut & splice boundary...", 88.0)
+        # If GPU deinterlacing was fused directly into Stage 4's single GPU pass, record the
+        # before-vs-after restoration metrics immediately (zero extra disk write!).
+        if fused_gpu_deinterlace:
+            b_data = versions[0]["analysis"]
+            a_data = master_analysis
+            b_comb = float(b_data["deinterlace"]["mean_comb_score"])
+            a_comb = float(a_data["deinterlace"]["mean_comb_score"])
+            b_block = float(b_data["deinterlace"]["mean_block_score"])
+            a_block = float(a_data["deinterlace"]["mean_block_score"])
+            comb_red = round(100.0 * (b_comb - a_comb) / max(b_comb, 1e-6), 1) if b_comb > 0.001 else 0.0
+            block_red = round(100.0 * (b_block - a_block) / max(b_block, 1e-6), 1) if b_block > 0.001 else 0.0
+            vpy_path = master_mp4.with_suffix(".vpy")
+            generate_p40_vapoursynth_script(versions[0]["path"], fused_preset_key, vpy_path)
+            preset_meta = PRESETS.get(fused_preset_key, PRESETS["decomb_qtgmc_or_ivtc"])
+            ab_pairs = []
+            dur_m = float(assembly_report.get("output_duration_sec", 20.0))
+            for idx_ab, frac in enumerate((0.15, 0.45, 0.75)):
+                ts_ab = max(0.5, min(dur_m - 0.5, dur_m * frac))
+                b_jpg = f"restore_fused_before_{idx_ab}.jpg"
+                a_jpg = f"restore_fused_after_{idx_ab}.jpg"
+                _extract_frame(versions[0]["path"], ts_ab, frames_dir / b_jpg)
+                _extract_frame(str(master_mp4), ts_ab, frames_dir / a_jpg)
+                if (frames_dir / b_jpg).exists() and (frames_dir / a_jpg).exists():
+                    ab_pairs.append({"timestamp_sec": round(ts_ab, 2), "before_img": b_jpg, "after_img": a_jpg})
+            fused_rep = {
+                "input_path": versions[0]["path"],
+                "output_path": str(master_mp4),
+                "vapoursynth_p40_script": str(vpy_path),
+                "preset_key": fused_preset_key,
+                "preset_name": f"{preset_meta['name']} (Fused Single-Pass GPU)",
+                "p40_chain": preset_meta["p40_vapoursynth_chain"],
+                "before": {
+                    "overall_score": round(b_data["quality"]["overall_score"], 1),
+                    "deinterlace_score": round(b_data["quality"]["deinterlace_score"], 1),
+                    "compression_score": round(b_data["quality"]["compression_score"], 1),
+                    "mean_comb_score": round(b_comb, 5),
+                    "mean_block_score": round(b_block, 5),
+                    "classification": b_data["deinterlace"]["classification"],
+                },
+                "after": {
+                    "overall_score": round(a_data["quality"]["overall_score"], 1),
+                    "deinterlace_score": round(a_data["quality"]["deinterlace_score"], 1),
+                    "compression_score": round(a_data["quality"]["compression_score"], 1),
+                    "mean_comb_score": round(a_comb, 5),
+                    "mean_block_score": round(a_block, 5),
+                    "classification": a_data["deinterlace"]["classification"],
+                },
+                "comb_reduction_pct": comb_red,
+                "block_reduction_pct": block_red,
+                "target_version": "lossless_master",
+                "ab_previews": ab_pairs,
+            }
+            db.save_artifact(group_id, "restoration_master", fused_rep, file_path=str(master_mp4))
+            db.save_artifact(group_id, "restoration", fused_rep, file_path=str(master_mp4))
+
+        # === STAGE 4b: Automated Face + Speech Lip-Sync Proof & Automatic Lossless Resync ===
+        emit("stage4_lipsync", "Running Face + Speech Lip-Sync Proof & auto-resync across cut boundaries...", 88.0)
         db.update_group_status(group_id, "VERIFYING_SYNC", "stage4_lipsync", 88.0)
-        r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Lip-Sync Proof across all cut & rescue-splice boundaries")
+        update_live_telemetry(
+            group_id,
+            stage="stage4_lipsync",
+            stage_label="Lip-Sync Proof (Face + Speech SyncNet v2)",
+            message=f"Verifying talking-face A/V sync on {master_mp4.name}...",
+            stage_progress_pct=0.0,
+            overall_progress_pct=88.0,
+            frames_processed=0,
+            total_frames=6,
+            fps=0.0,
+            elapsed_sec=0.0,
+            eta_sec=None,
+        )
+        r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Face + Speech Lip-Sync Proof & auto-resync across all cuts")
         lipsync_report = verify_lipsync(
             str(master_mp4),
             cut_boundaries_sec=cut_boundaries,
             threshold_ms=25.0,
             export_clips_dir=clips_dir,
         )
+        rec_shift = float(lipsync_report.get("recommended_audio_shift_ms") or 0.0)
+        if abs(rec_shift) >= 25.0:
+            tmp_sync = master_mp4.with_name(master_mp4.stem + "_resynced.mp4")
+            if apply_lipsync_correction(str(master_mp4), str(tmp_sync), rec_shift):
+                tmp_sync.replace(master_mp4)
+                lipsync_report = verify_lipsync(
+                    str(master_mp4),
+                    cut_boundaries_sec=cut_boundaries,
+                    threshold_ms=25.0,
+                    export_clips_dir=clips_dir,
+                )
+                lipsync_report["auto_resync_applied_ms"] = rec_shift
         db.save_artifact(group_id, "lipsync_proof", lipsync_report, file_path=str(master_mp4))
         db.finish_run(r5, "completed", {
             "overall_passed": lipsync_report["overall_passed"],
             "mean_offset_ms": lipsync_report["mean_offset_ms"],
             "max_abs_offset_ms": lipsync_report["max_abs_offset_ms"],
+            "auto_resync_applied_ms": lipsync_report.get("auto_resync_applied_ms", 0.0),
             "checkpoints": lipsync_report["checkpoint_count"],
         })
 
-        # Single-file mode: automatically run Stage 5 interlacing / compression artifact removal
-        # on the commercial-removed master whenever combing or heavy blocking is detected,
-        # and verify lip-sync on the final restored output!
-        if single_file_mode:
+        # Single-file mode: if heavy blocking (without already-fused deinterlace) still needs Stage 5,
+        # run Stage 5 and re-verify lip-sync.
+        if single_file_mode and not fused_gpu_deinterlace:
             deint_info = master_analysis.get("deinterlace", {})
             qual_info = master_analysis.get("quality", {})
             deint_cls = deint_info.get("classification", "clean_progressive")

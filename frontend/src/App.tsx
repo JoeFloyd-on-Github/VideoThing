@@ -47,6 +47,8 @@ export default function App() {
   const [group, setGroup] = useState<GroupState | null>(null);
   const [tab, setTab] = useState<TabKey>('overview');
   const [selectedDjId, setSelectedDjId] = useState<string>('');
+  const [nudgeOffsetSec, setNudgeOffsetSec] = useState<number>(0);
+  const [showNudgeClip, setShowNudgeClip] = useState<boolean>(false);
   const [wipePos, setWipePos] = useState<number>(50);
   const [compareMode, setCompareMode] = useState<'splice' | 'restore'>('splice');
   const [compareIdx, setCompareIdx] = useState<number>(0);
@@ -98,7 +100,10 @@ export default function App() {
     loadAll();
   }, []);
 
-  const isProcessing = !!group && ['SCANNING', 'AI_JUDGING', 'ALIGNED', 'ASSEMBLING', 'VERIFYING_SYNC', 'VERIFYING'].includes(group.status);
+  const isProcessing =
+    !!group &&
+    (['SCANNING', 'AI_JUDGING', 'ALIGNED', 'ASSEMBLING', 'VERIFYING_SYNC', 'VERIFYING'].includes(group.status) ||
+      Boolean(group.live_telemetry));
 
   const handleCancelGroup = async () => {
     if (!group) return;
@@ -238,7 +243,7 @@ export default function App() {
 
   const handleRunRestoration = async () => {
     if (!group) return;
-    setBusy('Running Stage 5 Restoration & measuring before/after combing/blocking...');
+    setBusy('Starting Stage 5 GPU Restoration...');
     setBannerMsg(null);
     try {
       const res = await fetch(`/api/groups/${group.group_id}/restore`, {
@@ -248,9 +253,7 @@ export default function App() {
       });
       if (!res.ok) throw new Error(await res.text());
       await loadAll(group.group_id);
-      setCompareMode('restore');
-      setCompareIdx(0);
-      setBannerMsg('Stage 5 restoration completed with quantitative before/after proof.');
+      setBannerMsg('Stage 5 GPU restoration started in background — live FPS/ETA and Stop Processing are active.');
     } finally {
       setBusy(null);
     }
@@ -444,7 +447,6 @@ export default function App() {
                 id="stop-group-btn"
                 className="btn btn-danger"
                 onClick={handleCancelGroup}
-                disabled={!!busy}
                 title="Immediately stop all active scan/AI/render processes for this group"
               >
                 <XCircle size={14} /> Stop Processing
@@ -1047,7 +1049,11 @@ export default function App() {
                         key={dj.id}
                         id={`dj-item-${dj.id}`}
                         className={`triage-item ${selectedDj?.id === dj.id ? 'selected' : ''}`}
-                        onClick={() => setSelectedDjId(dj.id)}
+                        onClick={() => {
+                          setSelectedDjId(dj.id);
+                          setNudgeOffsetSec(0);
+                          setShowNudgeClip(false);
+                        }}
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
                           <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
@@ -1089,62 +1095,178 @@ export default function App() {
 
                       <p style={{ marginTop: 12, color: 'var(--text-primary)', fontSize: 13 }}>{selectedDj.reasoning}</p>
 
-                      {/* Visual Frame Proof */}
-                      <div className="frame-pair">
-                        {selectedDj.thumbnail && (
-                          <div className="frame-card">
-                            <img src={`/api/media/${group.group_id}/frames/${selectedDj.thumbnail}`} alt={selectedDj.title} />
-                            <div className="frame-caption">
-                              <span>{selectedDj.base_label || selectedDj.version_label || 'Boundary Frame'}</span>
-                              <span className="mono">{fmtTime(selectedDj.timestamp_sec)}</span>
+                      {/* Interactive Live Post-Nudge Cut Point Inspector */}
+                      {(() => {
+                        const previewTs = Math.max(0, Number((selectedDj.timestamp_sec + nudgeOffsetSec).toFixed(2)));
+                        const vParam = selectedDj.version_id ? `&version_id=${encodeURIComponent(selectedDj.version_id)}` : '';
+                        const beforeTs = Math.max(0, Number((previewTs - 0.5).toFixed(2)));
+                        const afterTs = Number((previewTs + 0.5).toFixed(2));
+                        return (
+                          <div style={{ marginTop: 14 }}>
+                            <div
+                              style={{
+                                display: 'flex',
+                                flexWrap: 'wrap',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 8,
+                                padding: '10px 12px',
+                                background: 'var(--bg-elevated)',
+                                borderRadius: 8,
+                                border: '1px solid var(--border-subtle)',
+                                marginBottom: 12,
+                              }}
+                            >
+                              <div className="mono" style={{ fontSize: 12 }}>
+                                Preview Cut Point:{' '}
+                                <strong style={{ color: 'var(--accent-teal)' }}>{fmtTime(previewTs)}</strong>{' '}
+                                <span style={{ color: 'var(--text-secondary)' }}>
+                                  (nudge {nudgeOffsetSec >= 0 ? '+' : ''}
+                                  {nudgeOffsetSec.toFixed(2)}s)
+                                </span>
+                              </div>
+                              <div className="btn-row" style={{ gap: 4 }}>
+                                {[-5.0, -1.0, -0.5, -0.1, 0.1, 0.5, 1.0, 5.0].map((delta) => (
+                                  <button
+                                    key={delta}
+                                    className="btn btn-sm"
+                                    onClick={() => {
+                                      setNudgeOffsetSec((prev) => Number((prev + delta).toFixed(2)));
+                                      setShowNudgeClip(false);
+                                    }}
+                                  >
+                                    {delta > 0 ? `+${delta}s` : `${delta}s`}
+                                  </button>
+                                ))}
+                                <button
+                                  className="btn btn-sm"
+                                  onClick={() => {
+                                    setNudgeOffsetSec(0);
+                                    setShowNudgeClip(false);
+                                  }}
+                                >
+                                  Reset
+                                </button>
+                              </div>
                             </div>
-                          </div>
-                        )}
-                        {selectedDj.compare_thumbnail && (
-                          <div className="frame-card">
-                            <img
-                              src={`/api/media/${group.group_id}/frames/${selectedDj.compare_thumbnail}`}
-                              alt="Donor comparison frame"
-                            />
-                            <div className="frame-caption">
-                              <span style={{ color: 'var(--accent-teal)' }}>Clean Donor: {selectedDj.donor_label}</span>
-                              <span className="mono">Aligned</span>
-                            </div>
-                          </div>
-                        )}
-                      </div>
 
-                      <div className="btn-row" style={{ marginTop: 14 }}>
-                        <button
-                          id="dj-approve-btn"
-                          className="btn btn-success"
-                          onClick={() => handleResolveJudgment(selectedDj.id, 'approved', 0)}
-                          disabled={!!busy}
-                        >
-                          <CheckCircle2 size={14} /> Approve Decision
-                        </button>
-                        <button
-                          className="btn"
-                          onClick={() => handleResolveJudgment(selectedDj.id, 'nudged', -0.1)}
-                          disabled={!!busy}
-                        >
-                          Nudge -0.10s & Approve
-                        </button>
-                        <button
-                          className="btn"
-                          onClick={() => handleResolveJudgment(selectedDj.id, 'nudged', 0.1)}
-                          disabled={!!busy}
-                        >
-                          Nudge +0.10s & Approve
-                        </button>
-                        <button
-                          className="btn btn-danger"
-                          onClick={() => handleResolveJudgment(selectedDj.id, 'rejected', 0)}
-                          disabled={!!busy}
-                        >
-                          <XCircle size={14} /> Reject / Keep Original
-                        </button>
-                      </div>
+                            {/* Live 3-frame strip: Before Cut | Exact Nudged Cut | After Cut */}
+                            <div
+                              style={{
+                                display: 'grid',
+                                gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                                gap: 10,
+                              }}
+                            >
+                              <div className="frame-card">
+                                <img
+                                  src={`/api/groups/${group.group_id}/frame-at?ts=${beforeTs}${vParam}`}
+                                  alt="Before cut"
+                                />
+                                <div className="frame-caption">
+                                  <span>Before (-0.50s)</span>
+                                  <span className="mono">{fmtTime(beforeTs)}</span>
+                                </div>
+                              </div>
+                              <div className="frame-card" style={{ borderColor: 'var(--accent-teal)', borderWidth: 2 }}>
+                                <img
+                                  src={`/api/groups/${group.group_id}/frame-at?ts=${previewTs}${vParam}`}
+                                  alt="Exact nudged cut"
+                                />
+                                <div className="frame-caption">
+                                  <span style={{ color: 'var(--accent-teal)', fontWeight: 700 }}>EXACT CUT</span>
+                                  <span className="mono">{fmtTime(previewTs)}</span>
+                                </div>
+                              </div>
+                              <div className="frame-card">
+                                <img
+                                  src={`/api/groups/${group.group_id}/frame-at?ts=${afterTs}${vParam}`}
+                                  alt="After cut"
+                                />
+                                <div className="frame-caption">
+                                  <span>After (+0.50s)</span>
+                                  <span className="mono">{fmtTime(afterTs)}</span>
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Optional Donor comparison if this is a cross-version splice */}
+                            {selectedDj.compare_thumbnail && (
+                              <div className="frame-pair" style={{ marginTop: 10 }}>
+                                <div className="frame-card">
+                                  <img
+                                    src={`/api/media/${group.group_id}/frames/${selectedDj.compare_thumbnail}`}
+                                    alt="Donor comparison frame"
+                                  />
+                                  <div className="frame-caption">
+                                    <span style={{ color: 'var(--accent-teal)' }}>Clean Donor: {selectedDj.donor_label}</span>
+                                    <span className="mono">Aligned</span>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Playable 4-second live post-nudge transition video */}
+                            <div style={{ marginTop: 12 }}>
+                              {!showNudgeClip ? (
+                                <button
+                                  className="btn btn-sm"
+                                  onClick={() => setShowNudgeClip(true)}
+                                >
+                                  <Play size={13} /> Watch 4s Transition Video Around {fmtTime(previewTs)}
+                                </button>
+                              ) : (
+                                <div className="frame-card" style={{ padding: 8 }}>
+                                  <video
+                                    key={`${selectedDj.id}-${previewTs}`}
+                                    controls
+                                    autoPlay
+                                    style={{ width: '100%', maxHeight: 280, borderRadius: 6, background: '#000' }}
+                                    src={`/api/groups/${group.group_id}/nudge-clip?ts=${previewTs}${vParam}`}
+                                  />
+                                  <div className="frame-caption">
+                                    <span>4s Live Transition Preview (cut occurs at 2.0s mark)</span>
+                                    <span className="mono">{fmtTime(previewTs)}</span>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="btn-row" style={{ marginTop: 14 }}>
+                              <button
+                                id="dj-approve-btn"
+                                className="btn btn-success"
+                                onClick={() => {
+                                  handleResolveJudgment(
+                                    selectedDj.id,
+                                    Math.abs(nudgeOffsetSec) > 0.001 ? 'nudged' : 'approved',
+                                    nudgeOffsetSec
+                                  );
+                                  setNudgeOffsetSec(0);
+                                  setShowNudgeClip(false);
+                                }}
+                                disabled={!!busy}
+                              >
+                                <CheckCircle2 size={14} />{' '}
+                                {Math.abs(nudgeOffsetSec) > 0.001
+                                  ? `Apply Cut at ${fmtTime(previewTs)} (${nudgeOffsetSec > 0 ? '+' : ''}${nudgeOffsetSec.toFixed(2)}s)`
+                                  : 'Approve Cut Point'}
+                              </button>
+                              <button
+                                className="btn btn-danger"
+                                onClick={() => {
+                                  handleResolveJudgment(selectedDj.id, 'rejected', 0);
+                                  setNudgeOffsetSec(0);
+                                  setShowNudgeClip(false);
+                                }}
+                                disabled={!!busy}
+                              >
+                                <XCircle size={14} /> Reject / Keep Original
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>
