@@ -4,6 +4,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
@@ -45,15 +46,20 @@ double ts_to_sec(int64_t ts, AVRational tb) {
     return (double)ts * av_q2d(tb);
 }
 
-// Extract 1 keyframe luma plane near `target_sec`
-bool grab_luma_at(
+enum AVPixelFormat select_cuda_pix_fmt(AVCodecContext* /*ctx*/, const enum AVPixelFormat* pix_fmts) {
+    for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
+        if (*p == AV_PIX_FMT_CUDA) return *p;
+    }
+    return pix_fmts[0];
+}
+
+// Stage 1 decoded keyframe Y-plane near `target_sec` directly into GPU VRAM (zero host copy when NVDEC active!)
+bool stage_luma_at(
     AVFormatContext* fmt,
     AVCodecContext* dec,
     int vst_idx,
     double target_sec,
-    int& out_w,
-    int& out_h,
-    std::vector<uint8_t>& out_y
+    CudaCommercialEngine& engine
 ) {
     AVStream* st = fmt->streams[vst_idx];
     int64_t seek_ts = (int64_t)(target_sec / av_q2d(st->time_base));
@@ -69,13 +75,8 @@ bool grab_luma_at(
             tries++;
             if (avcodec_send_packet(dec, pkt) == 0) {
                 while (avcodec_receive_frame(dec, fr) == 0) {
-                    out_w = fr->width;
-                    out_h = fr->height;
-                    out_y.resize((size_t)out_w * (size_t)out_h);
-                    for (int y = 0; y < out_h; ++y) {
-                        std::memcpy(out_y.data() + (size_t)y * out_w, fr->data[0] + y * fr->linesize[0], out_w);
-                    }
-                    got = true;
+                    bool is_gpu = (fr->format == AV_PIX_FMT_CUDA);
+                    got = engine.stage_y_plane(fr->data[0], fr->linesize[0], fr->width, fr->height, target_sec, is_gpu);
                     break;
                 }
             }
@@ -119,10 +120,11 @@ double snap_boundary_exact(
     AVPacket* pkt = av_packet_alloc();
     AVFrame* fr = av_frame_alloc();
 
-    std::vector<std::vector<uint8_t>> owned_y;
-    std::vector<double> pts_list;
-    int w = 0, h = 0;
+    std::vector<CommVideoSample> samples;
+    engine.clear_staged();
+    engine.reset_temporal_state();
     double last_kept_pts = -1.0;
+    size_t kept_count = 0;
     size_t max_frames = std::max<size_t>(96, (size_t)((2.0 * window_sec) / std::max(0.02, sample_step_sec)) + 16);
 
     while (av_read_frame(fmt, pkt) >= 0) {
@@ -137,18 +139,17 @@ double snap_boundary_exact(
                         goto done_decode;
                     }
                     if (t >= s0 && (last_kept_pts < 0.0 || t - last_kept_pts >= sample_step_sec)) {
-                        w = fr->width;
-                        h = fr->height;
-                        std::vector<uint8_t> buf((size_t)w * (size_t)h);
-                        for (int y = 0; y < h; ++y) {
-                            std::memcpy(buf.data() + (size_t)y * w, fr->data[0] + y * fr->linesize[0], w);
-                        }
-                        owned_y.push_back(std::move(buf));
-                        pts_list.push_back(t);
-                        last_kept_pts = t;
-                        if (owned_y.size() >= max_frames) {
-                            av_packet_unref(pkt);
-                            goto done_decode;
+                        bool is_gpu = (fr->format == AV_PIX_FMT_CUDA);
+                        if (engine.stage_y_plane(fr->data[0], fr->linesize[0], fr->width, fr->height, t, is_gpu)) {
+                            last_kept_pts = t;
+                            kept_count++;
+                            if (engine.staged_count() >= 64) {
+                                engine.flush_video_batch(samples);
+                            }
+                            if (kept_count >= max_frames) {
+                                av_packet_unref(pkt);
+                                goto done_decode;
+                            }
                         }
                     }
                 }
@@ -161,23 +162,11 @@ done_decode:
     dec->skip_frame = old_disc;
     av_frame_free(&fr);
     av_packet_free(&pkt);
-
-    if (owned_y.size() < 4 || w <= 0 || h <= 0) return est_sec;
-
-    std::vector<CommVideoSample> samples;
-    std::vector<uint8_t> prev_th;
-    std::vector<float> prev_hi;
-    for (size_t i = 0; i < owned_y.size(); i += 64) {
-        size_t cnt = std::min<size_t>(64, owned_y.size() - i);
-        std::vector<const uint8_t*> ptrs(cnt);
-        std::vector<int> strides(cnt, w);
-        std::vector<double> psub(cnt);
-        for (size_t j = 0; j < cnt; ++j) {
-            ptrs[j] = owned_y[i + j].data();
-            psub[j] = pts_list[i + j];
-        }
-        engine.process_video_batch(ptrs, strides, psub, w, h, samples, prev_th, prev_hi);
+    if (engine.staged_count() > 0) {
+        engine.flush_video_batch(samples);
     }
+
+    if (samples.size() < 4) return est_sec;
 
     auto audio_sil_near = [&](double t) -> float {
         int b = (int)std::round(t * 10.0);
@@ -531,17 +520,29 @@ CommDetectResult run_commercial_signal_detection(
     CommDetectResult result;
     result.video_path = video_path;
 
+    // Initialize FFmpeg NVDEC CUDA device context FIRST with primary_ctx=1 so FFmpeg NVDEC and
+    // CUDA Runtime (CudaCommercialEngine) share the exact same primary CUDA context with zero conflict!
+    AVBufferRef* hw_device_ctx = nullptr;
+    AVDictionary* hw_opts = nullptr;
+    av_dict_set(&hw_opts, "primary_ctx", "1", 0);
+    std::string dev_str = std::to_string(cuda_device);
+    bool nvdec_active = (av_hwdevice_ctx_create(&hw_device_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), hw_opts, 0) == 0);
+    av_dict_free(&hw_opts);
+
     CudaCommercialEngine engine(cuda_device);
     if (!engine.is_ready()) {
+        if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
         throw std::runtime_error("CUDA Commercial Engine failed to initialize on GPU");
     }
 
     AVFormatContext* fmt = nullptr;
     if (avformat_open_input(&fmt, video_path.c_str(), nullptr, nullptr) < 0) {
+        if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
         throw std::runtime_error("Failed to open video: " + video_path);
     }
     if (avformat_find_stream_info(fmt, nullptr) < 0) {
         avformat_close_input(&fmt);
+        if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
         throw std::runtime_error("Failed to probe stream info: " + video_path);
     }
 
@@ -549,6 +550,7 @@ CommDetectResult run_commercial_signal_detection(
     int ast_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
     if (vst_idx < 0) {
         avformat_close_input(&fmt);
+        if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
         throw std::runtime_error("No video stream found");
     }
 
@@ -563,40 +565,43 @@ CommDetectResult run_commercial_signal_detection(
     const AVCodec* vcodec = avcodec_find_decoder(vst->codecpar->codec_id);
     AVCodecContext* vdec = avcodec_alloc_context3(vcodec);
     avcodec_parameters_to_context(vdec, vst->codecpar);
-    vdec->thread_count = 8;
+
+    if (nvdec_active && hw_device_ctx) {
+        vdec->hw_device_ctx = av_buffer_ref(hw_device_ctx);
+        vdec->get_format = select_cuda_pix_fmt;
+        result.compute_backend = "nvdec_zerocopy_cuda_sm61_fp32";
+    } else {
+        vdec->thread_count = 8;
+    }
+
     if (avcodec_open2(vdec, vcodec, nullptr) < 0) {
+        if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
         avcodec_free_context(&vdec);
         avformat_close_input(&fmt);
         throw std::runtime_error("Failed to open video decoder");
     }
 
-    // === PASS A: Learn 4-corner persistent network BUG Sobel templates on GPU (~1.5s) ===
+    // === PASS A: Learn 4-corner persistent network BUG Sobel templates directly in GPU VRAM ===
     int n_learn = std::min(60, std::max(12, (int)(duration_sec / 60.0)));
-    std::vector<std::vector<uint8_t>> learn_frames;
-    learn_frames.reserve(n_learn);
-    int lw = 0, lh = 0;
+    engine.clear_staged();
     for (int i = 0; i < n_learn; ++i) {
         double frac = 0.05 + 0.90 * ((double)i / (double)std::max(1, n_learn - 1));
-        std::vector<uint8_t> ybuf;
-        int w = 0, h = 0;
-        if (grab_luma_at(fmt, vdec, vst_idx, duration_sec * frac, w, h, ybuf)) {
-            if (lw == 0) { lw = w; lh = h; }
-            if (w == lw && h == lh) learn_frames.push_back(std::move(ybuf));
-        }
+        stage_luma_at(fmt, vdec, vst_idx, duration_sec * frac, engine);
     }
-    if (!learn_frames.empty()) {
-        engine.learn_bug_templates(learn_frames, lw, lh);
+    if (engine.staged_count() > 0) {
+        engine.learn_bug_templates_from_staged();
     }
     int dom_corner = engine.dominant_bug_corner();
     result.dominant_bug_corner = dom_corner;
     result.dominant_bug_name = (dom_corner >= 0) ? kCornerNames[dom_corner] : "none";
     result.bug_template_strength = engine.bug_template_strength();
 
-    // === PASS B: Single sequential packet walk: keyframe-only video -> GPU + 4kHz audio -> GPU ===
+    // === PASS B: Single sequential packet walk: NVDEC keyframe-only video (VRAM->VRAM) + 4kHz audio -> GPU ===
     av_seek_frame(fmt, -1, 0, AVSEEK_FLAG_BACKWARD);
     avcodec_flush_buffers(vdec);
     // Decode ONLY keyframes (~2.5s spacing = 15-30x faster than full decode!)
     vdec->skip_frame = AVDISCARD_NONKEY;
+    (void)nvdec_active;
 
     AVCodecContext* adec = nullptr;
     SwrContext* swr = nullptr;
@@ -618,24 +623,11 @@ CommDetectResult run_commercial_signal_detection(
     }
 
     std::vector<CommVideoSample> video_samples;
-    std::vector<uint8_t> prev_thumb;
-    std::vector<float> prev_hist;
-    std::vector<std::vector<uint8_t>> batch_y;
-    std::vector<double> batch_pts;
-    int bw = 0, bh = 0;
+    engine.clear_staged();
+    engine.reset_temporal_state();
 
     std::vector<float> pcm_4khz;
     pcm_4khz.reserve((size_t)(duration_sec * 4000.0) + 8192);
-
-    auto flush_vbatch = [&]() {
-        if (batch_y.empty() || bw <= 0 || bh <= 0) return;
-        std::vector<const uint8_t*> ptrs(batch_y.size());
-        std::vector<int> strides(batch_y.size(), bw);
-        for (size_t i = 0; i < batch_y.size(); ++i) ptrs[i] = batch_y[i].data();
-        engine.process_video_batch(ptrs, strides, batch_pts, bw, bh, video_samples, prev_thumb, prev_hist);
-        batch_y.clear();
-        batch_pts.clear();
-    };
 
     AVPacket* pkt = av_packet_alloc();
     AVFrame* fr = av_frame_alloc();
@@ -647,15 +639,12 @@ CommDetectResult run_commercial_signal_detection(
                 while (avcodec_receive_frame(vdec, fr) == 0) {
                     int64_t bts = (fr->best_effort_timestamp != AV_NOPTS_VALUE) ? fr->best_effort_timestamp : fr->pts;
                     double t = ts_to_sec(bts, vst->time_base);
-                    bw = fr->width;
-                    bh = fr->height;
-                    std::vector<uint8_t> ybuf((size_t)bw * (size_t)bh);
-                    for (int y = 0; y < bh; ++y) {
-                        std::memcpy(ybuf.data() + (size_t)y * bw, fr->data[0] + y * fr->linesize[0], bw);
+                    bool is_gpu = (fr->format == AV_PIX_FMT_CUDA);
+                    if (engine.stage_y_plane(fr->data[0], fr->linesize[0], fr->width, fr->height, t, is_gpu)) {
+                        if (engine.staged_count() >= 64) {
+                            engine.flush_video_batch(video_samples);
+                        }
                     }
-                    batch_y.push_back(std::move(ybuf));
-                    batch_pts.push_back(t);
-                    if (batch_y.size() >= 64) flush_vbatch();
                 }
             }
         } else if (ast_idx >= 0 && pkt->stream_index == ast_idx && adec && swr) {
@@ -671,7 +660,9 @@ CommDetectResult run_commercial_signal_detection(
         }
         av_packet_unref(pkt);
     }
-    flush_vbatch();
+    if (engine.staged_count() > 0) {
+        engine.flush_video_batch(video_samples);
+    }
     av_frame_free(&fr);
     av_packet_free(&pkt);
 
@@ -779,8 +770,6 @@ CommDetectResult run_commercial_signal_detection(
         s_bug[t] = (has_strong_bug && med_bug > 1e-3f) ? std::min(1.5f, (acc / cnt) / med_bug) : 0.0f;
     }
 
-    // Per-second interior commercial evidence R_int[t] (time-reversal invariant by construction)
-    std::vector<float> R_int(T, 0.0f);
     auto mean_win = [&](const std::vector<float>& arr, int a, int b) -> float {
         a = std::max(0, a); b = std::min(T, b);
         if (a >= b) return 0.0f;
@@ -788,98 +777,18 @@ CommDetectResult run_commercial_signal_detection(
         for (int i = a; i < b; ++i) s += arr[i];
         return s / (float)(b - a);
     };
-    auto max_win = [&](const std::vector<float>& arr, int a, int b) -> float {
-        a = std::max(0, a); b = std::min(T, b);
-        float m = 0.0f;
-        for (int i = a; i < b; ++i) m = std::max(m, arr[i]);
-        return m;
-    };
 
-    for (int t = 0; t < T; ++t) {
-        float r = 0.0f;
-        if (has_strong_bug) {
-            float b_norm = s_bug[t];
-            if (b_norm < 0.45f) r += 1.15f * (1.0f - b_norm / 0.45f);
-            else if (b_norm > 0.65f) r -= 1.35f * std::min(1.0f, (b_norm - 0.65f) / 0.35f);
-        }
-        float loud_delta = std::clamp((g_rms[t] - med_rms) / 6.0f, -1.0f, 1.5f);
-        float comp_delta = std::clamp((med_crest - g_crest[t]) / 4.0f, -1.0f, 1.5f);
-        float cut_delta = std::clamp((g_cut[t] - med_cut) / std::max(0.08f, med_cut), -0.5f, 1.5f);
-        float w_aux = has_strong_bug ? 0.22f : 0.75f;
-        r += w_aux * (0.45f * loud_delta + 0.35f * comp_delta + 0.35f * cut_delta);
-        if (!has_strong_bug) r -= 0.18f;
-        R_int[t] = r;
-    }
-
-    // === BIDIRECTIONAL TIME-SYMMETRIC BOUNDARY ENTRY SCORER ===
-    // Evaluates the exact same Show -> Commercial transition function in:
-    //   1) Forward time (0 -> T)  => S_start[t] (Commercial START)
-    //   2) Reverse time (T -> 0)  => S_end[t]   (Commercial END = time-reversed START!)
-    auto compute_directional_entry_scores = [&](
-        const std::vector<float>& v_bug,
-        const std::vector<float>& v_blk,
-        const std::vector<float>& v_sil,
-        const std::vector<float>& v_deep_sil,
-        const std::vector<float>& v_rms,
-        const std::vector<float>& v_crest,
-        const std::vector<float>& v_cut,
-        const std::vector<float>& v_flux,
-        const std::vector<float>& v_lbox
-    ) -> std::vector<float> {
-        std::vector<float> out(T, 0.0f);
-        for (int t = 0; t < T; ++t) {
-            float sil_near = max_win(v_sil, t - 2, t + 3);
-            float dark_near = max_win(v_blk, t - 2, t + 3);
-            float deep_gate = max_win(v_deep_sil, t - 2, t + 3);
-            float bug_before = mean_win(v_bug, t - 12, t - 1);
-            float bug_after = mean_win(v_bug, t + 1, t + 12);
-            float rms_before = mean_win(v_rms, t - 12, t - 1);
-            float rms_after = mean_win(v_rms, t + 1, t + 12);
-            float crest_before = mean_win(v_crest, t - 12, t - 1);
-            float crest_after = mean_win(v_crest, t + 1, t + 12);
-            float cut_before = mean_win(v_cut, t - 12, t - 1);
-            float cut_after = mean_win(v_cut, t + 1, t + 12);
-
-            float bug_drop = has_strong_bug ? std::max(0.0f, bug_before - bug_after) : 0.0f;
-            float lbox_jump = std::abs(mean_win(v_lbox, t - 6, t) - mean_win(v_lbox, t, t + 6));
-            float rms_jump = std::max(0.0f, (rms_after - rms_before) / 5.0f);
-            float crest_drop = std::max(0.0f, (crest_before - crest_after) / 4.0f);
-            float cut_jump = std::max(0.0f, cut_after - cut_before);
-            float flux_near = max_win(v_flux, t - 1, t + 2);
-
-            // Adaptive brightness dip ONLY scores strongly when corroborated by independent non-brightness cues
-            float other_evidence = std::clamp(sil_near + deep_gate + bug_drop + 0.5f * rms_jump + 0.5f * cut_jump + 0.4f * flux_near, 0.0f, 1.0f);
-            float dark_confirmed = dark_near * other_evidence;
-
-            out[t] = 14.5f * bug_drop
-                   + 3.5f * sil_near
-                   + 3.5f * dark_confirmed
-                   + 3.5f * deep_gate
-                   + 2.6f * rms_jump
-                   + 1.8f * crest_drop
-                   + 2.2f * cut_jump
-                   + 2.0f * flux_near
-                   + 3.0f * lbox_jump;
-        }
-        return out;
-    };
-
-    auto rev_copy = [](const std::vector<float>& v) {
-        std::vector<float> r(v.rbegin(), v.rend());
-        return r;
-    };
-
-    // 1. Forward pass (0 -> T): Commercial START scores
-    std::vector<float> S_start = compute_directional_entry_scores(
-        s_bug, g_blk, g_sil, g_deep_sil, g_rms, g_crest, g_cut, g_flux, g_lbox
+    // === GPU BIDIRECTIONAL TIME-SYMMETRIC TIMELINE SCORING ===
+    // Computes interior commercial evidence R_int[t], Forward START S_start[t] (0->T),
+    // and exact Time-Reversed END S_end[t] (T->0) in parallel on Tesla P40!
+    std::vector<float> R_int(T, 0.0f);
+    std::vector<float> S_start(T, 0.0f);
+    std::vector<float> S_end(T, 0.0f);
+    engine.compute_bidirectional_timeline_gpu(
+        T, has_strong_bug, med_rms, med_crest, med_cut,
+        s_bug, g_blk, g_sil, g_deep_sil, g_rms, g_crest, g_cut, g_flux, g_lbox,
+        R_int, S_start, S_end
     );
-
-    // 2. Reverse pass (T -> 0): Commercial END scores via exact time-reversal
-    std::vector<float> S_end_rev = compute_directional_entry_scores(
-        rev_copy(s_bug), rev_copy(g_blk), rev_copy(g_sil), rev_copy(g_deep_sil),
-        rev_copy(g_rms), rev_copy(g_crest), rev_copy(g_cut), rev_copy(g_flux), rev_copy(g_lbox)
-    );
-    std::vector<float> S_end(S_end_rev.rbegin(), S_end_rev.rend());
 
     // Prefix sum of R_int for O(1) interval interior scoring
     std::vector<double> pref_R(T + 1, 0.0);
@@ -1106,6 +1015,7 @@ CommDetectResult run_commercial_signal_detection(
     if (swr) swr_free(&swr);
     if (adec) avcodec_free_context(&adec);
     avcodec_free_context(&vdec);
+    if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
     avformat_close_input(&fmt);
 
     auto t_end = std::chrono::steady_clock::now();

@@ -78,30 +78,54 @@ public:
     int dominant_bug_corner() const { return dominant_corner_; }
     double bug_template_strength() const { return bug_strength_; }
 
-    // Pass A: Learn 4-corner Sobel edge persistence templates from spread-out luma frames
-    bool learn_bug_templates(
-        const std::vector<std::vector<uint8_t>>& luma_frames,
-        int width,
-        int height
-    );
-
-    // Pass B (Video): Extract black, luma, letterbox, 4-corner BUG NCC, and 64x36 thumb on GPU
-    bool process_video_batch(
-        const std::vector<const uint8_t*>& luma_ptrs,
-        const std::vector<int>& strides,
-        const std::vector<double>& pts_secs,
+    // Zero-copy GPU staging API: accepts NVDEC device pointers (VRAM->VRAM copy, zero PCIe traffic!)
+    // or host pointers (fallback for non-NVDEC codecs).
+    void reset_temporal_state();
+    void clear_staged();
+    bool stage_y_plane(
+        const uint8_t* y_ptr,
+        int stride,
         int width,
         int height,
-        std::vector<CommVideoSample>& out_samples,
-        std::vector<uint8_t>& prev_thumb_64x36,
-        std::vector<float>& prev_hist_16
+        double pts_sec,
+        bool is_device_ptr
     );
+    int staged_count() const { return (int)staged_pts_.size(); }
 
-    // Pass B (Audio): Extract 10 Hz loudness, crest compression, high-band ratio, and flux on GPU
+    // Pass A: Learn 4-corner Sobel edge persistence templates directly from GPU-staged frames (zero host copy!)
+    bool learn_bug_templates_from_staged();
+
+    // Pass B/D/E (Video): Run global metrics + 4-corner BUG NCC + GPU temporal diffs (scene_diff, hist_diff,
+    // top_left_static) entirely in VRAM; copies only 11 scalar floats/frame back to host!
+    bool flush_video_batch(std::vector<CommVideoSample>& out_samples);
+
+    // Pass B (Audio): Extract 10 Hz loudness, crest compression, high-band ratio, silence & deep-silence on GPU
     bool process_audio_bins(
         const std::vector<float>& pcm_4khz,
         int sample_rate,
         std::vector<CommAudioBin>& out_bins
+    );
+
+    // Pass C (GPU Bidirectional Timeline Scoring): Computes R_int, Forward S_start (0->T), and
+    // Time-Reversed S_end (T->0) in parallel on GPU!
+    bool compute_bidirectional_timeline_gpu(
+        int T,
+        bool has_strong_bug,
+        float med_rms,
+        float med_crest,
+        float med_cut,
+        const std::vector<float>& s_bug,
+        const std::vector<float>& g_blk,
+        const std::vector<float>& g_sil,
+        const std::vector<float>& g_deep_sil,
+        const std::vector<float>& g_rms,
+        const std::vector<float>& g_crest,
+        const std::vector<float>& g_cut,
+        const std::vector<float>& g_flux,
+        const std::vector<float>& g_lbox,
+        std::vector<float>& out_R_int,
+        std::vector<float>& out_S_start,
+        std::vector<float>& out_S_end
     );
 
 private:
@@ -109,15 +133,21 @@ private:
     bool ready_ = false;
     int dominant_corner_ = -1;
     double bug_strength_ = 0.0;
+    int staged_w_ = 0;
+    int staged_h_ = 0;
+    std::vector<double> staged_pts_;
+    bool has_prev_temporal_ = false;
 
     // Persistent GPU VRAM allocations (zero per-batch cudaMalloc churn)
     uint8_t* d_batch_y_ = nullptr;
     size_t d_batch_y_cap_ = 0;
     float* d_bug_templates_ = nullptr; // 4 * (128 * 96) FP32 normalized Sobel edge templates
     float* d_bug_norms_ = nullptr;     // 4 FP32 template L2 norms
-    float* d_out_metrics_ = nullptr;   // batch * 8 FP32 metrics
-    uint8_t* d_out_thumbs_ = nullptr;  // batch * (64 * 36) uint8 thumbs
-    float* d_out_hists_ = nullptr;     // batch * 16 FP32 luma histograms
+    float* d_out_metrics_ = nullptr;   // batch * 11 FP32 metrics (0..7 + 8=scene_diff, 9=hist_diff, 10=tl_static)
+    uint8_t* d_out_thumbs_ = nullptr;  // batch * (64 * 36) uint8 thumbs (stays in VRAM!)
+    float* d_out_hists_ = nullptr;     // batch * 16 FP32 luma histograms (stays in VRAM!)
+    uint8_t* d_prev_thumb_ = nullptr;  // 1 * (64 * 36) uint8 persistent previous frame thumb in VRAM
+    float* d_prev_hist_ = nullptr;     // 1 * 16 FP32 persistent previous frame hist in VRAM
     float* d_audio_pcm_ = nullptr;
     size_t d_audio_pcm_cap_ = 0;
     float* d_audio_bins_ = nullptr;

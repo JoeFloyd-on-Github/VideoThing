@@ -17,6 +17,7 @@ constexpr int kThumbW = 64;
 constexpr int kThumbH = 36;
 constexpr int kThumbPixels = kThumbW * kThumbH;
 constexpr int kMaxBatch = 64;
+constexpr int kMetricStride = 11; // 0=blk, 1=luma, 2=lbox, 3..6=bug_corr[4], 7=tl_edge, 8=scene_diff, 9=hist_diff, 10=tl_static
 
 // Compute Sobel gradient magnitude in a 128x96 corner ROI (20% width x 16% height of frame)
 __device__ __forceinline__ float corner_sobel_mag(
@@ -190,9 +191,9 @@ __global__ void extract_video_global_kernel(
         float mid_pts = (float)max(1, total_pts - (int)bar_pts);
         float bar_black_frac = s_bar[0] / bar_pts;
         float mid_lit_frac = s_mid[0] / mid_pts;
-        metrics_out[f * 8 + 0] = s_black[0] * inv_n;
-        metrics_out[f * 8 + 1] = s_luma[0] * inv_n;
-        metrics_out[f * 8 + 2] = (bar_black_frac > 0.85f && mid_lit_frac > 0.25f) ? bar_black_frac : 0.0f;
+        metrics_out[f * kMetricStride + 0] = s_black[0] * inv_n;
+        metrics_out[f * kMetricStride + 1] = s_luma[0] * inv_n;
+        metrics_out[f * kMetricStride + 2] = (bar_black_frac > 0.85f && mid_lit_frac > 0.25f) ? bar_black_frac : 0.0f;
     }
 
     if (threadIdx.x < 16) {
@@ -237,7 +238,7 @@ __global__ void extract_bug_ncc_kernel(
     float loc_tl_hi = 0.0f;
 
     if (t_norm < 1e-3f && corner != 0) {
-        if (threadIdx.x == 0) metrics_out[f * 8 + 3 + corner] = 0.0f;
+        if (threadIdx.x == 0) metrics_out[f * kMetricStride + 3 + corner] = 0.0f;
         return;
     }
 
@@ -274,13 +275,172 @@ __global__ void extract_bug_ncc_kernel(
             float denom = sqrtf(s_en[0]) * t_norm + 1e-6f;
             float ncc = s_dot[0] / denom;
             float mag_ratio = fminf(1.0f, sqrtf(s_en[0]) / (t_norm * 0.65f + 1e-6f));
-            metrics_out[f * 8 + 3 + corner] = fmaxf(0.0f, fminf(1.0f, ncc * mag_ratio));
+            metrics_out[f * kMetricStride + 3 + corner] = fmaxf(0.0f, fminf(1.0f, ncc * mag_ratio));
         } else {
-            metrics_out[f * 8 + 3 + corner] = 0.0f;
+            metrics_out[f * kMetricStride + 3 + corner] = 0.0f;
         }
         if (corner == 0) {
-            metrics_out[f * 8 + 7] = s_tl_hi[0] / (float)kCornerPixels;
+            metrics_out[f * kMetricStride + 7] = s_tl_hi[0] / (float)kCornerPixels;
         }
+    }
+}
+
+// Kernel 4b: GPU Temporal Diffs (scene_diff, hist_diff, top_left_static) entirely in VRAM — zero D2H thumbnail copies!
+__global__ void compute_temporal_diffs_kernel(
+    const uint8_t* __restrict__ thumbs,     // [n_frames, kThumbPixels]
+    const float* __restrict__ hists,        // [n_frames, 16]
+    const uint8_t* __restrict__ prev_thumb, // [kThumbPixels]
+    const float* __restrict__ prev_hist,    // [16]
+    int n_frames,
+    int has_prev,
+    float* __restrict__ metrics_out         // [n_frames, kMetricStride], writes slots 8, 9, 10
+) {
+    int f = blockIdx.x;
+    if (f >= n_frames) return;
+
+    if (f == 0 && !has_prev) {
+        if (threadIdx.x == 0) {
+            metrics_out[f * kMetricStride + 8] = 0.0f;
+            metrics_out[f * kMetricStride + 9] = 0.0f;
+            metrics_out[f * kMetricStride + 10] = 0.0f;
+        }
+        return;
+    }
+
+    const uint8_t* cur_th = thumbs + f * kThumbPixels;
+    const uint8_t* pre_th = (f == 0) ? prev_thumb : (thumbs + (f - 1) * kThumbPixels);
+    const float* cur_hi = hists + f * 16;
+    const float* pre_hi = (f == 0) ? prev_hist : (hists + (f - 1) * 16);
+
+    __shared__ float s_l1[256];
+    __shared__ float s_tl_l1[256];
+    __shared__ float s_hl1[16];
+
+    float loc_l1 = 0.0f;
+    float loc_tl = 0.0f;
+    for (int p = threadIdx.x; p < kThumbPixels; p += blockDim.x) {
+        float d = fabsf((float)cur_th[p] - (float)pre_th[p]);
+        loc_l1 += d;
+        int tx = p % kThumbW;
+        int ty = p / kThumbW;
+        if (tx < 13 && ty < 7) loc_tl += d;
+    }
+    s_l1[threadIdx.x] = loc_l1;
+    s_tl_l1[threadIdx.x] = loc_tl;
+    if (threadIdx.x < 16) {
+        s_hl1[threadIdx.x] = fabsf(cur_hi[threadIdx.x] - pre_hi[threadIdx.x]);
+    }
+    __syncthreads();
+
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            s_l1[threadIdx.x] += s_l1[threadIdx.x + s];
+            s_tl_l1[threadIdx.x] += s_tl_l1[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        float hsum = 0.0f;
+        for (int b = 0; b < 16; ++b) hsum += s_hl1[b];
+        float main_mean = s_l1[0] / (float)kThumbPixels;
+        float tl_mean = s_tl_l1[0] / 91.0f; // 13 * 7
+        metrics_out[f * kMetricStride + 8] = s_l1[0] / (255.0f * (float)kThumbPixels);
+        metrics_out[f * kMetricStride + 9] = hsum * 0.5f;
+        metrics_out[f * kMetricStride + 10] = (main_mean > 4.0f)
+            ? fmaxf(0.0f, fminf(1.0f, 1.0f - tl_mean / fmaxf(8.0f, main_mean)))
+            : 0.0f;
+    }
+}
+
+// Kernel 6: GPU Bidirectional Time-Symmetric 1s Timeline Scorer (R_int, Forward S_start, Time-Reversed S_end)
+__global__ void bidirectional_timeline_kernel(
+    int T,
+    int has_strong_bug,
+    float med_rms,
+    float med_crest,
+    float med_cut,
+    const float* __restrict__ s_bug,
+    const float* __restrict__ g_blk,
+    const float* __restrict__ g_sil,
+    const float* __restrict__ g_deep_sil,
+    const float* __restrict__ g_rms,
+    const float* __restrict__ g_crest,
+    const float* __restrict__ g_cut,
+    const float* __restrict__ g_flux,
+    const float* __restrict__ g_lbox,
+    float* __restrict__ out_R_int,
+    float* __restrict__ out_S_start,
+    float* __restrict__ out_S_end
+) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T) return;
+
+    // 1. Interior commercial score R_int[t] (time-reversal invariant)
+    float r = 0.0f;
+    if (has_strong_bug) {
+        float b_norm = s_bug[t];
+        if (b_norm < 0.45f) r += 1.15f * (1.0f - b_norm / 0.45f);
+        else if (b_norm > 0.65f) r -= 1.35f * fminf(1.0f, (b_norm - 0.65f) / 0.35f);
+    }
+    float loud_delta = fmaxf(-1.0f, fminf(1.5f, (g_rms[t] - med_rms) / 6.0f));
+    float comp_delta = fmaxf(-1.0f, fminf(1.5f, (med_crest - g_crest[t]) / 4.0f));
+    float cut_delta = fmaxf(-0.5f, fminf(1.5f, (g_cut[t] - med_cut) / fmaxf(0.08f, med_cut)));
+    float w_aux = has_strong_bug ? 0.22f : 0.75f;
+    r += w_aux * (0.45f * loud_delta + 0.35f * comp_delta + 0.35f * cut_delta);
+    if (!has_strong_bug) r -= 0.18f;
+    out_R_int[t] = r;
+
+    auto mean_w = [&](const float* arr, int a, int b) -> float {
+        a = max(0, a); b = min(T, b);
+        if (a >= b) return 0.0f;
+        float s = 0.0f;
+        for (int i = a; i < b; ++i) s += arr[i];
+        return s / (float)(b - a);
+    };
+    auto max_w = [&](const float* arr, int a, int b) -> float {
+        a = max(0, a); b = min(T, b);
+        float m = 0.0f;
+        for (int i = a; i < b; ++i) m = fmaxf(m, arr[i]);
+        return m;
+    };
+
+    float sil_near = max_w(g_sil, t - 2, t + 3);
+    float dark_near = max_w(g_blk, t - 2, t + 3);
+    float deep_gate = max_w(g_deep_sil, t - 2, t + 3);
+    float flux_near = max_w(g_flux, t - 1, t + 2);
+    float lbox_jump = fabsf(mean_w(g_lbox, t - 6, t) - mean_w(g_lbox, t, t + 6));
+
+    float bug_pre = mean_w(s_bug, t - 12, t - 1);
+    float bug_post = mean_w(s_bug, t + 1, t + 12);
+    float rms_pre = mean_w(g_rms, t - 12, t - 1);
+    float rms_post = mean_w(g_rms, t + 1, t + 12);
+    float cr_pre = mean_w(g_crest, t - 12, t - 1);
+    float cr_post = mean_w(g_crest, t + 1, t + 12);
+    float cut_pre = mean_w(g_cut, t - 12, t - 1);
+    float cut_post = mean_w(g_cut, t + 1, t + 12);
+
+    // 2. Forward pass (0 -> T): Show -> Commercial START score
+    {
+        float bug_drop = has_strong_bug ? fmaxf(0.0f, bug_pre - bug_post) : 0.0f;
+        float rms_jump = fmaxf(0.0f, (rms_post - rms_pre) / 5.0f);
+        float cr_drop = fmaxf(0.0f, (cr_pre - cr_post) / 4.0f);
+        float cut_jump = fmaxf(0.0f, cut_post - cut_pre);
+        float other_ev = fmaxf(0.0f, fminf(1.0f, sil_near + deep_gate + bug_drop + 0.5f * rms_jump + 0.5f * cut_jump + 0.4f * flux_near));
+        out_S_start[t] = 14.5f * bug_drop + 3.5f * sil_near + 3.5f * (dark_near * other_ev)
+                       + 3.5f * deep_gate + 2.6f * rms_jump + 1.8f * cr_drop
+                       + 2.2f * cut_jump + 2.0f * flux_near + 3.0f * lbox_jump;
+    }
+
+    // 3. Exact Time-Reversed pass (T -> 0): Commercial -> Show END score (pre <-> post swapped!)
+    {
+        float bug_drop_rev = has_strong_bug ? fmaxf(0.0f, bug_post - bug_pre) : 0.0f;
+        float rms_jump_rev = fmaxf(0.0f, (rms_pre - rms_post) / 5.0f);
+        float cr_drop_rev = fmaxf(0.0f, (cr_post - cr_pre) / 4.0f);
+        float cut_jump_rev = fmaxf(0.0f, cut_pre - cut_post);
+        float other_ev_rev = fmaxf(0.0f, fminf(1.0f, sil_near + deep_gate + bug_drop_rev + 0.5f * rms_jump_rev + 0.5f * cut_jump_rev + 0.4f * flux_near));
+        out_S_end[t] = 14.5f * bug_drop_rev + 3.5f * sil_near + 3.5f * (dark_near * other_ev_rev)
+                     + 3.5f * deep_gate + 2.6f * rms_jump_rev + 1.8f * cr_drop_rev
+                     + 2.2f * cut_jump_rev + 2.0f * flux_near + 3.0f * lbox_jump;
     }
 }
 
@@ -339,9 +499,11 @@ CudaCommercialEngine::CudaCommercialEngine(int device_id) : device_id_(device_id
     }
     cudaMalloc(&d_bug_templates_, 4 * kCornerPixels * sizeof(float));
     cudaMalloc(&d_bug_norms_, 4 * sizeof(float));
-    cudaMalloc(&d_out_metrics_, kMaxBatch * 8 * sizeof(float));
+    cudaMalloc(&d_out_metrics_, kMaxBatch * kMetricStride * sizeof(float));
     cudaMalloc(&d_out_thumbs_, kMaxBatch * kThumbPixels * sizeof(uint8_t));
     cudaMalloc(&d_out_hists_, kMaxBatch * 16 * sizeof(float));
+    cudaMalloc(&d_prev_thumb_, kThumbPixels * sizeof(uint8_t));
+    cudaMalloc(&d_prev_hist_, 16 * sizeof(float));
     cudaMemset(d_bug_templates_, 0, 4 * kCornerPixels * sizeof(float));
     cudaMemset(d_bug_norms_, 0, 4 * sizeof(float));
     ready_ = true;
@@ -354,33 +516,66 @@ CudaCommercialEngine::~CudaCommercialEngine() {
     if (d_out_metrics_) cudaFree(d_out_metrics_);
     if (d_out_thumbs_) cudaFree(d_out_thumbs_);
     if (d_out_hists_) cudaFree(d_out_hists_);
+    if (d_prev_thumb_) cudaFree(d_prev_thumb_);
+    if (d_prev_hist_) cudaFree(d_prev_hist_);
     if (d_audio_pcm_) cudaFree(d_audio_pcm_);
     if (d_audio_bins_) cudaFree(d_audio_bins_);
 }
 
-bool CudaCommercialEngine::learn_bug_templates(
-    const std::vector<std::vector<uint8_t>>& luma_frames,
+void CudaCommercialEngine::reset_temporal_state() {
+    has_prev_temporal_ = false;
+}
+
+void CudaCommercialEngine::clear_staged() {
+    staged_pts_.clear();
+}
+
+bool CudaCommercialEngine::stage_y_plane(
+    const uint8_t* y_ptr,
+    int stride,
     int width,
-    int height
+    int height,
+    double pts_sec,
+    bool is_device_ptr
 ) {
-    if (!ready_ || luma_frames.empty() || width <= 0 || height <= 0) return false;
+    if (!ready_ || !y_ptr || width <= 0 || height <= 0) return false;
+    if ((int)staged_pts_.size() >= kMaxBatch) return false;
     cudaSetDevice(device_id_);
 
-    int n = std::min((int)luma_frames.size(), kMaxBatch);
+    if (staged_pts_.empty()) {
+        staged_w_ = width;
+        staged_h_ = height;
+    } else if (width != staged_w_ || height != staged_h_) {
+        return false;
+    }
+
     size_t frame_sz = (size_t)width * (size_t)height;
-    size_t total_sz = (size_t)n * frame_sz;
-    if (total_sz > d_batch_y_cap_) {
+    size_t needed_cap = (size_t)kMaxBatch * frame_sz;
+    if (needed_cap > d_batch_y_cap_) {
         if (d_batch_y_) cudaFree(d_batch_y_);
-        cudaMalloc(&d_batch_y_, total_sz);
-        d_batch_y_cap_ = total_sz;
+        cudaMalloc(&d_batch_y_, needed_cap);
+        d_batch_y_cap_ = needed_cap;
     }
 
-    for (int i = 0; i < n; ++i) {
-        cudaMemcpy(d_batch_y_ + (size_t)i * frame_sz, luma_frames[i].data(), frame_sz, cudaMemcpyHostToDevice);
+    int idx = (int)staged_pts_.size();
+    uint8_t* dst = d_batch_y_ + (size_t)idx * frame_sz;
+    cudaMemcpyKind kind = is_device_ptr ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+    if (stride == width) {
+        cudaMemcpyAsync(dst, y_ptr, frame_sz, kind, 0);
+    } else {
+        cudaMemcpy2DAsync(dst, width, y_ptr, stride, width, height, kind, 0);
     }
+    staged_pts_.push_back(pts_sec);
+    return true;
+}
 
+bool CudaCommercialEngine::learn_bug_templates_from_staged() {
+    if (!ready_ || staged_pts_.empty() || staged_w_ <= 0 || staged_h_ <= 0) return false;
+    cudaSetDevice(device_id_);
+
+    int n = (int)staged_pts_.size();
     dim3 grid((kCornerPixels + 255) / 256, 4);
-    learn_bug_templates_kernel<<<grid, 256>>>(d_batch_y_, n, width, height, d_bug_templates_);
+    learn_bug_templates_kernel<<<grid, 256>>>(d_batch_y_, n, staged_w_, staged_h_, d_bug_templates_);
 
     float* d_act = nullptr;
     cudaMalloc(&d_act, 4 * sizeof(float));
@@ -391,6 +586,7 @@ bool CudaCommercialEngine::learn_bug_templates(
     cudaMemcpy(h_norms, d_bug_norms_, 4 * sizeof(float), cudaMemcpyDeviceToHost);
     cudaMemcpy(h_act, d_act, 4 * sizeof(float), cudaMemcpyDeviceToHost);
     cudaFree(d_act);
+    staged_pts_.clear();
 
     // Pick corner with strongest compact persistent watermark (active edge pixels 0.8%..35% of corner ROI)
     dominant_corner_ = -1;
@@ -407,95 +603,109 @@ bool CudaCommercialEngine::learn_bug_templates(
     return true;
 }
 
-bool CudaCommercialEngine::process_video_batch(
-    const std::vector<const uint8_t*>& luma_ptrs,
-    const std::vector<int>& strides,
-    const std::vector<double>& pts_secs,
-    int width,
-    int height,
-    std::vector<CommVideoSample>& out_samples,
-    std::vector<uint8_t>& prev_thumb_64x36,
-    std::vector<float>& prev_hist_16
-) {
-    if (!ready_ || luma_ptrs.empty()) return false;
+bool CudaCommercialEngine::flush_video_batch(std::vector<CommVideoSample>& out_samples) {
+    if (!ready_ || staged_pts_.empty()) return false;
     cudaSetDevice(device_id_);
 
-    int n = std::min((int)luma_ptrs.size(), kMaxBatch);
-    size_t frame_sz = (size_t)width * (size_t)height;
-    size_t total_sz = (size_t)n * frame_sz;
-    if (total_sz > d_batch_y_cap_) {
-        if (d_batch_y_) cudaFree(d_batch_y_);
-        cudaMalloc(&d_batch_y_, total_sz);
-        d_batch_y_cap_ = total_sz;
-    }
-
-    for (int i = 0; i < n; ++i) {
-        if (strides[i] == width) {
-            cudaMemcpy(d_batch_y_ + (size_t)i * frame_sz, luma_ptrs[i], frame_sz, cudaMemcpyHostToDevice);
-        } else {
-            cudaMemcpy2D(
-                d_batch_y_ + (size_t)i * frame_sz, width,
-                luma_ptrs[i], strides[i],
-                width, height, cudaMemcpyHostToDevice
-            );
-        }
-    }
-
-    extract_video_global_kernel<<<n, 256>>>(d_batch_y_, n, width, height, d_out_metrics_, d_out_thumbs_, d_out_hists_);
+    int n = (int)staged_pts_.size();
+    extract_video_global_kernel<<<n, 256>>>(d_batch_y_, n, staged_w_, staged_h_, d_out_metrics_, d_out_thumbs_, d_out_hists_);
     dim3 bug_grid(n, 4);
-    extract_bug_ncc_kernel<<<bug_grid, 256>>>(d_batch_y_, n, width, height, d_bug_templates_, d_bug_norms_, d_out_metrics_);
-    cudaDeviceSynchronize();
+    extract_bug_ncc_kernel<<<bug_grid, 256>>>(d_batch_y_, n, staged_w_, staged_h_, d_bug_templates_, d_bug_norms_, d_out_metrics_);
+    compute_temporal_diffs_kernel<<<n, 256>>>(
+        d_out_thumbs_, d_out_hists_, d_prev_thumb_, d_prev_hist_,
+        n, has_prev_temporal_ ? 1 : 0, d_out_metrics_
+    );
+    // Keep last frame's thumb & histogram resident in VRAM for the next batch (zero D2H copy!)
+    cudaMemcpyAsync(d_prev_thumb_, d_out_thumbs_ + (size_t)(n - 1) * kThumbPixels, kThumbPixels * sizeof(uint8_t), cudaMemcpyDeviceToDevice, 0);
+    cudaMemcpyAsync(d_prev_hist_, d_out_hists_ + (size_t)(n - 1) * 16, 16 * sizeof(float), cudaMemcpyDeviceToDevice, 0);
+    has_prev_temporal_ = true;
 
-    std::vector<float> h_metrics((size_t)n * 8);
-    std::vector<uint8_t> h_thumbs((size_t)n * kThumbPixels);
-    std::vector<float> h_hists((size_t)n * 16);
+    std::vector<float> h_metrics((size_t)n * kMetricStride);
     cudaMemcpy(h_metrics.data(), d_out_metrics_, h_metrics.size() * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_thumbs.data(), d_out_thumbs_, h_thumbs.size() * sizeof(uint8_t), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_hists.data(), d_out_hists_, h_hists.size() * sizeof(float), cudaMemcpyDeviceToHost);
 
     for (int i = 0; i < n; ++i) {
         CommVideoSample s;
-        s.pts_sec = pts_secs[i];
-        s.black_score = h_metrics[i * 8 + 0];
-        s.luma_mean = h_metrics[i * 8 + 1];
-        s.letterbox_score = h_metrics[i * 8 + 2];
-        for (int c = 0; c < 4; ++c) s.bug_corr[c] = h_metrics[i * 8 + 3 + c];
-        s.top_left_edge_density = h_metrics[i * 8 + 7];
-
-        const uint8_t* cur_th = h_thumbs.data() + i * kThumbPixels;
-        const float* cur_hi = h_hists.data() + i * 16;
-
-        if (prev_thumb_64x36.size() == (size_t)kThumbPixels) {
-            double l1 = 0.0;
-            double tl_l1 = 0.0;
-            int tl_cnt = 0;
-            for (int p = 0; p < kThumbPixels; ++p) {
-                int diff = std::abs((int)cur_th[p] - (int)prev_thumb_64x36[p]);
-                l1 += diff;
-                int tx = p % kThumbW;
-                int ty = p / kThumbW;
-                if (tx < 13 && ty < 7) {
-                    tl_l1 += diff;
-                    tl_cnt++;
-                }
-            }
-            s.scene_diff = (float)(l1 / (255.0 * kThumbPixels));
-            double main_mean = l1 / (double)kThumbPixels;
-            double tl_mean = tl_l1 / (double)std::max(1, tl_cnt);
-            // High when top_left stays static while the main picture is moving (typical TV-G / TV-PG rating box)
-            s.top_left_static = (main_mean > 4.0)
-                ? (float)std::clamp(1.0 - tl_mean / std::max(8.0, main_mean), 0.0, 1.0)
-                : 0.0f;
-        }
-        if (prev_hist_16.size() == 16) {
-            double hl1 = 0.0;
-            for (int b = 0; b < 16; ++b) hl1 += std::abs(cur_hi[b] - prev_hist_16[b]);
-            s.hist_diff = (float)(hl1 * 0.5);
-        }
-        prev_thumb_64x36.assign(cur_th, cur_th + kThumbPixels);
-        prev_hist_16.assign(cur_hi, cur_hi + 16);
+        s.pts_sec = staged_pts_[i];
+        s.black_score = h_metrics[i * kMetricStride + 0];
+        s.luma_mean = h_metrics[i * kMetricStride + 1];
+        s.letterbox_score = h_metrics[i * kMetricStride + 2];
+        for (int c = 0; c < 4; ++c) s.bug_corr[c] = h_metrics[i * kMetricStride + 3 + c];
+        s.top_left_edge_density = h_metrics[i * kMetricStride + 7];
+        s.scene_diff = h_metrics[i * kMetricStride + 8];
+        s.hist_diff = h_metrics[i * kMetricStride + 9];
+        s.top_left_static = h_metrics[i * kMetricStride + 10];
         out_samples.push_back(s);
     }
+    staged_pts_.clear();
+    return true;
+}
+
+bool CudaCommercialEngine::compute_bidirectional_timeline_gpu(
+    int T,
+    bool has_strong_bug,
+    float med_rms,
+    float med_crest,
+    float med_cut,
+    const std::vector<float>& s_bug,
+    const std::vector<float>& g_blk,
+    const std::vector<float>& g_sil,
+    const std::vector<float>& g_deep_sil,
+    const std::vector<float>& g_rms,
+    const std::vector<float>& g_crest,
+    const std::vector<float>& g_cut,
+    const std::vector<float>& g_flux,
+    const std::vector<float>& g_lbox,
+    std::vector<float>& out_R_int,
+    std::vector<float>& out_S_start,
+    std::vector<float>& out_S_end
+) {
+    if (!ready_ || T <= 0) return false;
+    cudaSetDevice(device_id_);
+
+    // Single contiguous VRAM allocation for 9 input arrays + 3 output arrays = 12 * T floats
+    size_t bytes = (size_t)T * sizeof(float);
+    float* d_buf = nullptr;
+    if (cudaMalloc(&d_buf, 12 * bytes) != cudaSuccess) return false;
+
+    float* d_bug = d_buf + 0 * T;
+    float* d_blk = d_buf + 1 * T;
+    float* d_sil = d_buf + 2 * T;
+    float* d_dsil = d_buf + 3 * T;
+    float* d_rms = d_buf + 4 * T;
+    float* d_cr = d_buf + 5 * T;
+    float* d_cut = d_buf + 6 * T;
+    float* d_flx = d_buf + 7 * T;
+    float* d_lbx = d_buf + 8 * T;
+    float* d_R = d_buf + 9 * T;
+    float* d_Ss = d_buf + 10 * T;
+    float* d_Se = d_buf + 11 * T;
+
+    cudaMemcpyAsync(d_bug, s_bug.data(), bytes, cudaMemcpyHostToDevice, 0);
+    cudaMemcpyAsync(d_blk, g_blk.data(), bytes, cudaMemcpyHostToDevice, 0);
+    cudaMemcpyAsync(d_sil, g_sil.data(), bytes, cudaMemcpyHostToDevice, 0);
+    cudaMemcpyAsync(d_dsil, g_deep_sil.data(), bytes, cudaMemcpyHostToDevice, 0);
+    cudaMemcpyAsync(d_rms, g_rms.data(), bytes, cudaMemcpyHostToDevice, 0);
+    cudaMemcpyAsync(d_cr, g_crest.data(), bytes, cudaMemcpyHostToDevice, 0);
+    cudaMemcpyAsync(d_cut, g_cut.data(), bytes, cudaMemcpyHostToDevice, 0);
+    cudaMemcpyAsync(d_flx, g_flux.data(), bytes, cudaMemcpyHostToDevice, 0);
+    cudaMemcpyAsync(d_lbx, g_lbox.data(), bytes, cudaMemcpyHostToDevice, 0);
+
+    int threads = 256;
+    int blocks = (T + threads - 1) / threads;
+    bidirectional_timeline_kernel<<<blocks, threads>>>(
+        T, has_strong_bug ? 1 : 0, med_rms, med_crest, med_cut,
+        d_bug, d_blk, d_sil, d_dsil, d_rms, d_cr, d_cut, d_flx, d_lbx,
+        d_R, d_Ss, d_Se
+    );
+
+    out_R_int.resize(T);
+    out_S_start.resize(T);
+    out_S_end.resize(T);
+    cudaMemcpyAsync(out_R_int.data(), d_R, bytes, cudaMemcpyDeviceToHost, 0);
+    cudaMemcpyAsync(out_S_start.data(), d_Ss, bytes, cudaMemcpyDeviceToHost, 0);
+    cudaMemcpyAsync(out_S_end.data(), d_Se, bytes, cudaMemcpyDeviceToHost, 0);
+    cudaDeviceSynchronize();
+    cudaFree(d_buf);
     return true;
 }
 
