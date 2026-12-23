@@ -4,11 +4,16 @@
 # ==============================================================================
 # Hardware & OS constraints enforced automatically:
 #   - Ubuntu 26.04 (resolute):
-#       * VapourSynth is no longer an APT package; R74+/R80+ installs cleanly via
+#       * VapourSynth is no longer an APT package; R80+ installs cleanly via
 #         PyPI binary wheels (`pip install vapoursynth`) inside the project venv.
-#       * Ubuntu 26.04 defaults to GCC 15 + glibc 2.43. CUDA 12.x requires GCC <= 14,
-#         and CUDA 12.8 compiles cleanly with g++-14 on glibc 2.43 while retaining
-#         full Pascal (sm_61) support (CUDA 13.x dropped sm_61).
+#       * Ubuntu 26.04 defaults to GCC 15 + glibc 2.43 + Python 3.14.
+#         - CUDA 12.8 compiles cleanly with g++-14 + core-cpp/cuda/compat shim
+#           while retaining full Pascal (sm_61) support (CUDA 13.x dropped sm_61).
+#         - Official PyTorch 2.7+ (cu128) dropped Pascal (sm_61) kernels;
+#           PyTorch 2.6.0+cu124 on Python 3.12 is the final official build with
+#           native sm_60/sm_61 support and runs cleanly on the R580 driver
+#           alongside CUDA 12.8. This script automatically provisions Python 3.12
+#           via `uv` if `python3.12` is not present on the host.
 #   - Tesla P40 is Pascal (GP102, sm_61):
 #       * Requires CLOSED NVIDIA driver branch R580 (`nvidia-driver-580` or
 #         `nvidia-driver-580-server`) — NEVER `-open` kernel modules (Turing+ only).
@@ -98,37 +103,48 @@ cmake -S "${REPO_DIR}/core-cpp" -B "${REPO_DIR}/core-cpp/build" \
     -DCMAKE_CUDA_ARCHITECTURES=61
 cmake --build "${REPO_DIR}/core-cpp/build" -j"$(nproc)"
 
-echo "[4/7] Setting up Python AI Worker venv (VapourSynth R80+ wheel + CUDA PyTorch FP32 + FastAPI)..."
-# Prefer Python 3.12 or 3.13 if installed (broadest PyTorch CUDA wheel availability), else default python3
-PYTHON_BIN="$(command -v python3.12 || command -v python3.13 || command -v python3)"
-echo ">>> Using Python interpreter: ${PYTHON_BIN} ($("${PYTHON_BIN}" --version))"
-"${PYTHON_BIN}" -m venv "${REPO_DIR}/.venv"
-"${REPO_DIR}/.venv/bin/pip" install --upgrade pip
-"${REPO_DIR}/.venv/bin/pip" install \
+echo "[4/7] Setting up Python 3.12 AI Worker venv (VapourSynth R80+ + PyTorch 2.6.0+cu124 sm_61 + FastAPI)..."
+# Tesla P40 (Pascal sm_61) requires PyTorch 2.6.0+cu124 (PyTorch 2.7+/cu128 dropped sm_61).
+# PyTorch 2.6.0 wheels target Python <= 3.12, whereas Ubuntu 26.04 ships Python 3.14.
+# Use system python3.12 if present; otherwise provision standalone Python 3.12 via uv.
+export PATH="${HOME}/.local/bin:${PATH}"
+if command -v python3.12 >/dev/null 2>&1; then
+    PYTHON_BIN="$(command -v python3.12)"
+    echo ">>> Using system Python 3.12: ${PYTHON_BIN} ($("${PYTHON_BIN}" --version))"
+    "${PYTHON_BIN}" -m venv "${REPO_DIR}/.venv"
+    "${REPO_DIR}/.venv/bin/pip" install --no-cache-dir --upgrade pip
+    PIP_INSTALL=("${REPO_DIR}/.venv/bin/pip" install --no-cache-dir)
+else
+    if ! command -v uv >/dev/null 2>&1; then
+        echo ">>> python3.12 not found; installing uv to provision standalone Python 3.12..."
+        curl -LsSf https://astral.sh/uv/install.sh | sh
+    fi
+    echo ">>> Provisioning standalone Python 3.12 via uv..."
+    uv python install 3.12
+    uv venv --python 3.12 --seed "${REPO_DIR}/.venv"
+    PIP_INSTALL=(uv pip install --python "${REPO_DIR}/.venv/bin/python" --no-cache)
+fi
+
+echo ">>> Active venv Python: $("${REPO_DIR}/.venv/bin/python" --version)"
+
+"${PIP_INSTALL[@]}" \
     fastapi "uvicorn[standard]" numpy scipy pillow httpx pytest python-multipart \
     opencv-python-headless faster-whisper
 
 # Install VapourSynth via PyPI binary wheel (replaces legacy apt vapoursynth packages)
-if "${REPO_DIR}/.venv/bin/pip" install vapoursynth; then
+if "${PIP_INSTALL[@]}" vapoursynth; then
     "${REPO_DIR}/.venv/bin/vapoursynth" config || true
 else
     echo ">>> Warning: VapourSynth PyPI wheel failed to install; Stage 5 FFmpeg restoration still works standalone."
 fi
 
-# Install PyTorch CUDA wheels (try cu128 -> cu126 -> cu124; Tesla P40 runs FP32/INT8)
-TORCH_OK=0
-for CU_TAG in cu128 cu126 cu124; do
-    echo ">>> Trying PyTorch wheels from https://download.pytorch.org/whl/${CU_TAG}..."
-    if "${REPO_DIR}/.venv/bin/pip" install torch torchvision torchaudio --index-url "https://download.pytorch.org/whl/${CU_TAG}"; then
-        TORCH_OK=1
-        break
-    fi
-done
-if [ "${TORCH_OK}" -ne 1 ]; then
-    echo ">>> Warning: No matching CUDA PyTorch wheel found for $("${PYTHON_BIN}" --version); installing CPU/default torch."
-    "${REPO_DIR}/.venv/bin/pip" install torch torchvision torchaudio || \
-        echo ">>> Warning: PyTorch install skipped (Python 3.14 wheel pending). Consider installing python3.12-venv and re-running."
-fi
+# Pin PyTorch 2.6.0+cu124 for native Pascal sm_61 support (works on R580 driver alongside CUDA 12.8)
+echo ">>> Installing PyTorch 2.6.0+cu124 (Pascal sm_61 FP32/INT8)..."
+"${PIP_INSTALL[@]}" \
+    --index-url https://download.pytorch.org/whl/cu124 \
+    torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0
+
+"${REPO_DIR}/.venv/bin/python" -c "import torch; print('>>> PyTorch:', torch.__version__, 'CUDA:', torch.cuda.is_available(), 'GPUs:', [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])"
 
 echo "[5/7] Building React Web Mastering Console..."
 cd "${REPO_DIR}/frontend"
@@ -162,6 +178,7 @@ Environment="PATH=${CUDA_HOME}/bin:${REPO_DIR}/.venv/bin:/usr/local/sbin:/usr/lo
 Environment="OLLAMA_HOST=${OLLAMA_URL}"
 Environment="VIDCLEAN_VLM_FAST=qwen3.5:9b"
 Environment="VIDCLEAN_VLM_HEAVY=qwen3-vl:32b"
+Environment="VIDCLEAN_VLM_NUM_CTX=8192"
 Environment="CUDA_VISIBLE_DEVICES=0,1"
 ExecStart=${REPO_DIR}/.venv/bin/uvicorn vidclean_api.app:app --host 0.0.0.0 --port 8787
 Restart=on-failure

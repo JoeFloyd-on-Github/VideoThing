@@ -59,6 +59,7 @@ class OllamaJudge:
         self.host = (host or os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")).rstrip("/")
         self.fast_model = os.environ.get("VIDCLEAN_VLM_FAST", fast_model)
         self.heavy_model = os.environ.get("VIDCLEAN_VLM_HEAVY", heavy_model)
+        self.num_ctx = int(os.environ.get("VIDCLEAN_VLM_NUM_CTX", "8192"))
         self.timeout_sec = timeout_sec
         self._available: bool | None = None
 
@@ -113,6 +114,7 @@ class OllamaJudge:
             "stream": False,
             "think": False,
             "format": schema,
+            "options": {"num_ctx": self.num_ctx},
             "messages": [
                 {
                     "role": "user",
