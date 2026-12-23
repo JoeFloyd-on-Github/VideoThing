@@ -82,11 +82,15 @@
 
 ---
 
-## 4. Planned Next Steps / Backlog
+## 4. Planned Next Steps / Active Implementation Plan
 
-1. **Real Full-Length Movie End-to-End Run:** Process the two *Jingle Around the Clock* recordings (2018 + 2020) end-to-end with the new 64-frame batched CUDA engine + `h264_nvenc` + live `qwen3.5:9b` VLM and inspect the resulting commercial cuts, rescue splices, and lip-sync proof in the GUI.
-2. **Parallel Multi-Version Stage 1 Scanning:** Run Stage 1 `vidclean-core inspect` concurrently on **both** Tesla P40s (GPU `#0` and GPU `#1` simultaneously via a 2-worker pool) when a group has 2+ versions.
-3. **Move Remaining Sub-Sampled Metrics to GPU:** Port the 64×36 scene diff, 64-bit dHash, and 4×32×32 corner BUG accumulators into the same batched GPU pass so CPU never touches pixel buffers after decode.
-4. **Heavy VLM Escalation Model (`qwen3-vl:32b`):** Optionally point `OLLAMA_MODELS=/mnt/RAID2/ollama-models` in `ollama.service` and pull `qwen3-vl:32b` (~20 GB) for low-confidence difficult-judgment escalation across the 48 GB VRAM.
-5. **One-Click Resume Button for Cancelled/Failed Groups:** Add a **Resume Processing** button right next to the Stopped/Failed banner on the Overview tab (in addition to the existing Resume button in the DB Processing Log tab).
-6. **Production Systemd Service:** Install `/etc/systemd/system/vidclean.service` once local dev iteration stabilizes.
+### GPU-VRAM-First Single-Process Architecture (`libvidclean_core.so` + 3-Tier Store)
+1. **Phase 1 (In Progress): `TieredMemoryBuffer` (`GPU VRAM → Host RAM → Disk`) + `libvidclean_core.so` + VRAM-Backed `comdetect`:**
+   - Implement `TieredMemoryBuffer` & `TieredVideoStore` (`core-cpp/include/vidclean/tiered_memory.hpp`, `core-cpp/cuda/tiered_memory.cu`) allocating source bitstreams into **Tier 1 GPU VRAM** (auto-selecting P40 with most free VRAM, keeping `>= 4 GB` headroom), spilling to **Tier 2 Host RAM**, and falling back to **Tier 3 Disk** only as last resort.
+   - Expose custom FFmpeg `AVIOContext` reader/writer directly over `TieredMemoryBuffer` so each source file is read from disk **once**.
+   - Build `libvidclean_core.so` C ABI (`core-cpp/include/vidclean/c_api.h`, `core-cpp/src/c_api.cpp`) + Python `ctypes` bridge (`ai-workers/vidclean_ai/gpu_store.py`) and wire Stage 2 `comdetect` to decode directly from the VRAM-resident bitstream.
+2. **Phase 2: Fused GPU Cut + Artifact Repair + NVENC Remaster in VRAM:**
+   - Single-pass NVDEC (kept show segments from VRAM-resident `TieredMemoryBuffer`) → GPU CUDA deinterlacing / artifact repair kernels → NVENC writing directly into an output `TieredMemoryBuffer` in VRAM (spilling to Host RAM → Disk only if needed).
+3. **Phase 3: GPU-Resident Lip-Sync & In-Memory Final Resync:**
+   - Decode talking-face checkpoints directly from the VRAM-resident remastered `TieredMemoryBuffer` into PyTorch CUDA SyncNet v2 tensors, apply lossless `-itsoffset` remux in memory if needed, and write the single final output MP4 to disk once.
+4. **Backlog:** Parallel dual-P40 Stage 1 scanning for multi-version groups, optional `qwen3-vl:32b` escalation model, one-click Resume button on Overview tab, and production `vidclean.service`.
