@@ -1,0 +1,68 @@
+{
+  "show_title": "Starlight Chronicles - S01E01",
+  "show_duration_sec": 42.0,
+  "recordings": {
+    "Starlight_S01E01_AiringA_NBC.mp4": {
+      "path": "/home/antigravity/vidclean/samples/Starlight_S01E01_AiringA_NBC.mp4",
+      "commercials": [
+        [
+          14.0,
+          21.4
+        ],
+        [
+          35.4,
+          43.3
+        ]
+      ],
+      "baked_dropouts_rec_sec": [
+        [
+          25.9,
+          27.2
+        ]
+      ],
+      "transient_banners_rec_sec": [
+        [
+          46.8,
+          51.5
+        ]
+      ],
+      "static_bug_corner": "bottom_right"
+    },
+    "Starlight_S01E01_AiringB_Rerun.mp4": {
+      "path": "/home/antigravity/vidclean/samples/Starlight_S01E01_AiringB_Rerun.mp4",
+      "commercials": [
+        [
+          14.0,
+          23.2
+        ],
+        [
+          37.2,
+          43.3
+        ]
+      ],
+      "baked_dropouts_rec_sec": [
+        [
+          4.5,
+          5.8
+        ]
+      ],
+      "freezes_rec_sec": [
+        [
+          8.0,
+          9.4
+        ]
+      ],
+      "static_bug_corner": "bottom_right"
+    },
+    "Starlight_S01E01_AiringC_BadDeinterlace.mp4": {
+      "path": "/home/antigravity/vidclean/samples/Starlight_S01E01_AiringC_BadDeinterlace.mp4",
+      "commercials": [
+        [
+          14.0,
+          20.0
+        ]
+      ],
+      "expected_deinterlace_class": "still_interlaced_combed"
+    }
+  }
+}

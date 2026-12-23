@@ -1,0 +1,644 @@
+"""
+Lightweight SQLite (WAL-mode) Persistence & Crash-Recovery Database for VidClean.
+Stores:
+  - media_groups: workspace state, stage progress, assembly mode, error status
+  - versions: immutable source file metadata + Stage 1/2 analysis, deinterlace diagnosis, commercials, lead-in/outro trims
+  - defects: queryable per-version baked dropouts, freezes, combing bursts, and promo banners
+  - decisions: every AI/aligner decision & Difficult Judgment with user resolution history
+  - processing_runs: complete chronological audit log of every stage/action/duration/result + crash interruption recovery
+  - artifacts: splice plans, EDLs, assembled masters, Lip-Sync Proof reports, restoration results, and sign-off records
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import os
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+_REPO_ROOT = Path(os.environ.get("VIDCLEAN_ROOT", Path(__file__).resolve().parents[2]))
+DEFAULT_DB_PATH = _REPO_ROOT / "data" / "vidclean.db"
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def fast_file_fingerprint(path: str | Path) -> tuple[int, str]:
+    """Compute (size_bytes, sha256 of first 64KB + last 64KB) for instant file-change verification."""
+    p = Path(path)
+    size = p.stat().st_size
+    h = hashlib.sha256()
+    h.update(str(size).encode())
+    with open(p, "rb") as f:
+        h.update(f.read(65536))
+        if size > 65536:
+            f.seek(max(0, size - 65536))
+            h.update(f.read(65536))
+    return size, h.hexdigest()[:24]
+
+
+class VidCleanDB:
+    def __init__(self, db_path: str | Path = DEFAULT_DB_PATH):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS media_groups (
+                    group_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    work_dir TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'DISCOVERED',
+                    current_stage TEXT NOT NULL DEFAULT 'init',
+                    progress_pct REAL NOT NULL DEFAULT 0.0,
+                    assembly_mode TEXT NOT NULL DEFAULT 'edl_direct_render',
+                    base_version_id TEXT,
+                    ollama_online INTEGER NOT NULL DEFAULT 0,
+                    compute_backend TEXT NOT NULL DEFAULT 'cpu_cpp20',
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS versions (
+                    group_id TEXT NOT NULL,
+                    version_id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                    file_fingerprint TEXT NOT NULL DEFAULT '',
+                    scan_status TEXT NOT NULL DEFAULT 'pending',
+                    analysis_file_path TEXT,
+                    stream_json TEXT,
+                    deinterlace_json TEXT,
+                    quality_json TEXT,
+                    static_bugs_json TEXT,
+                    program_boundaries_json TEXT,
+                    commercials_json TEXT,
+                    show_segments_json TEXT,
+                    timeline_preview_json TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (group_id, version_id),
+                    FOREIGN KEY (group_id) REFERENCES media_groups(group_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS defects (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    group_id TEXT NOT NULL,
+                    version_id TEXT NOT NULL,
+                    defect_type TEXT NOT NULL,
+                    start_sec REAL NOT NULL,
+                    end_sec REAL NOT NULL,
+                    severity REAL NOT NULL,
+                    region TEXT NOT NULL,
+                    details TEXT NOT NULL,
+                    thumbnail TEXT,
+                    vlm_check_json TEXT,
+                    FOREIGN KEY (group_id, version_id) REFERENCES versions(group_id, version_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS decisions (
+                    group_id TEXT NOT NULL,
+                    decision_id TEXT NOT NULL,
+                    version_id TEXT,
+                    version_label TEXT,
+                    category TEXT NOT NULL,
+                    timestamp_sec REAL NOT NULL,
+                    end_sec REAL NOT NULL,
+                    severity TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    reasoning TEXT NOT NULL,
+                    engine TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    recommended_action TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    nudge_sec REAL NOT NULL DEFAULT 0.0,
+                    reviewer_note TEXT DEFAULT '',
+                    thumbnail TEXT,
+                    compare_thumbnail TEXT,
+                    base_label TEXT,
+                    donor_label TEXT,
+                    created_at TEXT NOT NULL,
+                    resolved_at TEXT,
+                    PRIMARY KEY (group_id, decision_id),
+                    FOREIGN KEY (group_id) REFERENCES media_groups(group_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS processing_runs (
+                    run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    group_id TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    target_ref TEXT NOT NULL,
+                    action_summary TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    resumed_from_cache INTEGER NOT NULL DEFAULT 0,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    duration_sec REAL,
+                    metrics_json TEXT,
+                    error_text TEXT,
+                    FOREIGN KEY (group_id) REFERENCES media_groups(group_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    group_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    file_path TEXT,
+                    metadata_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (group_id, kind),
+                    FOREIGN KEY (group_id) REFERENCES media_groups(group_id) ON DELETE CASCADE
+                );
+                """
+            )
+
+    # === Crash / Interruption Recovery Helpers ===
+    def mark_interrupted_runs(self, group_id: str | None = None) -> int:
+        """Mark any leftover 'running' rows from an abrupt crash/kill as 'interrupted'."""
+        now = _now_iso()
+        with self._connect() as conn:
+            if group_id:
+                cur = conn.execute(
+                    """
+                    UPDATE processing_runs
+                    SET status = 'interrupted', finished_at = ?, error_text = COALESCE(error_text, 'Process interrupted before completion')
+                    WHERE group_id = ? AND status = 'running'
+                    """,
+                    (now, group_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE processing_runs
+                    SET status = 'interrupted', finished_at = ?, error_text = COALESCE(error_text, 'Process interrupted before completion')
+                    WHERE status = 'running'
+                    """,
+                    (now,),
+                )
+            return cur.rowcount
+
+    def start_run(self, group_id: str, stage: str, target_ref: str, action_summary: str) -> int:
+        now = _now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO processing_runs (group_id, stage, target_ref, action_summary, status, started_at)
+                VALUES (?, ?, ?, ?, 'running', ?)
+                """,
+                (group_id, stage, target_ref, action_summary, now),
+            )
+            return int(cur.lastrowid)
+
+    def finish_run(
+        self,
+        run_id: int,
+        status: str = "completed",
+        metrics: dict[str, Any] | None = None,
+        error_text: str | None = None,
+        resumed_from_cache: bool = False,
+    ) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            row = conn.execute("SELECT started_at FROM processing_runs WHERE run_id = ?", (run_id,)).fetchone()
+            dur = None
+            if row and row["started_at"]:
+                try:
+                    t0 = datetime.datetime.fromisoformat(row["started_at"])
+                    t1 = datetime.datetime.fromisoformat(now)
+                    dur = round((t1 - t0).total_seconds(), 3)
+                except Exception:
+                    dur = None
+            conn.execute(
+                """
+                UPDATE processing_runs
+                SET status = ?, finished_at = ?, duration_sec = ?, metrics_json = ?, error_text = ?, resumed_from_cache = ?
+                WHERE run_id = ?
+                """,
+                (
+                    status,
+                    now,
+                    dur,
+                    json.dumps(metrics) if metrics is not None else None,
+                    error_text,
+                    1 if resumed_from_cache else 0,
+                    run_id,
+                ),
+            )
+
+    def log_cached_skip(self, group_id: str, stage: str, target_ref: str, summary: str, metrics: dict[str, Any] | None = None) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO processing_runs
+                    (group_id, stage, target_ref, action_summary, status, resumed_from_cache, started_at, finished_at, duration_sec, metrics_json)
+                VALUES (?, ?, ?, ?, 'completed', 1, ?, ?, 0.0, ?)
+                """,
+                (group_id, stage, target_ref, summary, now, now, json.dumps(metrics) if metrics else None),
+            )
+
+    # === Media Group & Version Checkpoints ===
+    def upsert_group(
+        self,
+        group_id: str,
+        title: str,
+        work_dir: str,
+        status: str = "DISCOVERED",
+        current_stage: str = "init",
+        progress_pct: float = 0.0,
+        assembly_mode: str = "edl_direct_render",
+        ollama_online: bool = False,
+        compute_backend: str = "cpu_cpp20",
+        base_version_id: str | None = None,
+        last_error: str | None = None,
+    ) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            existing = conn.execute("SELECT created_at FROM media_groups WHERE group_id = ?", (group_id,)).fetchone()
+            created = existing["created_at"] if existing else now
+            conn.execute(
+                """
+                INSERT INTO media_groups (
+                    group_id, title, work_dir, status, current_stage, progress_pct,
+                    assembly_mode, base_version_id, ollama_online, compute_backend,
+                    last_error, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    title = excluded.title,
+                    work_dir = excluded.work_dir,
+                    status = excluded.status,
+                    current_stage = excluded.current_stage,
+                    progress_pct = excluded.progress_pct,
+                    assembly_mode = excluded.assembly_mode,
+                    base_version_id = COALESCE(excluded.base_version_id, media_groups.base_version_id),
+                    ollama_online = excluded.ollama_online,
+                    compute_backend = excluded.compute_backend,
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    group_id, title, work_dir, status, current_stage, progress_pct,
+                    assembly_mode, base_version_id, 1 if ollama_online else 0,
+                    compute_backend, last_error, created, now,
+                ),
+            )
+
+    def update_group_status(
+        self,
+        group_id: str,
+        status: str,
+        current_stage: str | None = None,
+        progress_pct: float | None = None,
+        base_version_id: str | None = None,
+        last_error: str | None = None,
+    ) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE media_groups
+                SET status = ?,
+                    current_stage = COALESCE(?, current_stage),
+                    progress_pct = COALESCE(?, progress_pct),
+                    base_version_id = COALESCE(?, base_version_id),
+                    last_error = ?,
+                    updated_at = ?
+                WHERE group_id = ?
+                """,
+                (status, current_stage, progress_pct, base_version_id, last_error, now, group_id),
+            )
+
+    def get_version_checkpoint(self, group_id: str, version_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM versions WHERE group_id = ? AND version_id = ?",
+                (group_id, version_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def save_version_analysis(
+        self,
+        group_id: str,
+        version_id: str,
+        label: str,
+        filename: str,
+        file_path: str,
+        file_size: int,
+        fingerprint: str,
+        analysis_file_path: str,
+        analysis: dict[str, Any],
+        commercials: dict[str, Any],
+    ) -> None:
+        now = _now_iso()
+        tl = analysis.get("timeline", [])
+        tl_thin = tl[:: max(1, len(tl) // 120)] if tl else []
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO versions (
+                    group_id, version_id, label, filename, file_path, file_size_bytes, file_fingerprint,
+                    scan_status, analysis_file_path, stream_json, deinterlace_json, quality_json,
+                    static_bugs_json, program_boundaries_json, commercials_json, show_segments_json,
+                    timeline_preview_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'commercials_done', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(group_id, version_id) DO UPDATE SET
+                    label = excluded.label,
+                    filename = excluded.filename,
+                    file_path = excluded.file_path,
+                    file_size_bytes = excluded.file_size_bytes,
+                    file_fingerprint = excluded.file_fingerprint,
+                    scan_status = 'commercials_done',
+                    analysis_file_path = excluded.analysis_file_path,
+                    stream_json = excluded.stream_json,
+                    deinterlace_json = excluded.deinterlace_json,
+                    quality_json = excluded.quality_json,
+                    static_bugs_json = excluded.static_bugs_json,
+                    program_boundaries_json = excluded.program_boundaries_json,
+                    commercials_json = excluded.commercials_json,
+                    show_segments_json = excluded.show_segments_json,
+                    timeline_preview_json = excluded.timeline_preview_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    group_id, version_id, label, filename, file_path, file_size, fingerprint,
+                    analysis_file_path,
+                    json.dumps(analysis["stream"]),
+                    json.dumps(analysis["deinterlace"]),
+                    json.dumps(analysis["quality"]),
+                    json.dumps(analysis.get("static_bugs", [])),
+                    json.dumps(commercials.get("program_boundaries", {})),
+                    json.dumps(commercials.get("commercials", [])),
+                    json.dumps(commercials.get("show_segments", [])),
+                    json.dumps(tl_thin),
+                    now,
+                ),
+            )
+            # Replace defects for this version atomically
+            conn.execute("DELETE FROM defects WHERE group_id = ? AND version_id = ?", (group_id, version_id))
+            for d in analysis.get("defects", []):
+                conn.execute(
+                    """
+                    INSERT INTO defects (group_id, version_id, defect_type, start_sec, end_sec, severity, region, details, thumbnail, vlm_check_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        group_id, version_id, d["type"], d["start_sec"], d["end_sec"],
+                        d["severity"], d["region"], d["details"], d.get("thumbnail"),
+                        json.dumps(d.get("vlm_check")) if d.get("vlm_check") else None,
+                    ),
+                )
+
+    def save_decisions(self, group_id: str, judgments: list[dict[str, Any]], preserve_resolved: bool = True) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            existing_status: dict[str, tuple[str, float, str, str | None]] = {}
+            if preserve_resolved:
+                for r in conn.execute("SELECT decision_id, status, nudge_sec, reviewer_note, resolved_at FROM decisions WHERE group_id = ?", (group_id,)):
+                    existing_status[r["decision_id"]] = (r["status"], r["nudge_sec"], r["reviewer_note"], r["resolved_at"])
+
+            conn.execute("DELETE FROM decisions WHERE group_id = ?", (group_id,))
+            for dj in judgments:
+                did = dj["id"]
+                st, nudge, note, res_at = existing_status.get(did, (dj.get("status", "pending"), 0.0, "", None))
+                conn.execute(
+                    """
+                    INSERT INTO decisions (
+                        group_id, decision_id, version_id, version_label, category,
+                        timestamp_sec, end_sec, severity, title, reasoning, engine,
+                        confidence, recommended_action, status, nudge_sec, reviewer_note,
+                        thumbnail, compare_thumbnail, base_label, donor_label, created_at, resolved_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        group_id, did, dj.get("version_id"), dj.get("version_label"), dj["category"],
+                        dj["timestamp_sec"], dj["end_sec"], dj["severity"], dj["title"], dj["reasoning"],
+                        dj["engine"], dj["confidence"], dj["recommended_action"], st, nudge, note,
+                        dj.get("thumbnail"), dj.get("compare_thumbnail"), dj.get("base_label"),
+                        dj.get("donor_label"), now, res_at,
+                    ),
+                )
+
+    def resolve_decision(self, group_id: str, decision_id: str, decision: str, nudge_sec: float = 0.0, note: str = "") -> dict[str, Any] | None:
+        now = _now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE decisions
+                SET status = ?, nudge_sec = ?, reviewer_note = ?, resolved_at = ?
+                WHERE group_id = ? AND decision_id = ?
+                """,
+                (decision, nudge_sec, note, now, group_id, decision_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM decisions WHERE group_id = ? AND decision_id = ?",
+                (group_id, decision_id),
+            ).fetchone()
+            return self._decision_row_to_dict(row) if row else None
+
+    def save_artifact(self, group_id: str, kind: str, metadata: dict[str, Any], file_path: str | None = None) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO artifacts (group_id, kind, file_path, metadata_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(group_id, kind) DO UPDATE SET
+                    file_path = excluded.file_path,
+                    metadata_json = excluded.metadata_json,
+                    updated_at = excluded.updated_at
+                """,
+                (group_id, kind, file_path, json.dumps(metadata), now),
+            )
+
+    def get_artifact(self, group_id: str, kind: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT file_path, metadata_json, updated_at FROM artifacts WHERE group_id = ? AND kind = ?",
+                (group_id, kind),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "file_path": row["file_path"],
+                "metadata": json.loads(row["metadata_json"]),
+                "updated_at": row["updated_at"],
+            }
+
+    def list_runs(self, group_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM processing_runs WHERE group_id = ? ORDER BY run_id DESC LIMIT 100",
+                (group_id,),
+            ).fetchall()
+            out = []
+            for r in rows:
+                out.append({
+                    "run_id": r["run_id"],
+                    "stage": r["stage"],
+                    "target_ref": r["target_ref"],
+                    "action_summary": r["action_summary"],
+                    "status": r["status"],
+                    "resumed_from_cache": bool(r["resumed_from_cache"]),
+                    "started_at": r["started_at"],
+                    "finished_at": r["finished_at"],
+                    "duration_sec": r["duration_sec"],
+                    "metrics": json.loads(r["metrics_json"]) if r["metrics_json"] else None,
+                    "error_text": r["error_text"],
+                })
+            return out
+
+    @staticmethod
+    def _decision_row_to_dict(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": r["decision_id"],
+            "version_id": r["version_id"],
+            "version_label": r["version_label"],
+            "category": r["category"],
+            "timestamp_sec": r["timestamp_sec"],
+            "end_sec": r["end_sec"],
+            "severity": r["severity"],
+            "title": r["title"],
+            "reasoning": r["reasoning"],
+            "engine": r["engine"],
+            "confidence": r["confidence"],
+            "recommended_action": r["recommended_action"],
+            "status": r["status"],
+            "nudge_sec": r["nudge_sec"],
+            "reviewer_note": r["reviewer_note"],
+            "thumbnail": r["thumbnail"],
+            "compare_thumbnail": r["compare_thumbnail"],
+            "base_label": r["base_label"],
+            "donor_label": r["donor_label"],
+            "resolved_at": r["resolved_at"],
+        }
+
+    def list_groups(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM media_groups ORDER BY updated_at DESC").fetchall()
+            out = []
+            for r in rows:
+                gid = r["group_id"]
+                v_cnt = conn.execute("SELECT COUNT(*) FROM versions WHERE group_id = ?", (gid,)).fetchone()[0]
+                tot_dj = conn.execute("SELECT COUNT(*) FROM decisions WHERE group_id = ?", (gid,)).fetchone()[0]
+                pend_dj = conn.execute("SELECT COUNT(*) FROM decisions WHERE group_id = ? AND status = 'pending'", (gid,)).fetchone()[0]
+                ls = self.get_artifact(gid, "lipsync_proof")
+                am = self.get_artifact(gid, "assembled_master")
+                so = self.get_artifact(gid, "signoff")
+                out.append({
+                    "group_id": gid,
+                    "title": r["title"],
+                    "status": r["status"],
+                    "current_stage": r["current_stage"],
+                    "progress_pct": r["progress_pct"],
+                    "assembly_mode": r["assembly_mode"],
+                    "version_count": v_cnt,
+                    "pending_difficult_judgments": pend_dj,
+                    "total_difficult_judgments": tot_dj,
+                    "lipsync_passed": bool(ls["metadata"].get("overall_passed")) if ls else False,
+                    "max_lipsync_offset_ms": ls["metadata"].get("max_abs_offset_ms", 0.0) if ls else 0.0,
+                    "master_quality": round(am["metadata"]["quality"]["overall_score"], 1) if am else 0.0,
+                    "lossless_packet_pct": round(am["metadata"]["assembly_report"].get("lossless_packet_pct", 0.0), 1) if am else 0.0,
+                    "signed_off": bool(so["metadata"].get("signed_off")) if so else False,
+                    "last_error": r["last_error"],
+                    "updated_at": r["updated_at"],
+                })
+            return out
+
+    def load_full_group_state(self, group_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            g = conn.execute("SELECT * FROM media_groups WHERE group_id = ?", (group_id,)).fetchone()
+            if not g:
+                return None
+
+            v_rows = conn.execute("SELECT * FROM versions WHERE group_id = ? ORDER BY version_id", (group_id,)).fetchall()
+            versions = []
+            for vr in v_rows:
+                d_rows = conn.execute(
+                    "SELECT * FROM defects WHERE group_id = ? AND version_id = ? ORDER BY start_sec",
+                    (group_id, vr["version_id"]),
+                ).fetchall()
+                defects = [
+                    {
+                        "type": d["defect_type"],
+                        "start_sec": d["start_sec"],
+                        "end_sec": d["end_sec"],
+                        "severity": d["severity"],
+                        "region": d["region"],
+                        "details": d["details"],
+                        "thumbnail": d["thumbnail"],
+                        "vlm_check": json.loads(d["vlm_check_json"]) if d["vlm_check_json"] else None,
+                    }
+                    for d in d_rows
+                ]
+                versions.append({
+                    "version_id": vr["version_id"],
+                    "label": vr["label"],
+                    "filename": vr["filename"],
+                    "path": vr["file_path"],
+                    "scan_status": vr["scan_status"],
+                    "stream": json.loads(vr["stream_json"]) if vr["stream_json"] else {},
+                    "deinterlace": json.loads(vr["deinterlace_json"]) if vr["deinterlace_json"] else {},
+                    "quality": json.loads(vr["quality_json"]) if vr["quality_json"] else {},
+                    "static_bugs": json.loads(vr["static_bugs_json"]) if vr["static_bugs_json"] else [],
+                    "defects": defects,
+                    "program_boundaries": json.loads(vr["program_boundaries_json"]) if vr["program_boundaries_json"] else {},
+                    "commercials": json.loads(vr["commercials_json"]) if vr["commercials_json"] else [],
+                    "show_segments": json.loads(vr["show_segments_json"]) if vr["show_segments_json"] else [],
+                    "timeline_preview": json.loads(vr["timeline_preview_json"]) if vr["timeline_preview_json"] else [],
+                })
+
+            dj_rows = conn.execute("SELECT * FROM decisions WHERE group_id = ? ORDER BY timestamp_sec", (group_id,)).fetchall()
+            difficult_judgments = [self._decision_row_to_dict(r) for r in dj_rows]
+
+        sp = self.get_artifact(group_id, "splice_plan")
+        am = self.get_artifact(group_id, "assembled_master")
+        ls = self.get_artifact(group_id, "lipsync_proof")
+        rest = self.get_artifact(group_id, "restoration")
+        rest_m = self.get_artifact(group_id, "restoration_master")
+        so = self.get_artifact(group_id, "signoff")
+
+        return {
+            "group_id": g["group_id"],
+            "title": g["title"],
+            "status": g["status"],
+            "current_stage": g["current_stage"],
+            "progress_pct": g["progress_pct"],
+            "assembly_mode": g["assembly_mode"],
+            "ollama_online": bool(g["ollama_online"]),
+            "compute_backend": g["compute_backend"],
+            "work_dir": g["work_dir"],
+            "last_error": g["last_error"],
+            "versions": versions,
+            "splice_plan": sp["metadata"] if sp else {},
+            "difficult_judgments": difficult_judgments,
+            "lossless_master": am["metadata"] if am else {},
+            "lipsync_proof": ls["metadata"] if ls else {},
+            "restoration": rest["metadata"] if rest else None,
+            "restoration_master": rest_m["metadata"] if rest_m else None,
+            "signoff": so["metadata"] if so else {
+                "signed_off": False,
+                "action": None,
+                "quarantined_files": [],
+                "timestamp": None,
+            },
+            "processing_runs": self.list_runs(group_id),
+        }

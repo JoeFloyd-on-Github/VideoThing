@@ -1,0 +1,102 @@
+{
+  "movie_title": "Midnight Signal (1080p Test Feature)",
+  "resolution": "1920x1080",
+  "source_chain": "1080i MPEG-2 TS -> 1080p H.264 MP4",
+  "movie_duration_sec": 45.0,
+  "versions": {
+    "MidnightSignal_V1_CinemaHD_Bug_DropoutAct2_BannerAct3.mp4": {
+      "path": "/home/antigravity/vidclean/samples/movie_1080p/MidnightSignal_V1_CinemaHD_Bug_DropoutAct2_BannerAct3.mp4",
+      "lead_in_sec": 4.2,
+      "post_roll_sec": 3.5,
+      "commercials_rec_sec": [
+        [
+          19.2,
+          26.0
+        ],
+        [
+          41.0,
+          49.1
+        ]
+      ],
+      "static_bug": "bottom_right (CINEMA-HD)",
+      "in_movie_defects": {
+        "dropout_movie_sec": [
+          19.0,
+          20.4
+        ],
+        "banner_movie_sec": [
+          34.0,
+          38.8
+        ]
+      }
+    },
+    "MidnightSignal_V2_PremiumNoBug_DropoutFreezeAct1.mp4": {
+      "path": "/home/antigravity/vidclean/samples/movie_1080p/MidnightSignal_V2_PremiumNoBug_DropoutFreezeAct1.mp4",
+      "lead_in_sec": 7.5,
+      "post_roll_sec": 2.0,
+      "commercials_rec_sec": [
+        [
+          22.5,
+          31.9
+        ],
+        [
+          46.9,
+          53.2
+        ]
+      ],
+      "static_bug": null,
+      "in_movie_defects": {
+        "dropout_movie_sec": [
+          4.5,
+          5.9
+        ],
+        "freeze_movie_sec": [
+          9.0,
+          10.6
+        ]
+      }
+    },
+    "MidnightSignal_V3_NoBugAct1_BlockyBannerAct2.mp4": {
+      "path": "/home/antigravity/vidclean/samples/movie_1080p/MidnightSignal_V3_NoBugAct1_BlockyBannerAct2.mp4",
+      "lead_in_sec": 1.8,
+      "post_roll_sec": 4.0,
+      "commercials_rec_sec": [
+        [
+          16.8,
+          22.6
+        ],
+        [
+          37.6,
+          44.8
+        ]
+      ],
+      "static_bug": "none in Act 1; top_right (ACTION-MAX) in Acts 2-3",
+      "in_movie_defects": {
+        "banner_movie_sec": [
+          21.0,
+          25.5
+        ],
+        "heavy_compression": true
+      }
+    },
+    "MidnightSignal_V4_BadDeinterlace_BakedCombing.mp4": {
+      "path": "/home/antigravity/vidclean/samples/movie_1080p/MidnightSignal_V4_BadDeinterlace_BakedCombing.mp4",
+      "lead_in_sec": 5.6,
+      "post_roll_sec": 1.5,
+      "commercials_rec_sec": [
+        [
+          20.6,
+          28.2
+        ],
+        [
+          43.2,
+          49.7
+        ]
+      ],
+      "static_bug": "bottom_right opaque (CLASSIC-TV)",
+      "in_movie_defects": {
+        "expected_deinterlace_class": "still_interlaced_combed"
+      }
+    }
+  }
+}

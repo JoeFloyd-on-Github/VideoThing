@@ -1,0 +1,62 @@
+cmake_minimum_required(VERSION 3.22)
+project(vidclean_core LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(VIDCLEAN_ENABLE_CUDA "Enable CUDA 12.9 acceleration kernels for Tesla P40 (sm_61)" OFF)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(AVFORMAT REQUIRED IMPORTED_TARGET libavformat)
+pkg_check_modules(AVCODEC  REQUIRED IMPORTED_TARGET libavcodec)
+pkg_check_modules(AVUTIL   REQUIRED IMPORTED_TARGET libavutil)
+pkg_check_modules(SWSCALE  REQUIRED IMPORTED_TARGET libswscale)
+pkg_check_modules(SWRESAMPLE REQUIRED IMPORTED_TARGET libswresample)
+find_package(nlohmann_json REQUIRED)
+find_package(Threads REQUIRED)
+
+set(CORE_SOURCES
+    src/main.cpp
+    src/analyzer.cpp
+    src/smartcutter.cpp
+)
+
+if(VIDCLEAN_ENABLE_CUDA)
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 17)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    # Tesla P40 is Pascal GP102 (sm_61); CUDA 12.9 is the final toolkit supporting sm_61.
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        set(CMAKE_CUDA_ARCHITECTURES 61)
+    endif()
+    list(APPEND CORE_SOURCES cuda/defect_kernels.cu)
+endif()
+
+add_executable(vidclean-core ${CORE_SOURCES})
+
+target_include_directories(vidclean-core PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(vidclean-core PRIVATE
+    PkgConfig::AVFORMAT
+    PkgConfig::AVCODEC
+    PkgConfig::AVUTIL
+    PkgConfig::SWSCALE
+    PkgConfig::SWRESAMPLE
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+)
+
+if(VIDCLEAN_ENABLE_CUDA)
+    target_compile_definitions(vidclean-core PRIVATE VIDCLEAN_HAS_CUDA=1)
+    # P40 has strong FP32/INT8 and weak FP16; optimize strictly for FP32 throughput.
+    target_compile_options(vidclean-core PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -O3>
+    )
+endif()
+
+target_compile_options(vidclean-core PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wno-unused-parameter>
+)

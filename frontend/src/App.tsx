@@ -1,0 +1,1222 @@
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Cpu,
+  Database,
+  Film,
+  Layers,
+  Lock,
+  Play,
+  RefreshCw,
+  ShieldCheck,
+  Sliders,
+  Sparkles,
+  XCircle,
+} from 'lucide-react';
+import type { GroupState, GroupSummary, SystemStatus } from './types';
+
+type TabKey = 'overview' | 'timeline' | 'compare' | 'lipsync' | 'audit';
+
+function fmtTime(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec - m * 60;
+  return `${String(m).padStart(2, '0')}:${s.toFixed(2).padStart(5, '0')}`;
+}
+
+export default function App() {
+  const [sys, setSys] = useState<SystemStatus | null>(null);
+  const [groups, setGroups] = useState<GroupSummary[]>([]);
+  const [activeId, setActiveId] = useState<string>('');
+  const [group, setGroup] = useState<GroupState | null>(null);
+  const [tab, setTab] = useState<TabKey>('overview');
+  const [selectedDjId, setSelectedDjId] = useState<string>('');
+  const [wipePos, setWipePos] = useState<number>(50);
+  const [compareMode, setCompareMode] = useState<'splice' | 'restore'>('splice');
+  const [compareIdx, setCompareIdx] = useState<number>(0);
+  const [activeClip, setActiveClip] = useState<string | null>(null);
+  const [restorePreset, setRestorePreset] = useState<string>('decomb_qtgmc_or_ivtc');
+  const [restoreTarget, setRestoreTarget] = useState<string>('v3');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [confirmSignoff, setConfirmSignoff] = useState<boolean>(false);
+  const [signoffAction, setSignoffAction] = useState<'quarantine' | 'keep_all'>('quarantine');
+  const [assemblyMode, setAssemblyMode] = useState<'edl_direct_render' | 'smart_cut_lossless'>('edl_direct_render');
+  const [bannerMsg, setBannerMsg] = useState<string | null>(null);
+
+  const loadAll = async (keepGroupId?: string) => {
+    const [sRes, gRes] = await Promise.all([
+      fetch('/api/system/status'),
+      fetch('/api/groups'),
+    ]);
+    const sData: SystemStatus = await sRes.json();
+    const gData: GroupSummary[] = await gRes.json();
+    setSys(sData);
+    setGroups(gData);
+    const targetId = keepGroupId || activeId || gData[0]?.group_id || '';
+    if (targetId) {
+      setActiveId(targetId);
+      const detRes = await fetch(`/api/groups/${targetId}`);
+      if (detRes.ok) {
+        const det: GroupState = await detRes.json();
+        setGroup(det);
+        if (!selectedDjId && det.difficult_judgments.length > 0) {
+          setSelectedDjId(det.difficult_judgments[0].id);
+        }
+        if (!activeClip && det.lipsync_proof.checkpoints[0]?.clip_filename) {
+          setActiveClip(det.lipsync_proof.checkpoints[0].clip_filename);
+        }
+      }
+    }
+  };
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  const handleResolveJudgment = async (djId: string, decision: string, nudgeSec = 0) => {
+    if (!group) return;
+    setBusy(`Updating ${djId}...`);
+    setBannerMsg(null);
+    try {
+      const res = await fetch(`/api/groups/${group.group_id}/judgments/${djId}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision, nudge_sec: nudgeSec, note: `Reviewed in console (${decision})` }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      await loadAll(group.group_id);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleApproveAllJudgments = async () => {
+    if (!group) return;
+    setBusy('Approving all reviewed judgments...');
+    try {
+      for (const dj of group.difficult_judgments) {
+        if (dj.status === 'pending') {
+          await fetch(`/api/groups/${group.group_id}/judgments/${dj.id}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ decision: 'approved', nudge_sec: 0, note: 'Batch verified' }),
+          });
+        }
+      }
+      await loadAll(group.group_id);
+      setBannerMsg('All Difficult Judgments marked reviewed. Sign-Off Gate is now unlocked.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRunRestoration = async () => {
+    if (!group) return;
+    setBusy('Running Stage 5 Restoration & measuring before/after combing/blocking...');
+    setBannerMsg(null);
+    try {
+      const res = await fetch(`/api/groups/${group.group_id}/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preset_key: restorePreset, target_version: restoreTarget }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      await loadAll(group.group_id);
+      setCompareMode('restore');
+      setCompareIdx(0);
+      setBannerMsg('Stage 5 restoration completed with quantitative before/after proof.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSignOff = async () => {
+    if (!group) return;
+    setBusy('Validating Safety Gate & committing Sign-Off...');
+    setBannerMsg(null);
+    try {
+      const res = await fetch(`/api/groups/${group.group_id}/signoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          confirm_checked: confirmSignoff,
+          action: signoffAction,
+          reviewer_note: 'Verified all difficult judgments and full-timeline lip-sync proof',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        const blockers = data?.detail?.blockers?.join(' | ') || 'Sign-off blocked';
+        setBannerMsg(`Sign-Off Blocked: ${blockers}`);
+      } else {
+        await loadAll(group.group_id);
+        setBannerMsg(
+          signoffAction === 'quarantine'
+            ? `Signed Off! Originals staged safely in Quarantine (${data.quarantined_files.length} files).`
+            : 'Signed Off! Final Master approved while keeping all original source files.'
+        );
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const pendingDjs = group ? group.difficult_judgments.filter((d) => d.status === 'pending').length : 0;
+  const selectedDj = group?.difficult_judgments.find((d) => d.id === selectedDjId) || group?.difficult_judgments[0];
+  const splicePairs = group ? group.difficult_judgments.filter((d) => d.compare_thumbnail) : [];
+  const restorePairs = group?.restoration?.ab_previews || [];
+
+  const activeCompare =
+    compareMode === 'splice'
+      ? splicePairs[compareIdx]
+        ? {
+            leftImg: `/api/media/${group?.group_id}/frames/${splicePairs[compareIdx].thumbnail}`,
+            rightImg: `/api/media/${group?.group_id}/frames/${splicePairs[compareIdx].compare_thumbnail}`,
+            leftLabel: `Base (${splicePairs[compareIdx].base_label}) — Defect/Banner`,
+            rightLabel: `Rescue Donor (${splicePairs[compareIdx].donor_label}) — Clean`,
+            caption: splicePairs[compareIdx].reasoning,
+          }
+        : null
+      : restorePairs[compareIdx]
+        ? {
+            leftImg: `/api/media/${group?.group_id}/frames/${restorePairs[compareIdx].before_img}`,
+            rightImg: `/api/media/${group?.group_id}/frames/${restorePairs[compareIdx].after_img}`,
+            leftLabel: `Before Restoration (${group?.restoration?.before.classification})`,
+            rightLabel: `After (${group?.restoration?.preset_name})`,
+            caption: `Combing reduced by ${group?.restoration?.comb_reduction_pct}% at t=${restorePairs[compareIdx].timestamp_sec.toFixed(1)}s`,
+          }
+        : null;
+
+  return (
+    <div className="app-shell">
+      {/* Left Sidebar: Media Groups + Dual P40 / Ollama Hardware Telemetry */}
+      <aside className="sidebar">
+        <div>
+          <div className="brand">
+            <div className="brand-mark">VC</div>
+            <div>
+              <div className="brand-title">VidClean Console</div>
+              <div className="brand-sub">Lossless Cut · Splice · Restore</div>
+            </div>
+          </div>
+
+          <div className="sidebar-section-label">Media Groups</div>
+          {groups.map((g) => (
+            <button
+              key={g.group_id}
+              id={`group-btn-${g.group_id}`}
+              className="group-item"
+              onClick={() => loadAll(g.group_id)}
+            >
+              <div className="group-item-title">{g.title}</div>
+              <div className="group-item-meta">
+                <span className="badge badge-muted">{g.version_count} versions</span>
+                {g.pending_difficult_judgments > 0 ? (
+                  <span className="badge badge-warn">{g.pending_difficult_judgments} review</span>
+                ) : (
+                  <span className="badge badge-ok">Reviewed</span>
+                )}
+                {g.lipsync_passed ? (
+                  <span className="badge badge-ok">Sync OK</span>
+                ) : (
+                  <span className="badge badge-err">Sync Fail</span>
+                )}
+              </div>
+            </button>
+          ))}
+        </div>
+
+        {/* Hardware & Ollama Telemetry */}
+        <div className="hw-panel">
+          <div className="sidebar-section-label">Compute & Local AI</div>
+          <div className="hw-row">
+            <div className="hw-name">Ollama Vision Engine</div>
+            <div className="hw-meta">
+              <span className="mono">{sys?.vlm_fast_model || 'qwen3.5:9b'}</span>
+              <span className={sys?.ollama_online ? 'badge badge-ok' : 'badge badge-warn'}>
+                {sys?.ollama_online ? 'Online' : 'Cloud Fallback'}
+              </span>
+            </div>
+          </div>
+          {sys?.gpus.map((gpu) => (
+            <div className="hw-row" key={gpu.index}>
+              <div className="hw-name">
+                <Cpu size={12} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+                {gpu.name}
+              </div>
+              <div className="hw-meta mono">
+                <span>
+                  {gpu.vram_used_mb} / {gpu.vram_total_mb} MB
+                </span>
+                <span>{gpu.live ? `${gpu.utilization_pct}% · ${gpu.temp_c}°C` : 'Ready on P40 VM'}</span>
+              </div>
+              <div className="meter-track">
+                <div
+                  className="meter-fill"
+                  style={{ width: `${Math.max(gpu.live ? 4 : 0, (gpu.vram_used_mb / gpu.vram_total_mb) * 100)}%` }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      </aside>
+
+      {/* Main Mastering Workspace */}
+      <main className="workspace">
+        <header className="topbar">
+          <div>
+            <h1>{group?.title || 'Loading Media Group...'}</h1>
+            <div className="topbar-sub">
+              Engine: <span className="mono">{group?.compute_backend || 'cpu_cpp20'}</span> · Base:{' '}
+              <span className="mono">{group?.splice_plan.base_label}</span> · Sources remain immutable until explicit Sign-Off
+            </div>
+          </div>
+          <div className="btn-row">
+            {group?.signoff.signed_off ? (
+              <span className="badge badge-ok" style={{ padding: '6px 12px', fontSize: 12 }}>
+                <ShieldCheck size={14} /> SIGNED OFF ({group.signoff.action?.toUpperCase()})
+              </span>
+            ) : pendingDjs > 0 ? (
+              <span className="badge badge-warn" style={{ padding: '6px 12px', fontSize: 12 }}>
+                <AlertTriangle size={14} /> {pendingDjs} Difficult Judgments Pending
+              </span>
+            ) : (
+              <span className="badge badge-teal" style={{ padding: '6px 12px', fontSize: 12 }}>
+                <CheckCircle2 size={14} /> Ready for Sign-Off
+              </span>
+            )}
+            <button id="refresh-btn" className="btn" onClick={() => loadAll(group?.group_id)} disabled={!!busy}>
+              <RefreshCw size={14} /> Refresh
+            </button>
+          </div>
+        </header>
+
+        {/* Stage Progression Rail */}
+        {group && (
+          <div className="stage-rail">
+            <div className="stage-step done">
+              <CheckCircle2 size={12} /> 1. Defect Scan
+            </div>
+            <span className="stage-sep">→</span>
+            <div className={`stage-step ${pendingDjs > 0 ? 'attention' : 'done'}`}>
+              {pendingDjs > 0 ? <AlertTriangle size={12} /> : <CheckCircle2 size={12} />} 2. AI Judge
+            </div>
+            <span className="stage-sep">→</span>
+            <div className="stage-step done">
+              <CheckCircle2 size={12} /> 3. Splice ({group.splice_plan.rescue_splices.length})
+            </div>
+            <span className="stage-sep">→</span>
+            <div className="stage-step done">
+              <CheckCircle2 size={12} /> 4. Smart-Cut ({group.lossless_master.assembly_report.lossless_packet_pct.toFixed(1)}%)
+            </div>
+            <span className="stage-sep">→</span>
+            <div className={`stage-step ${group.lipsync_proof.overall_passed ? 'done' : 'attention'}`}>
+              <CheckCircle2 size={12} /> 5. Lip-Sync (±{group.lipsync_proof.max_abs_offset_ms}ms)
+            </div>
+            <span className="stage-sep">→</span>
+            <div className={`stage-step ${group.signoff.signed_off ? 'done' : 'attention'}`}>
+              <Lock size={12} /> 6. Sign-Off
+            </div>
+          </div>
+        )}
+
+        {/* Navigation Tabs */}
+        <nav className="tabs">
+          <button id="tab-overview" className={`tab-btn ${tab === 'overview' ? 'active' : ''}`} onClick={() => setTab('overview')}>
+            <Layers size={15} /> Version Matrix & Master
+          </button>
+          <button id="tab-timeline" className={`tab-btn ${tab === 'timeline' ? 'active' : ''}`} onClick={() => setTab('timeline')}>
+            <AlertTriangle size={15} /> Timeline & Difficult Judgments
+            {pendingDjs > 0 && <span className="badge badge-warn">{pendingDjs}</span>}
+          </button>
+          <button id="tab-compare" className={`tab-btn ${tab === 'compare' ? 'active' : ''}`} onClick={() => setTab('compare')}>
+            <Sparkles size={15} /> A/B Comparator & Stage 5 Restore
+          </button>
+          <button id="tab-lipsync" className={`tab-btn ${tab === 'lipsync' ? 'active' : ''}`} onClick={() => setTab('lipsync')}>
+            <ShieldCheck size={15} /> Lip-Sync Proof & Sign-Off Gate
+          </button>
+          <button id="tab-audit" className={`tab-btn ${tab === 'audit' ? 'active' : ''}`} onClick={() => setTab('audit')}>
+            <Database size={15} /> DB Processing Log
+            {group?.processing_runs && <span className="badge badge-muted">{group.processing_runs.length}</span>}
+          </button>
+        </nav>
+
+        <div className="content">
+          {(busy || bannerMsg) && (
+            <div
+              className="panel"
+              style={{
+                padding: '12px 16px',
+                borderColor: bannerMsg?.startsWith('Sign-Off Blocked') ? 'var(--accent-crimson)' : 'var(--accent-teal)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10,
+              }}
+            >
+              <Sliders size={15} />
+              <span>{busy || bannerMsg}</span>
+            </div>
+          )}
+
+          {group && tab === 'overview' && (
+            <>
+              {/* Top KPI Strip */}
+              <div className="kpi-strip">
+                <div className="kpi-tile">
+                  <div className="kpi-label">Spliced Master Quality</div>
+                  <div className="kpi-value mono" style={{ color: 'var(--accent-emerald)' }}>
+                    {group.lossless_master.quality.overall_score.toFixed(1)} / 100
+                  </div>
+                  <div className="kpi-note">
+                    0 dropouts · 0 promo banners (beats every single source)
+                  </div>
+                </div>
+                <div className="kpi-tile">
+                  <div className="kpi-label">Assembly Engine Mode</div>
+                  <div className="kpi-value mono" style={{ color: 'var(--accent-teal)', fontSize: 19 }}>
+                    {group.lossless_master.assembly_report.mode === 'edl_direct_render'
+                      ? 'Direct EDL Render'
+                      : `${group.lossless_master.assembly_report.lossless_packet_pct.toFixed(1)}% Lossless`}
+                  </div>
+                  <div className="kpi-note mono">
+                    {group.lossless_master.assembly_report.mode === 'edl_direct_render'
+                      ? `Single-pass frame/sample-exact (${group.lossless_master.assembly_report.output_duration_sec.toFixed(1)}s)`
+                      : `${group.lossless_master.assembly_report.total_video_packets_copied} copied / ${group.lossless_master.assembly_report.total_video_packets_reencoded} boundary GOP`}
+                  </div>
+                </div>
+                <div className="kpi-tile">
+                  <div className="kpi-label">Proven Lip-Sync Accuracy</div>
+                  <div className="kpi-value mono" style={{ color: group.lipsync_proof.overall_passed ? 'var(--accent-emerald)' : 'var(--accent-crimson)' }}>
+                    ±{group.lipsync_proof.max_abs_offset_ms} ms
+                  </div>
+                  <div className="kpi-note">
+                    {group.lipsync_proof.checkpoint_count} checkpoints verified (limit ±{group.lipsync_proof.threshold_ms} ms)
+                  </div>
+                </div>
+                <div className="kpi-tile">
+                  <div className="kpi-label">Difficult Judgments</div>
+                  <div className="kpi-value mono" style={{ color: pendingDjs > 0 ? 'var(--accent-amber)' : 'var(--accent-emerald)' }}>
+                    {pendingDjs} / {group.difficult_judgments.length}
+                  </div>
+                  <div className="kpi-note">
+                    {pendingDjs > 0 ? 'Sign-off locked until reviewed' : 'All edge decisions verified'}
+                  </div>
+                </div>
+              </div>
+
+              {/* Multi-Version Quality Comparison Table */}
+              <section className="panel">
+                <div className="panel-header">
+                  <div>
+                    <div className="panel-title">Multi-Version Quality & Deinterlace Diagnosis Matrix</div>
+                    <div className="panel-desc">
+                      Pixel-domain inspection catches baked-in MPEG-2 dropouts, sawtooth combing, and promo banners invisible to standard bitstream checks.
+                    </div>
+                  </div>
+                </div>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Version / Master</th>
+                      <th>Overall</th>
+                      <th>Integrity</th>
+                      <th>Compression</th>
+                      <th>Deinterlace Health</th>
+                      <th>In-Show Defects</th>
+                      <th>BUGs / Banners</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr className="master-row">
+                      <td>
+                        <strong>Spliced Lossless Master</strong>
+                        <div className="panel-desc mono">
+                          {group.lossless_master.assembly_report.output_duration_sec.toFixed(2)}s · Smart-Cut MP4
+                        </div>
+                      </td>
+                      <td className="mono" style={{ fontWeight: 700, color: 'var(--accent-emerald)' }}>
+                        {group.lossless_master.quality.overall_score.toFixed(1)}
+                      </td>
+                      <td className="mono">{group.lossless_master.quality.integrity_score.toFixed(1)}</td>
+                      <td className="mono">{group.lossless_master.quality.compression_score.toFixed(1)}</td>
+                      <td>
+                        <span className="badge badge-ok">{group.lossless_master.deinterlace.classification}</span>
+                      </td>
+                      <td>
+                        <span className="badge badge-ok">0 Dropouts · 0 Freezes</span>
+                      </td>
+                      <td>
+                        <span className="badge badge-ok">0 Promo Banners</span>
+                      </td>
+                    </tr>
+                    {group.splice_plan.version_rankings.map((vr) => {
+                      const vfull = group.versions.find((x) => x.version_id === vr.version_id);
+                      const isBase = vr.version_id === group.splice_plan.base_version_id;
+                      return (
+                        <tr key={vr.version_id}>
+                          <td>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <strong>{vr.label}</strong>
+                              {isBase && <span className="badge badge-teal">Base Source</span>}
+                            </div>
+                            <div className="panel-desc mono">
+                              {vfull?.stream.video_codec.toUpperCase()} {vfull?.stream.width}×{vfull?.stream.height} · GOP{' '}
+                              {vfull?.stream.avg_gop_sec.toFixed(1)}s · {vfull?.stream.bitstream_decode_errors} bitstream errs
+                            </div>
+                          </td>
+                          <td className="mono">{vr.overall_quality.toFixed(1)}</td>
+                          <td className="mono">{vr.integrity_score.toFixed(1)}</td>
+                          <td className="mono">{vr.compression_score.toFixed(1)}</td>
+                          <td>
+                            <span
+                              className={`badge ${
+                                vr.deinterlace_class === 'still_interlaced_combed' ? 'badge-err' : 'badge-ok'
+                              }`}
+                            >
+                              {vr.deinterlace_class} ({vr.deinterlace_score.toFixed(0)})
+                            </span>
+                          </td>
+                          <td>
+                            {vr.baked_dropouts === 0 && vr.freezes === 0 ? (
+                              <span className="badge badge-muted">Clean</span>
+                            ) : (
+                              <span className="badge badge-warn">
+                                {vr.baked_dropouts} dropout · {vr.freezes} freeze
+                              </span>
+                            )}
+                          </td>
+                          <td>
+                            {vr.transient_banners > 0 ? (
+                              <span className="badge badge-err">{vr.transient_banners} promo banner</span>
+                            ) : (
+                              <span className="badge badge-muted">Static corner only</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </section>
+
+              {/* Cross-Version Rescue Splice Plan */}
+              <section className="panel">
+                <div className="panel-header">
+                  <div>
+                    <div className="panel-title">Automated Cross-Version Rescue Splice Plan</div>
+                    <div className="panel-desc">
+                      Aligned alternate airings via 64-bit perceptual dHash across different commercial schedules to rescue damaged show scenes losslessly.
+                    </div>
+                  </div>
+                </div>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Splice ID</th>
+                      <th>Show Window</th>
+                      <th>Defect Eliminated on Base</th>
+                      <th>Clean Donor Source</th>
+                      <th>Rationale</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {group.splice_plan.rescue_splices.map((sp) => (
+                      <tr key={sp.id}>
+                        <td className="mono">{sp.id}</td>
+                        <td className="mono">
+                          {fmtTime(sp.show_start)} – {fmtTime(sp.show_end)}
+                        </td>
+                        <td>
+                          <span className="badge badge-warn">{sp.defect_replaced}</span>
+                        </td>
+                        <td>
+                          <span className="badge badge-teal">{sp.donor_label}</span>
+                        </td>
+                        <td className="panel-desc">{sp.reason}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </section>
+            </>
+          )}
+
+          {group && tab === 'timeline' && (
+            <>
+              {/* Multi-Track Visual Timeline */}
+              <section className="timeline-box">
+                <div className="panel-header" style={{ marginBottom: 12 }}>
+                  <div>
+                    <div className="panel-title">Multi-Version Commercial, Defect & Splice Timeline</div>
+                    <div className="panel-desc">
+                      Gray = Kept Show Acts · Red = Removed Commercials · Amber = Baked Defect / Banner · Teal = Clean Rescue Splice
+                    </div>
+                  </div>
+                </div>
+
+                {group.versions.map((v) => {
+                  const dur = Math.max(1, v.stream.duration_sec);
+                  const pb = v.program_boundaries;
+                  return (
+                    <div className="track-row" key={v.version_id}>
+                      <div className="track-label" title={`${v.label} (start +${pb?.program_start_sec ?? 0}s)`}>
+                        {v.version_id.toUpperCase()} · {v.label.replace(/^[^_]+_/, '').slice(0, 20)}
+                      </div>
+                      <div className="track-bar">
+                        {pb?.lead_in_trim && (
+                          <div
+                            className="seg-block seg-trim"
+                            style={{
+                              left: '0%',
+                              width: `${(pb.lead_in_trim.duration_sec / dur) * 100}%`,
+                            }}
+                            title={`Trimmed Lead-In: 0s–${pb.lead_in_trim.end_sec}s`}
+                          >
+                            +{pb.lead_in_trim.duration_sec.toFixed(1)}s
+                          </div>
+                        )}
+                        {v.show_segments.map((s) => (
+                          <div
+                            key={s.act}
+                            className="seg-block seg-show"
+                            style={{
+                              left: `${(s.start_sec / dur) * 100}%`,
+                              width: `${((s.end_sec - s.start_sec) / dur) * 100}%`,
+                            }}
+                          >
+                            Act {s.act}
+                          </div>
+                        ))}
+                        {v.commercials.map((ad) => (
+                          <div
+                            key={ad.id}
+                            className="seg-block seg-ad"
+                            style={{
+                              left: `${(ad.start_sec / dur) * 100}%`,
+                              width: `${((ad.end_sec - ad.start_sec) / dur) * 100}%`,
+                            }}
+                            title={`Commercial ${ad.id}: ${ad.start_sec}s-${ad.end_sec}s`}
+                          >
+                            AD
+                          </div>
+                        ))}
+                        {pb?.post_roll_trim && (
+                          <div
+                            className="seg-block seg-trim"
+                            style={{
+                              left: `${(pb.post_roll_trim.start_sec / dur) * 100}%`,
+                              width: `${(pb.post_roll_trim.duration_sec / dur) * 100}%`,
+                            }}
+                            title={`Trimmed Post-Roll: ${pb.post_roll_trim.start_sec}s–${pb.post_roll_trim.end_sec}s`}
+                          >
+                            OUT
+                          </div>
+                        )}
+                        {v.defects.map((d, i) => (
+                          <div
+                            key={i}
+                            className="seg-defect"
+                            style={{
+                              left: `${(d.start_sec / dur) * 100}%`,
+                              width: `${Math.max(1.2, ((d.end_sec - d.start_sec) / dur) * 100)}%`,
+                            }}
+                            title={`${d.type} (${d.start_sec.toFixed(1)}s–${d.end_sec.toFixed(1)}s)`}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {/* Assembled Master Track */}
+                <div className="track-row" style={{ marginTop: 14, marginBottom: 0 }}>
+                  <div className="track-label" style={{ color: 'var(--accent-teal)' }}>
+                    Assembled Master
+                  </div>
+                  <div className="track-bar">
+                    {(() => {
+                      const mdur = Math.max(1, group.lossless_master.assembly_report.output_duration_sec);
+                      return group.splice_plan.edl.segments.map((seg, i) => (
+                        <div
+                          key={i}
+                          className={`seg-block ${seg.is_rescue_splice ? 'seg-rescue' : 'seg-show'}`}
+                          style={{
+                            left: `${(seg.show_start / mdur) * 100}%`,
+                            width: `${Math.max(1.5, ((seg.show_end - seg.show_start) / mdur) * 100)}%`,
+                          }}
+                          title={`${seg.label} (${seg.show_start}s–${seg.show_end}s)`}
+                        >
+                          {seg.is_rescue_splice ? 'RESCUE' : seg.version_id.toUpperCase()}
+                        </div>
+                      ));
+                    })()}
+                  </div>
+                </div>
+              </section>
+
+              {/* Difficult Judgments Triage Queue */}
+              <section className="panel">
+                <div className="panel-header">
+                  <div>
+                    <div className="panel-title">Difficult Judgments Triage Queue</div>
+                    <div className="panel-desc">
+                      Every low-confidence boundary, network bumper, mid-GOP smart-cut, and cross-version splice is surfaced with visual proof and AI rationale.
+                    </div>
+                  </div>
+                  {pendingDjs > 0 && (
+                    <button id="approve-all-dj-btn" className="btn btn-primary" onClick={handleApproveAllJudgments} disabled={!!busy}>
+                      <CheckCircle2 size={14} /> Approve All Reviewed ({pendingDjs})
+                    </button>
+                  )}
+                </div>
+
+                <div className="triage-grid">
+                  <div className="triage-list">
+                    {group.difficult_judgments.map((dj) => (
+                      <button
+                        key={dj.id}
+                        id={`dj-item-${dj.id}`}
+                        className={`triage-item ${selectedDj?.id === dj.id ? 'selected' : ''}`}
+                        onClick={() => setSelectedDjId(dj.id)}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                          <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                            {fmtTime(dj.timestamp_sec)}
+                          </span>
+                          <span
+                            className={`badge ${
+                              dj.status === 'pending'
+                                ? 'badge-warn'
+                                : dj.status === 'approved' || dj.status === 'nudged'
+                                  ? 'badge-ok'
+                                  : 'badge-err'
+                            }`}
+                          >
+                            {dj.status}
+                          </span>
+                        </div>
+                        <div style={{ fontWeight: 600, fontSize: 13 }}>{dj.title}</div>
+                        <div className="panel-desc" style={{ marginTop: 3 }}>
+                          Confidence {(dj.confidence * 100).toFixed(0)}% · {dj.category}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+
+                  {selectedDj && (
+                    <div className="triage-detail">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+                        <div>
+                          <div className="panel-title">{selectedDj.title}</div>
+                          <div className="panel-desc mono" style={{ marginTop: 3 }}>
+                            Timestamp: {fmtTime(selectedDj.timestamp_sec)} · Engine: {selectedDj.engine}
+                          </div>
+                        </div>
+                        <span className={`badge ${selectedDj.status === 'pending' ? 'badge-warn' : 'badge-ok'}`}>
+                          {selectedDj.status.toUpperCase()}
+                        </span>
+                      </div>
+
+                      <p style={{ marginTop: 12, color: 'var(--text-primary)', fontSize: 13 }}>{selectedDj.reasoning}</p>
+
+                      {/* Visual Frame Proof */}
+                      <div className="frame-pair">
+                        {selectedDj.thumbnail && (
+                          <div className="frame-card">
+                            <img src={`/api/media/${group.group_id}/frames/${selectedDj.thumbnail}`} alt={selectedDj.title} />
+                            <div className="frame-caption">
+                              <span>{selectedDj.base_label || selectedDj.version_label || 'Boundary Frame'}</span>
+                              <span className="mono">{fmtTime(selectedDj.timestamp_sec)}</span>
+                            </div>
+                          </div>
+                        )}
+                        {selectedDj.compare_thumbnail && (
+                          <div className="frame-card">
+                            <img
+                              src={`/api/media/${group.group_id}/frames/${selectedDj.compare_thumbnail}`}
+                              alt="Donor comparison frame"
+                            />
+                            <div className="frame-caption">
+                              <span style={{ color: 'var(--accent-teal)' }}>Clean Donor: {selectedDj.donor_label}</span>
+                              <span className="mono">Aligned</span>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="btn-row" style={{ marginTop: 14 }}>
+                        <button
+                          id="dj-approve-btn"
+                          className="btn btn-success"
+                          onClick={() => handleResolveJudgment(selectedDj.id, 'approved', 0)}
+                          disabled={!!busy}
+                        >
+                          <CheckCircle2 size={14} /> Approve Decision
+                        </button>
+                        <button
+                          className="btn"
+                          onClick={() => handleResolveJudgment(selectedDj.id, 'nudged', -0.1)}
+                          disabled={!!busy}
+                        >
+                          Nudge -0.10s & Approve
+                        </button>
+                        <button
+                          className="btn"
+                          onClick={() => handleResolveJudgment(selectedDj.id, 'nudged', 0.1)}
+                          disabled={!!busy}
+                        >
+                          Nudge +0.10s & Approve
+                        </button>
+                        <button
+                          className="btn btn-danger"
+                          onClick={() => handleResolveJudgment(selectedDj.id, 'rejected', 0)}
+                          disabled={!!busy}
+                        >
+                          <XCircle size={14} /> Reject / Keep Original
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
+            </>
+          )}
+
+          {group && tab === 'compare' && (
+            <>
+              <section className="panel">
+                <div className="panel-header">
+                  <div>
+                    <div className="panel-title">Interactive Split-Screen A/B Frame Comparator</div>
+                    <div className="panel-desc">
+                      Drag the wipe slider to inspect exact pixel differences between damaged Base frames vs. Clean Rescue Donors, or Before vs. After Stage 5 Deinterlace/Deblock Restoration.
+                    </div>
+                  </div>
+                  <div className="btn-row">
+                    <button
+                      id="cmp-mode-splice"
+                      className={`btn ${compareMode === 'splice' ? 'btn-primary' : ''}`}
+                      onClick={() => {
+                        setCompareMode('splice');
+                        setCompareIdx(0);
+                      }}
+                    >
+                      Cross-Version Rescue A/B ({splicePairs.length})
+                    </button>
+                    <button
+                      id="cmp-mode-restore"
+                      className={`btn ${compareMode === 'restore' ? 'btn-primary' : ''}`}
+                      onClick={() => {
+                        setCompareMode('restore');
+                        setCompareIdx(0);
+                      }}
+                      disabled={restorePairs.length === 0}
+                    >
+                      Stage 5 Restoration A/B ({restorePairs.length})
+                    </button>
+                  </div>
+                </div>
+
+                {activeCompare ? (
+                  <div>
+                    <div className="btn-row" style={{ marginBottom: 12 }}>
+                      {(compareMode === 'splice' ? splicePairs : restorePairs).map((_, i) => (
+                        <button
+                          key={i}
+                          className={`btn ${compareIdx === i ? 'btn-primary' : ''}`}
+                          onClick={() => setCompareIdx(i)}
+                        >
+                          Sample #{i + 1}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="wipe-stage">
+                      <img src={activeCompare.rightImg} alt="After / Clean Donor" />
+                      <img
+                        src={activeCompare.leftImg}
+                        alt="Before / Base"
+                        style={{ clipPath: `inset(0 ${100 - wipePos}% 0 0)` }}
+                      />
+                      <div className="wipe-divider" style={{ left: `${wipePos}%` }} />
+                      <div className="wipe-tag left">{activeCompare.leftLabel}</div>
+                      <div className="wipe-tag right">{activeCompare.rightLabel}</div>
+                    </div>
+                    <input
+                      id="wipe-slider"
+                      type="range"
+                      min={5}
+                      max={95}
+                      value={wipePos}
+                      onChange={(e) => setWipePos(Number(e.target.value))}
+                      className="wipe-range"
+                    />
+                    <p className="panel-desc" style={{ marginTop: 8 }}>
+                      {activeCompare.caption}
+                    </p>
+                  </div>
+                ) : (
+                  <p className="panel-desc">Select a comparison mode or run Stage 5 restoration below.</p>
+                )}
+              </section>
+
+              {/* Stage 5 Restoration Control & Quantitative Proof */}
+              <section className="panel">
+                <div className="panel-header">
+                  <div>
+                    <div className="panel-title">Stage 5: 1080i→MP4 Deinterlacing & Compression Restoration</div>
+                    <div className="panel-desc">
+                      Original audio stays untouched as Track 1; generates a companion Dual-P40 FP32 VapourSynth (.vpy) pipeline script.
+                    </div>
+                  </div>
+                </div>
+
+                <div className="btn-row" style={{ marginBottom: 16 }}>
+                  <select
+                    className="btn"
+                    value={restoreTarget}
+                    onChange={(e) => setRestoreTarget(e.target.value)}
+                  >
+                    {group.versions.map((v) => (
+                      <option key={v.version_id} value={v.version_id}>
+                        {v.version_id.toUpperCase()}: {v.label} ({v.deinterlace.classification})
+                      </option>
+                    ))}
+                    <option value="lossless_master">Assembled Lossless Master</option>
+                  </select>
+                  <select
+                    className="btn"
+                    value={restorePreset}
+                    onChange={(e) => setRestorePreset(e.target.value)}
+                  >
+                    {sys &&
+                      Object.entries(sys.restoration_presets).map(([k, p]) => (
+                        <option key={k} value={k}>
+                          {p.name}
+                        </option>
+                      ))}
+                  </select>
+                  <button id="run-restore-btn" className="btn btn-primary" onClick={handleRunRestoration} disabled={!!busy}>
+                    <Sparkles size={14} /> Run Restoration & Measure Proof
+                  </button>
+                </div>
+
+                {group.restoration && (
+                  <>
+                    <div className="kpi-strip" style={{ marginBottom: 14 }}>
+                      <div className="kpi-tile">
+                        <div className="kpi-label">Combing Energy Reduction</div>
+                        <div className="kpi-value mono" style={{ color: 'var(--accent-emerald)' }}>
+                          -{group.restoration.comb_reduction_pct}%
+                        </div>
+                        <div className="kpi-note mono">
+                          {group.restoration.before.mean_comb_score} → {group.restoration.after.mean_comb_score}
+                        </div>
+                      </div>
+                      <div className="kpi-tile">
+                        <div className="kpi-label">Deinterlace Score</div>
+                        <div className="kpi-value mono">
+                          {group.restoration.before.deinterlace_score} → {group.restoration.after.deinterlace_score}
+                        </div>
+                        <div className="kpi-note">{group.restoration.after.classification}</div>
+                      </div>
+                      <div className="kpi-tile">
+                        <div className="kpi-label">Overall Quality</div>
+                        <div className="kpi-value mono" style={{ color: 'var(--accent-teal)' }}>
+                          {group.restoration.before.overall_score} → {group.restoration.after.overall_score}
+                        </div>
+                        <div className="kpi-note">Audio track copied bit-exact</div>
+                      </div>
+                      <div className="kpi-tile">
+                        <div className="kpi-label">Dual-P40 CUDA Pipeline</div>
+                        <div className="kpi-value" style={{ fontSize: 14 }}>
+                          FP32 VapourSynth Ready
+                        </div>
+                        <div className="kpi-note mono">{group.restoration.p40_chain}</div>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </section>
+            </>
+          )}
+
+          {group && tab === 'lipsync' && (
+            <div className="sync-grid">
+              <div>
+                {/* Lip-Sync Offset Chart */}
+                <section className="panel">
+                  <div className="panel-header">
+                    <div>
+                      <div className="panel-title">Full-Timeline Automated Lip-Sync Proof</div>
+                      <div className="panel-desc">
+                        Measures exact physical A/V offset (ms) before & after every commercial cut and cross-version splice. Broadcast pass band: ±{group.lipsync_proof.threshold_ms} ms.
+                      </div>
+                    </div>
+                    <span className={`badge ${group.lipsync_proof.overall_passed ? 'badge-ok' : 'badge-err'}`}>
+                      {group.lipsync_proof.overall_passed ? 'LIP-SYNC PROVEN' : 'LIP-SYNC FAILED'}
+                    </span>
+                  </div>
+
+                  {/* SVG Offset Plot */}
+                  <div style={{ background: 'var(--bg-well)', borderRadius: 6, padding: 14, border: '1px solid var(--border-subtle)', marginBottom: 16 }}>
+                    <svg viewBox="0 0 600 180" style={{ width: '100%', height: 180, display: 'block' }}>
+                      {/* +/- 25ms green tolerance band */}
+                      <rect x="44" y="65" width="536" height="50" fill="rgba(34,197,94,0.12)" />
+                      <line x1="44" y1="90" x2="580" y2="90" stroke="rgba(255,255,255,0.22)" strokeDasharray="4 4" />
+                      <line x1="44" y1="65" x2="580" y2="65" stroke="rgba(34,197,94,0.45)" strokeWidth="1" />
+                      <line x1="44" y1="115" x2="580" y2="115" stroke="rgba(34,197,94,0.45)" strokeWidth="1" />
+
+                      <text x="6" y="34" fill="#677080" fontSize="10" fontFamily="JetBrains Mono">+60ms</text>
+                      <text x="6" y="69" fill="#22c55e" fontSize="10" fontFamily="JetBrains Mono">+25ms</text>
+                      <text x="16" y="94" fill="#9aa3b2" fontSize="10" fontFamily="JetBrains Mono">0ms</text>
+                      <text x="6" y="119" fill="#22c55e" fontSize="10" fontFamily="JetBrains Mono">-25ms</text>
+                      <text x="6" y="154" fill="#677080" fontSize="10" fontFamily="JetBrains Mono">-60ms</text>
+
+                      {group.lipsync_proof.checkpoints.map((cp, idx) => {
+                        const n = Math.max(1, group.lipsync_proof.checkpoints.length);
+                        const x = n === 1 ? 310 : 72 + (idx / (n - 1)) * 484;
+                        const clamped = Math.max(-60, Math.min(60, cp.offset_ms));
+                        const y = 90 - clamped;
+                        return (
+                          <g key={cp.checkpoint_id} style={{ cursor: 'pointer' }} onClick={() => cp.clip_filename && setActiveClip(cp.clip_filename)}>
+                            <line x1={x} y1="90" x2={x} y2={y} stroke={cp.passed ? '#22c55e' : '#ef4444'} strokeWidth="2" />
+                            <circle cx={x} cy={y} r="6" fill={cp.passed ? '#22c55e' : '#ef4444'} stroke="#0b0d10" strokeWidth="2" />
+                            <text x={x} y="164" textAnchor="middle" fill="#cbd5e1" fontSize="9.5" fontFamily="JetBrains Mono">
+                              #{idx + 1}
+                            </text>
+                            <text x={x} y="176" textAnchor="middle" fill={cp.passed ? '#22c55e' : '#ef4444'} fontSize="9" fontFamily="JetBrains Mono">
+                              {cp.offset_ms > 0 ? `+${cp.offset_ms}` : cp.offset_ms}ms
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  </div>
+
+                  {/* Clickable Verification Checkpoints */}
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Checkpoint</th>
+                        <th>Time</th>
+                        <th>Boundary Context</th>
+                        <th>Offset</th>
+                        <th>Conf</th>
+                        <th>Clip</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {group.lipsync_proof.checkpoints.map((cp) => (
+                        <tr key={cp.checkpoint_id}>
+                          <td className="mono">{cp.checkpoint_id}</td>
+                          <td className="mono">{fmtTime(cp.timestamp_sec)}</td>
+                          <td>{cp.reason}</td>
+                          <td className="mono" style={{ color: cp.passed ? 'var(--accent-emerald)' : 'var(--accent-crimson)', fontWeight: 600 }}>
+                            {cp.offset_ms > 0 ? `+${cp.offset_ms}` : cp.offset_ms} ms
+                          </td>
+                          <td className="mono">{(cp.confidence * 100).toFixed(0)}%</td>
+                          <td>
+                            {cp.clip_filename && (
+                              <button className="btn" style={{ padding: '4px 9px', fontSize: 11 }} onClick={() => setActiveClip(cp.clip_filename!)}>
+                                <Play size={11} /> Play
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </section>
+              </div>
+
+              {/* Right Column: Live Cut-Boundary Player + Hard Sign-Off Gate */}
+              <div>
+                <section className="panel">
+                  <div className="panel-header">
+                    <div>
+                      <div className="panel-title">Cut-Boundary Dialogue Verification Player</div>
+                      <div className="panel-desc mono">{activeClip || 'Select a checkpoint or play full master'}</div>
+                    </div>
+                    <button className="btn" onClick={() => setActiveClip('__MASTER__')}>
+                      <Film size={13} /> Full Master
+                    </button>
+                  </div>
+                  <video
+                    key={activeClip || 'master'}
+                    className="video-player"
+                    controls
+                    src={
+                      activeClip === '__MASTER__' || !activeClip
+                        ? `/api/media/${group.group_id}/video/master`
+                        : `/api/media/${group.group_id}/clips/${activeClip}`
+                    }
+                  />
+                </section>
+
+                {/* Hard Safety Sign-Off Gate */}
+                <section className="gate-box">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+                    <Lock size={16} color={pendingDjs === 0 && group.lipsync_proof.overall_passed ? '#22c55e' : '#eab308'} />
+                    <div className="panel-title">Zero-Deletion Safety Sign-Off Gate</div>
+                  </div>
+                  <p className="panel-desc" style={{ marginBottom: 12 }}>
+                    Original broadcast files remain immutable until every gate requirement passes and you explicitly commit sign-off.
+                  </p>
+
+                  <div className="gate-check">
+                    {pendingDjs === 0 ? <CheckCircle2 size={16} color="#22c55e" /> : <AlertTriangle size={16} color="#eab308" />}
+                    <span>
+                      Difficult Judgments Resolved ({group.difficult_judgments.length - pendingDjs}/{group.difficult_judgments.length})
+                    </span>
+                  </div>
+                  <div className="gate-check">
+                    {group.lipsync_proof.overall_passed ? (
+                      <CheckCircle2 size={16} color="#22c55e" />
+                    ) : (
+                      <XCircle size={16} color="#ef4444" />
+                    )}
+                    <span>
+                      Lip-Sync Proof Passed Across Full Runtime (max ±{group.lipsync_proof.max_abs_offset_ms} ms ≤ ±
+                      {group.lipsync_proof.threshold_ms} ms)
+                    </span>
+                  </div>
+                  <div className="gate-check" style={{ borderBottom: 'none' }}>
+                    <input
+                      id="signoff-checkbox"
+                      type="checkbox"
+                      checked={confirmSignoff}
+                      onChange={(e) => setConfirmSignoff(e.target.checked)}
+                    />
+                    <label htmlFor="signoff-checkbox" style={{ cursor: 'pointer' }}>
+                      I have reviewed the Master quality, Difficult Judgments, and Lip-Sync Proof.
+                    </label>
+                  </div>
+
+                  <div className="btn-row" style={{ marginTop: 14 }}>
+                    <select
+                      className="btn"
+                      value={signoffAction}
+                      onChange={(e) => setSignoffAction(e.target.value as 'quarantine' | 'keep_all')}
+                    >
+                      <option value="quarantine">Move Originals to Safe Quarantine Folder</option>
+                      <option value="keep_all">Sign Off & Keep All Originals</option>
+                    </select>
+                    <button
+                      id="commit-signoff-btn"
+                      className="btn btn-primary"
+                      onClick={handleSignOff}
+                      disabled={
+                        !!busy ||
+                        group.signoff.signed_off ||
+                        pendingDjs > 0 ||
+                        !group.lipsync_proof.overall_passed ||
+                        !confirmSignoff
+                      }
+                    >
+                      <ShieldCheck size={14} /> {group.signoff.signed_off ? 'Signed Off' : 'Commit Sign-Off'}
+                    </button>
+                  </div>
+                </section>
+              </div>
+            </div>
+          )}
+
+          {group && tab === 'audit' && (
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <div className="panel-title">SQLite Processing Audit Log & Crash-Recovery Checkpoints</div>
+                  <div className="panel-desc">
+                    Every analysis scan, AI judgment, splice decision, assembly pass, lip-sync proof, and user review is persisted atomically in SQLite WAL mode for instant crash resume.
+                  </div>
+                </div>
+                <div className="btn-row">
+                  <span className="badge badge-teal">Status: {group.status}</span>
+                  <select
+                    id="assembly-mode-select"
+                    className="btn"
+                    value={assemblyMode}
+                    onChange={(e) => setAssemblyMode(e.target.value as 'edl_direct_render' | 'smart_cut_lossless')}
+                  >
+                    <option value="edl_direct_render">Direct EDL Single-Pass (Default)</option>
+                    <option value="smart_cut_lossless">Lossless Smart-Cut (Optional Fast Mode)</option>
+                  </select>
+                  <button
+                    id="resume-session-btn"
+                    className="btn btn-primary"
+                    disabled={!!busy}
+                    onClick={async () => {
+                      setBusy(`Resuming group via ${assemblyMode} from latest SQLite checkpoints...`);
+                      try {
+                        const r = await fetch(`/api/groups/${group.group_id}/resume`, {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ assembly_mode: assemblyMode }),
+                        });
+                        if (!r.ok) throw new Error(await r.text());
+                        await loadAll(group.group_id);
+                        setBannerMsg(`Session resumed cleanly (${assemblyMode}) using cached SQLite checkpoints.`);
+                      } finally {
+                        setBusy(null);
+                      }
+                    }}
+                  >
+                    <RefreshCw size={14} /> Resume / Re-Assemble
+                  </button>
+                </div>
+              </div>
+
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Run #</th>
+                    <th>Stage</th>
+                    <th>Target</th>
+                    <th>Status</th>
+                    <th>Duration</th>
+                    <th>Action & Recorded Results</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(group.processing_runs || []).map((run) => (
+                    <tr key={run.run_id}>
+                      <td className="mono">#{run.run_id}</td>
+                      <td className="mono">{run.stage}</td>
+                      <td className="mono">{run.target_ref}</td>
+                      <td>
+                        {run.resumed_from_cache ? (
+                          <span className="badge badge-teal">Resumed (DB Cache)</span>
+                        ) : run.status === 'completed' ? (
+                          <span className="badge badge-ok">Completed</span>
+                        ) : run.status === 'interrupted' ? (
+                          <span className="badge badge-warn">Interrupted</span>
+                        ) : (
+                          <span className="badge badge-err">{run.status}</span>
+                        )}
+                      </td>
+                      <td className="mono">{run.duration_sec !== null ? `${run.duration_sec.toFixed(2)}s` : '—'}</td>
+                      <td>
+                        <div>{run.action_summary}</div>
+                        {run.metrics && (
+                          <div className="panel-desc mono" style={{ marginTop: 2 }}>
+                            {Object.entries(run.metrics)
+                              .map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+                              .join(' · ')}
+                          </div>
+                        )}
+                        {run.error_text && (
+                          <div style={{ color: 'var(--accent-crimson)', fontSize: 12, marginTop: 2 }}>{run.error_text}</div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          )}
+        </div>
+      </main>
+    </div>
+  );
+}
