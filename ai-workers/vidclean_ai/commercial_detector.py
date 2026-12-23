@@ -41,6 +41,43 @@ def _nearest_keyframe_distance(keyframes: list[float], t: float) -> float:
     return float(min(abs(kf - t) for kf in keyframes))
 
 
+def apply_conservative_commercial_shrink(
+    commercials: list[dict[str, Any]],
+    duration_sec: float,
+) -> list[dict[str, Any]]:
+    """
+    Mode 1 (Fully Automatic Conservative Batch):
+    Whenever a commercial boundary has uncertainty (needs_review, low confidence, missing fade ramp,
+    or unsnapped black/silence gate), shrink the removal window INWARD so original program content
+    is never accidentally cut. Very low-confidence or over-shrunk breaks (< 20s) are skipped.
+    """
+    safe_breaks: list[dict[str, Any]] = []
+    for c in commercials:
+        sig = c.get("signals") or {}
+        conf = float(c.get("confidence", 0.8))
+        if conf < 0.65:
+            continue  # Too uncertain for unattended auto-cut; preserve original content
+        s_t = float(c["start_sec"])
+        e_t = float(c["end_sec"])
+        s_uncertain = (not sig.get("snapped_start_black_silence", True)) or float(sig.get("start_fade_score", 0.5)) < 0.25 or conf < 0.85
+        e_uncertain = (not sig.get("snapped_end_black_silence", True)) or float(sig.get("end_fade_score", 0.5)) < 0.20 or bool(sig.get("deep_inspected_end")) or conf < 0.85
+
+        shrink_s = 3.0 if s_uncertain else 0.0
+        shrink_e = 3.5 if e_uncertain else 0.0
+        new_s = min(duration_sec, s_t + shrink_s)
+        new_e = max(0.0, e_t - shrink_e)
+        if new_e - new_s < 20.0:
+            continue
+        item = dict(c)
+        item["start_sec"] = round(new_s, 3)
+        item["end_sec"] = round(new_e, 3)
+        item["duration_sec"] = round(new_e - new_s, 3)
+        item["origin"] = "conservative_shrunk" if (shrink_s > 0.0 or shrink_e > 0.0) else "auto"
+        item["conservative_shrink_sec"] = {"start": shrink_s, "end": shrink_e}
+        safe_breaks.append(item)
+    return safe_breaks
+
+
 def detect_commercials(
     analysis: dict[str, Any],
     judge: OllamaJudge | None = None,
@@ -48,6 +85,8 @@ def detect_commercials(
     max_ad_sec: float = 360.0,
     progress_cb: Any = None,
     cancel_check: Any = None,
+    conservative_mode: bool = False,
+    stream_progress_cb: Any = None,
 ) -> dict[str, Any]:
     """
     Detect commercial breaks using black-frame/silence gates, loudness shifts,
@@ -79,7 +118,9 @@ def detect_commercials(
             if cancel_check:
                 cancel_check()
             try:
-                cd = store.comdetect_from_vram(video_path, compute_gpu=0, prefer_storage_gpu=-1)
+                cd = store.comdetect_from_vram(
+                    video_path, compute_gpu=0, prefer_storage_gpu=-1, progress_cb=stream_progress_cb
+                )
             except Exception:
                 cd = None
 
@@ -165,6 +206,8 @@ def detect_commercials(
                             "status": "pending" if (needs_rev or no_end_fade) else "approved",
                             "recommended_action": "cut_commercial",
                         })
+                    if conservative_mode:
+                        commercials_out = apply_conservative_commercial_shrink(commercials_out, duration)
                     show_segs_out: list[dict[str, Any]] = []
                     cur_t = 0.0
                     for idx_c, ad in enumerate(commercials_out):

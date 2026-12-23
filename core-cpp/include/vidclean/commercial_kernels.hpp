@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -162,9 +163,19 @@ CommDetectResult run_commercial_signal_detection(
     int cuda_device = 0
 );
 
+using ComdetectProgressFn = std::function<void(
+    int64_t frames_done,
+    int64_t total_frames,
+    double fps,
+    double current_pts_sec,
+    double duration_sec,
+    const char* stage_label
+)>;
+
 CommDetectResult run_commercial_signal_detection_tiered(
     const TieredMemoryBuffer& buf,
-    int cuda_device = 0
+    int cuda_device = 0,
+    ComdetectProgressFn progress_cb = nullptr
 );
 
 } // namespace vidclean

@@ -852,6 +852,17 @@ def get_frame_at_timestamp(group_id: str, ts: float, version_id: str | None = No
         raise HTTPException(status_code=404, detail="Source video not found")
 
     safe_ts = max(0.0, float(ts))
+    # Fast GPU-VRAM path (~15 ms, zero ffmpeg subprocesses, zero disk reads once ingested!)
+    try:
+        from vidclean_ai.gpu_store import GpuVideoStore
+        store = GpuVideoStore.instance()
+        if store.available:
+            jpg = store.extract_frame_jpeg(str(target_v["path"]), safe_ts, width=640, height=360, ingest_if_missing=True)
+            if jpg:
+                return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    except Exception:
+        pass
+
     cmd = [
         "ffmpeg", "-y", "-v", "error",
         "-ss", f"{safe_ts:.3f}",
@@ -865,6 +876,28 @@ def get_frame_at_timestamp(group_id: str, ts: float, version_id: str | None = No
     if res.returncode != 0 or not res.stdout:
         raise HTTPException(status_code=500, detail="Failed to extract preview frame")
     return Response(content=res.stdout, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/groups/{group_id}/live-frame")
+def get_live_processing_frame(group_id: str):
+    """
+    Return the live 480x270 preview frame at the exact timestamp (`current_pts_sec`) where
+    the GPU is currently working, decoded directly from GPU VRAM.
+    """
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="Group not found")
+    versions = g.get("versions") or []
+    if not versions:
+        raise HTTPException(status_code=404, detail="No source video")
+    telem = get_live_telemetry(group_id) or {}
+    pts = float(telem.get("current_pts_sec") or 0.0)
+    from vidclean_ai.gpu_store import GpuVideoStore
+    store = GpuVideoStore.instance()
+    jpg = store.extract_frame_jpeg(str(versions[0]["path"]), pts, width=480, height=270, ingest_if_missing=False) if store.available else None
+    if not jpg:
+        raise HTTPException(status_code=404, detail="Live preview not ready")
+    return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/groups/{group_id}/nudge-clip")

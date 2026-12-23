@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -9,6 +10,15 @@ namespace vidclean {
 
 class TieredMemoryBuffer;
 
+using ProgressCallbackFn = std::function<void(
+    int64_t frames_done,
+    int64_t total_frames,
+    double fps,
+    double current_pts_sec,
+    double duration_sec,
+    const char* stage_label
+)>;
+
 struct RemasterOptions {
     bool enable_decomb = true;      // Motion-adaptive ELA decombing in GPU VRAM
     bool enable_deblock = true;     // Adaptive 8x8 block-boundary deblocking in GPU VRAM
@@ -16,6 +26,7 @@ struct RemasterOptions {
     int compute_gpu = 0;            // GPU for NVDEC + CUDA repair + NVENC
     int prefer_storage_gpu = -1;    // GPU for output TieredMemoryBuffer (-1 = auto)
     std::string output_label = "remastered.mp4";
+    ProgressCallbackFn progress_cb; // Optional live progress callback (~2 Hz)
 };
 
 struct RemasterResult {

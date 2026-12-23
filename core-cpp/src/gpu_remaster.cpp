@@ -270,6 +270,12 @@ RemasterResult remaster_tiered_segments(
     AVFrame* out_fr = av_frame_alloc();
 
     double timeline_offset = 0.0;
+    double total_keep_dur = 0.0;
+    for (const auto& [ss, se] : keep_segments) {
+        if (se > ss + 0.05) total_keep_dur += (se - ss);
+    }
+    int64_t est_total_frames = std::max<int64_t>(1, (int64_t)std::llround(total_keep_dur * av_q2d(src_fps)));
+    auto last_cb_t = std::chrono::steady_clock::now();
     int64_t last_v_pts = -1;
     int64_t last_a_pts = -1;
     int64_t frames_encoded = 0;
@@ -321,6 +327,21 @@ RemasterResult remaster_tiered_segments(
                         if (avcodec_send_frame(venc, out_fr) == 0) {
                             drain_encoder(venc, ofmt, out_vst, enc_pkt);
                             frames_encoded++;
+                            if (opts.progress_cb && (frames_encoded % 60 == 0)) {
+                                auto now = std::chrono::steady_clock::now();
+                                if (std::chrono::duration<double>(now - last_cb_t).count() >= 0.4) {
+                                    double el = std::max(0.05, std::chrono::duration<double>(now - t0).count());
+                                    opts.progress_cb(
+                                        frames_encoded,
+                                        std::max(frames_encoded, est_total_frames),
+                                        (double)frames_encoded / el,
+                                        t,
+                                        total_keep_dur,
+                                        "GPU Remaster (NVDEC -> CUDA Repair -> NVENC)"
+                                    );
+                                    last_cb_t = now;
+                                }
+                            }
                         }
                     }
                 }

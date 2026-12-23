@@ -49,12 +49,22 @@ int vidclean_release_buffer(int64_t handle) {
 }
 
 char* vidclean_comdetect_handle(int64_t handle, int compute_gpu) {
+    return vidclean_comdetect_handle_ex(handle, compute_gpu, nullptr, nullptr);
+}
+
+char* vidclean_comdetect_handle_ex(int64_t handle, int compute_gpu, VidcleanProgressCb progress_cb, void* user_data) {
     auto buf = vidclean::TieredVideoStore::instance().get(handle);
     if (!buf) {
         return dup_cstr(json({{"error", "invalid_handle"}}).dump());
     }
     try {
-        auto res = vidclean::run_commercial_signal_detection_tiered(*buf, compute_gpu);
+        vidclean::ComdetectProgressFn cb = nullptr;
+        if (progress_cb) {
+            cb = [progress_cb, user_data](int64_t f, int64_t tot, double fps, double pts, double dur, const char* lbl) {
+                progress_cb(f, tot, fps, pts, dur, lbl, user_data);
+            };
+        }
+        auto res = vidclean::run_commercial_signal_detection_tiered(*buf, compute_gpu, std::move(cb));
         json j;
         j["compute_backend"] = res.compute_backend;
         j["storage_tier"] = vidclean::memory_tier_name(buf->tier());
@@ -108,6 +118,23 @@ char* vidclean_remaster_handle(
     int compute_gpu,
     int prefer_storage_gpu
 ) {
+    return vidclean_remaster_handle_ex(
+        src_handle, segments_json, enable_decomb, enable_deblock,
+        target_bitrate_kbps, compute_gpu, prefer_storage_gpu, nullptr, nullptr
+    );
+}
+
+char* vidclean_remaster_handle_ex(
+    int64_t src_handle,
+    const char* segments_json,
+    int enable_decomb,
+    int enable_deblock,
+    int target_bitrate_kbps,
+    int compute_gpu,
+    int prefer_storage_gpu,
+    VidcleanProgressCb progress_cb,
+    void* user_data
+) {
     auto src = vidclean::TieredVideoStore::instance().get(src_handle);
     if (!src) {
         return dup_cstr(json({{"error", "invalid_src_handle"}}).dump());
@@ -129,6 +156,11 @@ char* vidclean_remaster_handle(
         opts.compute_gpu = compute_gpu;
         opts.prefer_storage_gpu = prefer_storage_gpu;
         opts.output_label = src->source_path() + "#remastered.mp4";
+        if (progress_cb) {
+            opts.progress_cb = [progress_cb, user_data](int64_t f, int64_t tot, double fps, double pts, double dur, const char* lbl) {
+                progress_cb(f, tot, fps, pts, dur, lbl, user_data);
+            };
+        }
 
         auto r = vidclean::remaster_tiered_segments(*src, segs, opts);
         json j = {

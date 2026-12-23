@@ -17,9 +17,21 @@ char* vidclean_get_buffer_info(int64_t handle);
 // Release a resident buffer from GPU VRAM / Host RAM. Returns 1 if released, 0 if not found.
 int vidclean_release_buffer(int64_t handle);
 
+// Live progress callback invoked periodically from C++/CUDA loops (safe to call into Python ctypes)
+typedef void (*VidcleanProgressCb)(
+    int64_t frames_done,
+    int64_t total_frames,
+    double fps,
+    double current_pts_sec,
+    double duration_sec,
+    const char* stage_label,
+    void* user_data
+);
+
 // Run Zero-Copy NVDEC -> CUDA commercial detection directly from a resident TieredMemoryBuffer
 // (zero disk reads!). Returns JSON string (caller must free with vidclean_free_string).
 char* vidclean_comdetect_handle(int64_t handle, int compute_gpu);
+char* vidclean_comdetect_handle_ex(int64_t handle, int compute_gpu, VidcleanProgressCb progress_cb, void* user_data);
 
 // Fused Zero-Copy GPU Cut + Artifact Repair (ELA decomb + 8x8 deblock) + NVENC Remaster:
 // Reads kept show segments from `src_handle` (VRAM), repairs & encodes on `compute_gpu`,
@@ -34,6 +46,17 @@ char* vidclean_remaster_handle(
     int target_bitrate_kbps,
     int compute_gpu,
     int prefer_storage_gpu
+);
+char* vidclean_remaster_handle_ex(
+    int64_t src_handle,
+    const char* segments_json,
+    int enable_decomb,
+    int enable_deblock,
+    int target_bitrate_kbps,
+    int compute_gpu,
+    int prefer_storage_gpu,
+    VidcleanProgressCb progress_cb,
+    void* user_data
 );
 
 // Flush a resident TieredMemoryBuffer to disk ONCE, optionally shifting audio timestamps losslessly

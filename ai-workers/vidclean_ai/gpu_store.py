@@ -16,7 +16,18 @@ import json
 import os
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+VIDCLEAN_PROGRESS_CB = ctypes.CFUNCTYPE(
+    None,
+    ctypes.c_int64,   # frames_done
+    ctypes.c_int64,   # total_frames
+    ctypes.c_double,  # fps
+    ctypes.c_double,  # current_pts_sec
+    ctypes.c_double,  # duration_sec
+    ctypes.c_char_p,  # stage_label
+    ctypes.c_void_p,  # user_data
+)
 
 
 class GpuVideoStore:
@@ -56,6 +67,11 @@ class GpuVideoStore:
             lib.vidclean_comdetect_handle.argtypes = [ctypes.c_int64, ctypes.c_int]
             lib.vidclean_comdetect_handle.restype = ctypes.c_void_p
 
+            lib.vidclean_comdetect_handle_ex.argtypes = [
+                ctypes.c_int64, ctypes.c_int, VIDCLEAN_PROGRESS_CB, ctypes.c_void_p,
+            ]
+            lib.vidclean_comdetect_handle_ex.restype = ctypes.c_void_p
+
             lib.vidclean_remaster_handle.argtypes = [
                 ctypes.c_int64,
                 ctypes.c_char_p,
@@ -66,6 +82,19 @@ class GpuVideoStore:
                 ctypes.c_int,
             ]
             lib.vidclean_remaster_handle.restype = ctypes.c_void_p
+
+            lib.vidclean_remaster_handle_ex.argtypes = [
+                ctypes.c_int64,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                VIDCLEAN_PROGRESS_CB,
+                ctypes.c_void_p,
+            ]
+            lib.vidclean_remaster_handle_ex.restype = ctypes.c_void_p
 
             lib.vidclean_flush_buffer_to_file.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_double]
             lib.vidclean_flush_buffer_to_file.restype = ctypes.c_int
@@ -135,11 +164,22 @@ class GpuVideoStore:
         video_path: str,
         compute_gpu: int = 0,
         prefer_storage_gpu: int = -1,
+        progress_cb: Callable[[int, int, float, float, float, str], None] | None = None,
     ) -> dict[str, Any]:
         """Ingest `video_path` once into GPU VRAM (if not already resident) and run zero-copy NVDEC comdetect."""
         info = self.ingest_file(video_path, prefer_storage_gpu=prefer_storage_gpu)
         handle = int(info["handle"])
-        res = self._take_json_ptr(self._lib.vidclean_comdetect_handle(handle, int(compute_gpu)))
+        if progress_cb is not None:
+            def _cb(f: int, tot: int, fps: float, pts: float, dur: float, lbl: bytes, _ud: Any) -> None:
+                try:
+                    progress_cb(int(f), int(tot), float(fps), float(pts), float(dur), lbl.decode("utf-8", errors="ignore") if lbl else "")
+                except Exception:
+                    pass
+            c_cb = VIDCLEAN_PROGRESS_CB(_cb)
+            ptr = self._lib.vidclean_comdetect_handle_ex(handle, int(compute_gpu), c_cb, None)
+        else:
+            ptr = self._lib.vidclean_comdetect_handle(handle, int(compute_gpu))
+        res = self._take_json_ptr(ptr)
         if "error" in res:
             raise RuntimeError(f"GPU comdetect failed: {res['error']}")
         res["ingest_info"] = info
@@ -154,6 +194,7 @@ class GpuVideoStore:
         target_bitrate_kbps: int = 0,
         compute_gpu: int = 0,
         prefer_storage_gpu: int = -1,
+        progress_cb: Callable[[int, int, float, float, float, str], None] | None = None,
     ) -> dict[str, Any]:
         """
         Fused Zero-Copy GPU Cut + Artifact Repair (ELA decomb + 8x8 deblock) + NVENC Remaster.
@@ -163,20 +204,60 @@ class GpuVideoStore:
         info = self.ingest_file(video_path, prefer_storage_gpu=prefer_storage_gpu)
         src_handle = int(info["handle"])
         seg_json = json.dumps([[float(s), float(e)] for s, e in keep_segments]).encode("utf-8")
-        res = self._take_json_ptr(
-            self._lib.vidclean_remaster_handle(
-                src_handle,
-                seg_json,
-                1 if enable_decomb else 0,
-                1 if enable_deblock else 0,
-                int(target_bitrate_kbps),
-                int(compute_gpu),
-                int(prefer_storage_gpu),
+        if progress_cb is not None:
+            def _cb(f: int, tot: int, fps: float, pts: float, dur: float, lbl: bytes, _ud: Any) -> None:
+                try:
+                    progress_cb(int(f), int(tot), float(fps), float(pts), float(dur), lbl.decode("utf-8", errors="ignore") if lbl else "")
+                except Exception:
+                    pass
+            c_cb = VIDCLEAN_PROGRESS_CB(_cb)
+            ptr = self._lib.vidclean_remaster_handle_ex(
+                src_handle, seg_json,
+                1 if enable_decomb else 0, 1 if enable_deblock else 0,
+                int(target_bitrate_kbps), int(compute_gpu), int(prefer_storage_gpu),
+                c_cb, None,
             )
-        )
+        else:
+            ptr = self._lib.vidclean_remaster_handle(
+                src_handle, seg_json,
+                1 if enable_decomb else 0, 1 if enable_deblock else 0,
+                int(target_bitrate_kbps), int(compute_gpu), int(prefer_storage_gpu),
+            )
+        res = self._take_json_ptr(ptr)
         if "error" in res:
             raise RuntimeError(f"GPU remaster failed: {res['error']}")
         return res
+
+    def extract_frame_jpeg(
+        self,
+        video_path: str,
+        ts_sec: float,
+        width: int = 640,
+        height: int = 360,
+        quality: int = 85,
+        ingest_if_missing: bool = False,
+        compute_gpu: int = 0,
+    ) -> bytes | None:
+        """Decode a single resized JPEG preview frame directly from GPU VRAM (~15 ms, zero ffmpeg subprocesses!)."""
+        if not self._lib:
+            return None
+        canon = str(Path(video_path).resolve())
+        with self._lock:
+            handle = self._handles.get(canon)
+        if handle is None:
+            if not ingest_if_missing:
+                return None
+            info = self.ingest_file(canon)
+            handle = int(info["handle"])
+        frames = self.extract_video_bgr24(
+            handle, max(0.0, float(ts_sec)), duration_sec=0.25, target_fps=10.0,
+            width=width, height=height, compute_gpu=compute_gpu,
+        )
+        if frames is None or len(frames) == 0:
+            return None
+        import cv2
+        ok, enc = cv2.imencode(".jpg", frames[0], [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        return bytes(enc) if ok else None
 
     def release_handle(self, handle: int) -> bool:
         if not self._lib:

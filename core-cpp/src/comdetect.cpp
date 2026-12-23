@@ -518,7 +518,8 @@ namespace {
 CommDetectResult run_comdetect_on_format(
     AVFormatContext* fmt,
     const std::string& label_path,
-    int cuda_device
+    int cuda_device,
+    ComdetectProgressFn progress_cb = nullptr
 ) {
     auto t_start = std::chrono::steady_clock::now();
     CommDetectResult result;
@@ -628,6 +629,9 @@ CommDetectResult run_comdetect_on_format(
     AVPacket* pkt = av_packet_alloc();
     AVFrame* fr = av_frame_alloc();
     std::vector<float> swr_tmp(16384);
+    auto last_cb_t = std::chrono::steady_clock::now();
+    int64_t kf_count = 0;
+    int64_t est_total_kf = std::max<int64_t>(1, (int64_t)(duration_sec / 2.5));
 
     while (av_read_frame(fmt, pkt) >= 0) {
         if (pkt->stream_index == vst_idx) {
@@ -637,8 +641,17 @@ CommDetectResult run_comdetect_on_format(
                     double t = ts_to_sec(bts, vst->time_base);
                     bool is_gpu = (fr->format == AV_PIX_FMT_CUDA);
                     if (engine.stage_y_plane(fr->data[0], fr->linesize[0], fr->width, fr->height, t, is_gpu)) {
+                        kf_count++;
                         if (engine.staged_count() >= 64) {
                             engine.flush_video_batch(video_samples);
+                        }
+                        if (progress_cb) {
+                            auto now = std::chrono::steady_clock::now();
+                            if (std::chrono::duration<double>(now - last_cb_t).count() >= 0.4) {
+                                double el = std::max(0.05, std::chrono::duration<double>(now - t_start).count());
+                                progress_cb(kf_count, std::max(kf_count, est_total_kf), (double)kf_count / el, t, duration_sec, "Commercial Detection: GPU Signal Scan");
+                                last_cb_t = now;
+                            }
                         }
                     }
                 }
@@ -1044,13 +1057,14 @@ CommDetectResult run_commercial_signal_detection(
 
 CommDetectResult run_commercial_signal_detection_tiered(
     const TieredMemoryBuffer& buf,
-    int cuda_device
+    int cuda_device,
+    ComdetectProgressFn progress_cb
 ) {
     TieredAvFormat tav;
     if (!tav.open(buf)) {
         throw std::runtime_error("Failed to open TieredMemoryBuffer via custom AVIOContext: " + buf.source_path());
     }
-    return run_comdetect_on_format(tav.fmt, buf.source_path(), cuda_device);
+    return run_comdetect_on_format(tav.fmt, buf.source_path(), cuda_device, std::move(progress_cb));
 }
 
 } // namespace vidclean
