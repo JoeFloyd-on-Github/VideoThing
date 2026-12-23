@@ -26,6 +26,20 @@ namespace {
 
 constexpr const char* kCornerNames[4] = {"top_left", "top_right", "bottom_left", "bottom_right"};
 
+// Adaptive video brightness distribution learned from the recording itself (zero hard black thresholds!)
+struct LumaStats {
+    float floor_p02 = 16.0f;   // 2nd percentile average picture brightness (auto-discovers Y=0, Y=16, or lifted black)
+    float median_p50 = 90.0f;  // median average picture brightness
+    float range = 74.0f;       // max(25.0, median_p50 - floor_p02)
+};
+
+// Smooth, continuous adaptive darkness score in [0, 1] relative to the video's own brightness floor.
+inline float adaptive_darkness(float luma_mean, const LumaStats& ls) {
+    float excess = std::max(0.0f, luma_mean - ls.floor_p02);
+    float norm = excess / std::max(12.0f, 0.30f * ls.range);
+    return std::exp(-2.5f * norm * norm);
+}
+
 double ts_to_sec(int64_t ts, AVRational tb) {
     if (ts == AV_NOPTS_VALUE) return 0.0;
     return (double)ts * av_q2d(tb);
@@ -73,7 +87,7 @@ bool grab_luma_at(
     return got;
 }
 
-// Snap a boundary `est_sec` within +/-window_sec to exact black-frame + silence + fade-gate frame
+// Snap a boundary `est_sec` within +/-window_sec using adaptive brightness troughs + multi-metric confirmation
 double snap_boundary_exact(
     AVFormatContext* fmt,
     AVCodecContext* dec,
@@ -84,6 +98,7 @@ double snap_boundary_exact(
     bool is_start,
     CudaCommercialEngine& engine,
     int dom_corner,
+    const LumaStats& luma_stats,
     bool& snapped_black_sil,
     float& out_fade_score,
     double sample_step_sec = 0.095
@@ -174,13 +189,37 @@ done_decode:
         return best;
     };
 
-    // === BIDIRECTIONAL TIME-SYMMETRIC GATE DETECTOR ===
-    // A fade-in from commercial (END) is the exact time-reversal of a fade-out to commercial (START).
-    // For END (`!is_start`), reverse the frame sequence so BOTH directions run the exact same
-    // Show -> Fade-to-Black -> Pure-Black + Deep-Silence Core -> Commercial detector!
+    auto audio_rms_mean = [&](double t0, double t1) -> float {
+        int a = std::max(0, (int)std::floor(std::min(t0, t1) * 10.0));
+        int b = std::min((int)audio_bins.size() - 1, (int)std::ceil(std::max(t0, t1) * 10.0));
+        if (a > b) return -30.0f;
+        float s = 0.0f;
+        for (int k = a; k <= b; ++k) s += audio_bins[k].rms_db;
+        return s / (float)(b - a + 1);
+    };
+
+    // === BIDIRECTIONAL ADAPTIVE BRIGHTNESS-TROUGH + MULTI-METRIC CONFIRMATION ===
+    // Avoids hard black thresholds: detects local average picture brightness troughs relative to
+    // the video's own brightness distribution (`luma_stats`) and local window brightness (`win_p75`),
+    // and REQUIRES independent corroboration (audio silence, loudness shift, visual cut, or BUG change).
     std::vector<CommVideoSample> dir_samples = samples;
     if (!is_start) {
         std::reverse(dir_samples.begin(), dir_samples.end());
+    }
+
+    // Compute local window 75th-percentile brightness so troughs are judged relative to surrounding picture
+    std::vector<float> win_lumas;
+    win_lumas.reserve(dir_samples.size());
+    for (const auto& s : dir_samples) win_lumas.push_back(s.luma_mean);
+    std::nth_element(win_lumas.begin(), win_lumas.begin() + (win_lumas.size() * 3) / 4, win_lumas.end());
+    float win_p75 = std::max(luma_stats.floor_p02 + 15.0f, win_lumas[(win_lumas.size() * 3) / 4]);
+
+    // Continuous adaptive darkness curve combining global floor proximity & local brightness drop
+    std::vector<float> dark_curve(dir_samples.size(), 0.0f);
+    for (size_t i = 0; i < dir_samples.size(); ++i) {
+        float d_global = adaptive_darkness(dir_samples[i].luma_mean, luma_stats);
+        float d_local = std::clamp((win_p75 - dir_samples[i].luma_mean) / std::max(18.0f, win_p75 - luma_stats.floor_p02), 0.0f, 1.0f);
+        dark_curve[i] = 0.65f * d_global + 0.35f * d_local * d_local;
     }
 
     int best_gate_start = -1, best_gate_end = -1;
@@ -188,21 +227,32 @@ done_decode:
     float best_gate_fade = 0.0f;
     int ramp_samples = std::max(4, (int)std::round(1.2 / std::max(0.02, sample_step_sec)));
     for (size_t i = 0; i < dir_samples.size(); ) {
-        if (dir_samples[i].black_score >= 0.78f) {
+        if (dark_curve[i] >= 0.55f) {
             size_t j = i;
             float max_sil = 0.0f;
-            while (j < dir_samples.size() && dir_samples[j].black_score >= 0.72f) {
+            float max_dark = 0.0f;
+            float mean_dark = 0.0f;
+            while (j < dir_samples.size() && dark_curve[j] >= 0.42f) {
                 max_sil = std::max(max_sil, audio_sil_near(dir_samples[j].pts_sec));
+                max_dark = std::max(max_dark, dark_curve[j]);
+                mean_dark += dark_curve[j];
                 j++;
             }
+            mean_dark /= (float)std::max<size_t>(1, j - i);
             double gate_dur = std::abs(dir_samples[j - 1].pts_sec - dir_samples[i].pts_sec) + sample_step_sec;
             double gate_mid = 0.5 * (dir_samples[i].pts_sec + dir_samples[j - 1].pts_sec);
 
-            // Measure directional fade-out ramp immediately preceding the gate (up to 1.2s).
-            // In forward time this detects Show -> Fade-Out -> Black;
-            // in reverse time this identically detects Black -> Fade-In -> Show!
+            // Locate the adaptive flat-bottom core inside [i..j-1] relative to this trough's own minimum brightness
+            float min_y = dir_samples[i].luma_mean;
+            for (size_t k = i; k < j; ++k) min_y = std::min(min_y, dir_samples[k].luma_mean);
+            float core_tol = std::max(2.5f, 0.06f * luma_stats.range);
+            size_t c_start = i;
+            while (c_start + 1 < j && dir_samples[c_start].luma_mean > min_y + core_tol) c_start++;
+
+            // 1. Directional brightness ramp immediately entering the flat-bottom core
+            //    (Show fade-out in forward / Show fade-in in reverse!)
             float fade_ramp_score = 0.0f;
-            int pre_end = (int)i;
+            int pre_end = (int)c_start;
             int pre_start = std::max(0, pre_end - ramp_samples);
             if (pre_end - pre_start >= 3) {
                 int dec_steps = 0, total_steps = 0;
@@ -212,16 +262,45 @@ done_decode:
                         dec_steps++;
                     }
                 }
-                float drop_mag = std::clamp((dir_samples[pre_start].luma_mean - dir_samples[pre_end].luma_mean) / 35.0f, 0.0f, 1.0f);
+                float drop_mag = std::clamp(
+                    (dir_samples[pre_start].luma_mean - dir_samples[pre_end].luma_mean) / std::max(20.0f, 0.45f * luma_stats.range),
+                    0.0f, 1.0f
+                );
                 float mono_frac = (total_steps > 0) ? ((float)dec_steps / (float)total_steps) : 0.0f;
                 fade_ramp_score = drop_mag * mono_frac;
             }
 
-            double g_sc = 5.0 * max_sil
-                        + 3.0 * std::min(1.5, gate_dur)
+            // 2. Independent non-brightness corroboration metrics (brightness drop alone is NEVER sufficient!)
+            //    a) Audio silence / deep-silence gate (`max_sil`)
+            //    b) Audio RMS shift across the trough
+            double t_show_side = dir_samples[std::max<int>(0, (int)i - 1)].pts_sec;
+            double t_ad_side = dir_samples[std::min<size_t>(dir_samples.size() - 1, j)].pts_sec;
+            float rms_show = audio_rms_mean(t_show_side + (is_start ? -2.0 : 0.3), t_show_side + (is_start ? -0.3 : 2.0));
+            float rms_ad = audio_rms_mean(t_ad_side + (is_start ? 0.3 : -2.0), t_ad_side + (is_start ? 2.0 : -0.3));
+            float audio_shift_conf = std::clamp(std::abs(rms_ad - rms_show) / 8.0f, 0.0f, 1.0f);
+
+            //    c) Visual scene/histogram discontinuity at the commercial side of the trough
+            float cut_conf = 0.0f;
+            if (j < dir_samples.size()) {
+                cut_conf = std::clamp(dir_samples[j].scene_diff * 3.0f + dir_samples[j].hist_diff * 1.5f, 0.0f, 1.0f);
+            }
+            //    d) Persistent BUG drop/return across the trough (if a persistent BUG exists)
+            float bug_conf = 0.0f;
+            if (dom_corner >= 0 && i > 0 && j < dir_samples.size()) {
+                float b_show = dir_samples[std::max<int>(0, (int)i - 2)].bug_corr[dom_corner];
+                float b_ad = dir_samples[std::min<size_t>(dir_samples.size() - 1, j + 1)].bug_corr[dom_corner];
+                bug_conf = std::clamp((b_show - b_ad) / 0.35f, 0.0f, 1.0f);
+            }
+
+            float confirm_score = max_sil + 0.65f * audio_shift_conf + 0.55f * cut_conf + 0.85f * bug_conf;
+            bool confirmed = (max_sil >= 0.8f) || (confirm_score >= 1.25f && (audio_shift_conf >= 0.35f || cut_conf >= 0.35f || bug_conf >= 0.35f));
+
+            double g_sc = 4.5 * max_sil
+                        + 2.8 * mean_dark * std::min(1.5, gate_dur)
                         + 2.5 * fade_ramp_score
+                        + 1.6 * (audio_shift_conf + cut_conf + bug_conf)
                         - 0.04 * std::abs(gate_mid - est_sec);
-            if (max_sil >= 0.8f && gate_dur >= 0.22 && g_sc > best_gate_sc) {
+            if (confirmed && max_dark >= 0.60f && gate_dur >= 0.22 && g_sc > best_gate_sc) {
                 best_gate_sc = g_sc;
                 best_gate_start = (int)i;
                 best_gate_end = (int)(j - 1);
@@ -235,18 +314,23 @@ done_decode:
     if (best_gate_start >= 0 && best_gate_end >= best_gate_start) {
         snapped_black_sil = true;
         out_fade_score = best_gate_fade;
-        // Narrow to the pure-black core (black_score >= 0.96, studio-range luma_mean <= 20.0 since BT.709 black Y=16)
-        // so fade-out (forward) / fade-in (reverse) ramps of the show are never chopped off!
+        // Adaptive flat-bottom core localization relative to this trough's own minimum brightness
+        // (zero hardcoded Y=16/20 black threshold: adapts automatically to any broadcast black floor!)
+        float min_y = dir_samples[best_gate_start].luma_mean;
+        for (int k = best_gate_start; k <= best_gate_end; ++k) {
+            min_y = std::min(min_y, dir_samples[k].luma_mean);
+        }
+        float core_tol = std::max(2.5f, 0.06f * luma_stats.range);
         int core_start = best_gate_start;
         int core_end = best_gate_end;
-        while (core_start < best_gate_end && (dir_samples[core_start].black_score < 0.96f || dir_samples[core_start].luma_mean > 20.0f)) {
+        while (core_start < best_gate_end && dir_samples[core_start].luma_mean > min_y + core_tol) {
             core_start++;
         }
-        while (core_end > core_start && (dir_samples[core_end].black_score < 0.96f || dir_samples[core_end].luma_mean > 20.0f)) {
+        while (core_end > core_start && dir_samples[core_end].luma_mean > min_y + core_tol) {
             core_end--;
         }
-        // Cut symmetrically at the midpoint of the pure-black core for both START and END:
-        // preserves 100% of the show's fade-to-black and fade-from-black while removing 100% of the commercial.
+        // Cut symmetrically at the midpoint of the adaptive flat-bottom trough core:
+        // preserves 100% of the show's fade-out and fade-in while removing 100% of the commercial.
         return 0.5 * (dir_samples[core_start].pts_sec + dir_samples[core_end].pts_sec);
     }
 
@@ -255,7 +339,7 @@ done_decode:
     bool best_bs = false;
     for (size_t i = 1; i + 1 < samples.size(); ++i) {
         double t = samples[i].pts_sec;
-        float blk = samples[i].black_score;
+        float dark = adaptive_darkness(samples[i].luma_mean, luma_stats);
         float sil = audio_sil_near(t);
         float cut = samples[i].scene_diff * 4.0f + samples[i].hist_diff * 2.0f;
         float bug_delta = 0.0f;
@@ -265,11 +349,13 @@ done_decode:
             bug_delta = is_start ? std::max(0.0f, b_prev - b_next) : std::max(0.0f, b_next - b_prev);
         }
         double dist_pen = 0.06 * std::abs(t - est_sec);
-        double sc = 3.5 * (blk > 0.75f ? blk : 0.0f) + 2.2 * sil + 1.5 * cut + 2.5 * bug_delta - dist_pen;
+        // Darkness only contributes strongly when corroborated by silence, cut, or BUG delta
+        float dark_conf = dark * std::clamp(0.25f + 0.6f * sil + 0.4f * cut + 0.6f * bug_delta, 0.0f, 1.5f);
+        double sc = 3.2 * dark_conf + 2.2 * sil + 1.5 * cut + 2.5 * bug_delta - dist_pen;
         if (sc > best_sc) {
             best_sc = sc;
             best_t = t;
-            best_bs = (blk > 0.70f || sil >= 0.8f);
+            best_bs = ((dark >= 0.65f && (sil >= 0.8f || cut >= 0.5f)) || sil >= 0.8f);
         }
     }
     snapped_black_sil = best_bs;
@@ -289,6 +375,7 @@ double find_true_end_before_delayed_bug(
     const std::vector<CommAudioBin>& audio_bins,
     CudaCommercialEngine& engine,
     int dom_corner,
+    const LumaStats& luma_stats,
     bool& snapped_black_sil,
     float& out_fade_score
 ) {
@@ -316,14 +403,14 @@ double find_true_end_before_delayed_bug(
         }
     }
 
-    // 2. Test clusters from LATEST to EARLIEST: the LAST sustained pure-black + deep-silence gate
+    // 2. Test clusters from LATEST to EARLIEST: the LAST confirmed brightness-trough + deep-silence gate
     //    preceding BUG re-insertion is the exact broadcast playout splice where the movie resumed!
     for (auto it = deep_clusters.rbegin(); it != deep_clusters.rend(); ++it) {
         double cand_t = it->first;
         bool is_bs = false;
         float cand_fade = 0.0f;
         double snapped = snap_boundary_exact(
-            fmt, dec, vst_idx, cand_t, 2.5, audio_bins, false, engine, dom_corner, is_bs, cand_fade
+            fmt, dec, vst_idx, cand_t, 2.5, audio_bins, false, engine, dom_corner, luma_stats, is_bs, cand_fade
         );
         if (is_bs) {
             snapped_black_sil = true;
@@ -333,7 +420,7 @@ double find_true_end_before_delayed_bug(
     }
 
     // Fallback: standard +/-4s snap around e_bug_sec
-    return snap_boundary_exact(fmt, dec, vst_idx, e_bug_sec, 4.0, audio_bins, false, engine, dom_corner, snapped_black_sil, out_fade_score);
+    return snap_boundary_exact(fmt, dec, vst_idx, e_bug_sec, 4.0, audio_bins, false, engine, dom_corner, luma_stats, snapped_black_sil, out_fade_score);
 }
 
 // Deeper inspection pass triggered automatically when a detected commercial END lacks a clear fade-in
@@ -350,6 +437,7 @@ double deep_inspect_end_for_fade_in(
     const std::vector<CommAudioBin>& audio_bins,
     CudaCommercialEngine& engine,
     int dom_corner,
+    const LumaStats& luma_stats,
     bool& snapped_black_sil,
     float& io_fade_score
 ) {
@@ -357,7 +445,7 @@ double deep_inspect_end_for_fade_in(
     bool hi_bs = false;
     float hi_fade = 0.0f;
     double best_t = snap_boundary_exact(
-        fmt, dec, vst_idx, e_init, 3.0, audio_bins, false, engine, dom_corner, hi_bs, hi_fade, 0.048
+        fmt, dec, vst_idx, e_init, 3.0, audio_bins, false, engine, dom_corner, luma_stats, hi_bs, hi_fade, 0.048
     );
     if (hi_bs && hi_fade >= 0.22f) {
         snapped_black_sil = true;
@@ -414,7 +502,7 @@ double deep_inspect_end_for_fade_in(
         bool c_bs = false;
         float c_fade = 0.0f;
         double c_t = snap_boundary_exact(
-            fmt, dec, vst_idx, cand_c, 2.5, audio_bins, false, engine, dom_corner, c_bs, c_fade, 0.048
+            fmt, dec, vst_idx, cand_c, 2.5, audio_bins, false, engine, dom_corner, luma_stats, c_bs, c_fade, 0.048
         );
         if (!c_bs || c_fade < 0.25f) continue;
         // Prefer candidates followed by continuous show audio (no further deep-silence commercial gates)
@@ -607,6 +695,18 @@ CommDetectResult run_commercial_signal_detection(
     std::vector<float> g_flux(T, 0.0f);
     std::vector<float> g_lbox(T, 0.0f);
 
+    // Compute adaptive video brightness distribution (2nd percentile floor + median) — zero hard black thresholds!
+    LumaStats luma_stats;
+    if (!video_samples.empty()) {
+        std::vector<float> all_luma;
+        all_luma.reserve(video_samples.size());
+        for (const auto& vs : video_samples) all_luma.push_back(vs.luma_mean);
+        std::sort(all_luma.begin(), all_luma.end());
+        luma_stats.floor_p02 = all_luma[std::min(all_luma.size() - 1, (size_t)(all_luma.size() * 0.02))];
+        luma_stats.median_p50 = all_luma[all_luma.size() / 2];
+        luma_stats.range = std::max(25.0f, luma_stats.median_p50 - luma_stats.floor_p02);
+    }
+
     // Populate 1s video grid by nearest-neighbor interpolation from keyframe samples
     if (!video_samples.empty()) {
         size_t vi = 0;
@@ -614,7 +714,7 @@ CommDetectResult run_commercial_signal_detection(
             while (vi + 1 < video_samples.size() && video_samples[vi + 1].pts_sec <= (double)t + 0.5) vi++;
             const auto& vs = video_samples[vi];
             g_bug[t] = (dom_corner >= 0) ? vs.bug_corr[dom_corner] : 0.0f;
-            g_blk[t] = vs.black_score;
+            g_blk[t] = adaptive_darkness(vs.luma_mean, luma_stats);
             g_cut[t] = std::min(1.0f, vs.scene_diff * 3.0f + vs.hist_diff * 1.5f);
             g_lbox[t] = vs.letterbox_score;
         }
@@ -728,7 +828,8 @@ CommDetectResult run_commercial_signal_detection(
     ) -> std::vector<float> {
         std::vector<float> out(T, 0.0f);
         for (int t = 0; t < T; ++t) {
-            float sil_blk = std::max(max_win(v_sil, t - 2, t + 3), max_win(v_blk, t - 2, t + 3));
+            float sil_near = max_win(v_sil, t - 2, t + 3);
+            float dark_near = max_win(v_blk, t - 2, t + 3);
             float deep_gate = max_win(v_deep_sil, t - 2, t + 3);
             float bug_before = mean_win(v_bug, t - 12, t - 1);
             float bug_after = mean_win(v_bug, t + 1, t + 12);
@@ -741,14 +842,23 @@ CommDetectResult run_commercial_signal_detection(
 
             float bug_drop = has_strong_bug ? std::max(0.0f, bug_before - bug_after) : 0.0f;
             float lbox_jump = std::abs(mean_win(v_lbox, t - 6, t) - mean_win(v_lbox, t, t + 6));
+            float rms_jump = std::max(0.0f, (rms_after - rms_before) / 5.0f);
+            float crest_drop = std::max(0.0f, (crest_before - crest_after) / 4.0f);
+            float cut_jump = std::max(0.0f, cut_after - cut_before);
+            float flux_near = max_win(v_flux, t - 1, t + 2);
+
+            // Adaptive brightness dip ONLY scores strongly when corroborated by independent non-brightness cues
+            float other_evidence = std::clamp(sil_near + deep_gate + bug_drop + 0.5f * rms_jump + 0.5f * cut_jump + 0.4f * flux_near, 0.0f, 1.0f);
+            float dark_confirmed = dark_near * other_evidence;
 
             out[t] = 14.5f * bug_drop
-                   + 5.5f * sil_blk
+                   + 3.5f * sil_near
+                   + 3.5f * dark_confirmed
                    + 3.5f * deep_gate
-                   + 2.6f * std::max(0.0f, (rms_after - rms_before) / 5.0f)
-                   + 1.8f * std::max(0.0f, (crest_before - crest_after) / 4.0f)
-                   + 2.2f * std::max(0.0f, cut_after - cut_before)
-                   + 2.0f * max_win(v_flux, t - 1, t + 2)
+                   + 2.6f * rms_jump
+                   + 1.8f * crest_drop
+                   + 2.2f * cut_jump
+                   + 2.0f * flux_near
                    + 3.0f * lbox_jump;
         }
         return out;
@@ -867,17 +977,17 @@ CommDetectResult run_commercial_signal_detection(
         bool snap_s = false, snap_e = false;
         float fade_s = 0.0f, fade_e = 0.0f;
         bool deep_inspected_e = false;
-        double s_exact = snap_boundary_exact(fmt, vdec, vst_idx, (double)s_est, 4.0, audio_bins, true, engine, dom_corner, snap_s, fade_s);
+        double s_exact = snap_boundary_exact(fmt, vdec, vst_idx, (double)s_est, 4.0, audio_bins, true, engine, dom_corner, luma_stats, snap_s, fade_s);
         double e_exact = has_strong_bug
-            ? find_true_end_before_delayed_bug(fmt, vdec, vst_idx, s_exact, (double)e_est, audio_bins, engine, dom_corner, snap_e, fade_e)
-            : snap_boundary_exact(fmt, vdec, vst_idx, (double)e_est, 4.0, audio_bins, false, engine, dom_corner, snap_e, fade_e);
+            ? find_true_end_before_delayed_bug(fmt, vdec, vst_idx, s_exact, (double)e_est, audio_bins, engine, dom_corner, luma_stats, snap_e, fade_e)
+            : snap_boundary_exact(fmt, vdec, vst_idx, (double)e_est, 4.0, audio_bins, false, engine, dom_corner, luma_stats, snap_e, fade_e);
 
-        // If commercial END lacks a clear fade-in from black (fade_e < 0.20), trigger deeper 20 fps inspection
+        // If commercial END lacks a clear fade-in from near-black (fade_e < 0.20), trigger deeper 20 fps inspection
         // across a wider +/-45s silence-cluster window to verify whether a true fade-in gate exists nearby.
         if (fade_e < 0.20f) {
             deep_inspected_e = true;
             e_exact = deep_inspect_end_for_fade_in(
-                fmt, vdec, vst_idx, s_exact, e_exact, duration_sec, audio_bins, engine, dom_corner, snap_e, fade_e
+                fmt, vdec, vst_idx, s_exact, e_exact, duration_sec, audio_bins, engine, dom_corner, luma_stats, snap_e, fade_e
             );
         }
         if (e_exact <= s_exact + 5.0) continue;
