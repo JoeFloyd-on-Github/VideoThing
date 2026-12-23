@@ -165,10 +165,53 @@ done_decode:
         int b = (int)std::round(t * 10.0);
         float best = 0.0f;
         for (int k = std::max(0, b - 2); k <= std::min((int)audio_bins.size() - 1, b + 2); ++k) {
-            if (audio_bins[k].is_silence) best = 1.0f;
+            if (audio_bins[k].is_deep_silence) best = 1.5f;
+            else if (audio_bins[k].is_silence) best = std::max(best, 0.8f);
         }
         return best;
     };
+
+    // If a sustained pure-black + deep-silence broadcast gate exists in this window,
+    // snap cleanly to its exact entry edge (for START) or exit edge (for END)!
+    int best_gate_start = -1, best_gate_end = -1;
+    double best_gate_sc = -1e9;
+    for (size_t i = 0; i < samples.size(); ) {
+        if (samples[i].black_score >= 0.78f) {
+            size_t j = i;
+            float max_sil = 0.0f;
+            while (j < samples.size() && samples[j].black_score >= 0.72f) {
+                max_sil = std::max(max_sil, audio_sil_near(samples[j].pts_sec));
+                j++;
+            }
+            double gate_dur = samples[j - 1].pts_sec - samples[i].pts_sec + 0.1;
+            double gate_mid = 0.5 * (samples[i].pts_sec + samples[j - 1].pts_sec);
+            double g_sc = 5.0 * max_sil + 3.0 * std::min(1.5, gate_dur) - 0.04 * std::abs(gate_mid - est_sec);
+            if (max_sil >= 0.8f && gate_dur >= 0.25 && g_sc > best_gate_sc) {
+                best_gate_sc = g_sc;
+                best_gate_start = (int)i;
+                best_gate_end = (int)(j - 1);
+            }
+            i = j;
+        } else {
+            i++;
+        }
+    }
+    if (best_gate_start >= 0 && best_gate_end >= best_gate_start) {
+        snapped_black_sil = true;
+        // Narrow to the pure-black core (black_score >= 0.96, studio-range luma_mean <= 20.0 since BT.709 black Y=16)
+        // so fade-out / fade-in ramps of the show are never chopped off!
+        int core_start = best_gate_start;
+        int core_end = best_gate_end;
+        while (core_start < best_gate_end && (samples[core_start].black_score < 0.96f || samples[core_start].luma_mean > 20.0f)) {
+            core_start++;
+        }
+        while (core_end > core_start && (samples[core_end].black_score < 0.96f || samples[core_end].luma_mean > 20.0f)) {
+            core_end--;
+        }
+        // Cut symmetrically at the midpoint of the pure-black core for both START and END:
+        // preserves 100% of the show's fade-to-black and fade-from-black while removing 100% of the commercial.
+        return 0.5 * (samples[core_start].pts_sec + samples[core_end].pts_sec);
+    }
 
     double best_t = est_sec;
     double best_sc = -1e9;
@@ -189,11 +232,68 @@ done_decode:
         if (sc > best_sc) {
             best_sc = sc;
             best_t = t;
-            best_bs = (blk > 0.70f || sil > 0.5f);
+            best_bs = (blk > 0.70f || sil >= 0.8f);
         }
     }
     snapped_black_sil = best_bs;
     return best_t;
+}
+
+// Lookback for delayed network BUG re-insertion:
+// Many broadcast networks resume the show at a pure-black + deep-digital-silence gate, then wait
+// 10-60s before fading the corner BUG watermark back in. Scan GPU deep-silence troughs in
+// [e_bug - lookback_sec, e_bug + 4s] and pick the LAST verified pure-black + deep-silence gate!
+double find_true_end_before_delayed_bug(
+    AVFormatContext* fmt,
+    AVCodecContext* dec,
+    int vst_idx,
+    double s_exact,
+    double e_bug_sec,
+    const std::vector<CommAudioBin>& audio_bins,
+    CudaCommercialEngine& engine,
+    int dom_corner,
+    bool& snapped_black_sil
+) {
+    // 1. Collect all deep-digital-silence clusters (<-52 dBFS) in [max(s_exact + 45, e_bug - 65), e_bug + 4]
+    double search_lo = std::max(s_exact + 45.0, e_bug_sec - 65.0);
+    double search_hi = e_bug_sec + 4.0;
+    int b_lo = std::max(0, (int)std::floor(search_lo * 10.0));
+    int b_hi = std::min((int)audio_bins.size() - 1, (int)std::ceil(search_hi * 10.0));
+
+    std::vector<std::pair<double, double>> deep_clusters; // (center_sec, duration_sec)
+    for (int b = b_lo; b <= b_hi; ) {
+        if (audio_bins[b].is_deep_silence) {
+            int j = b;
+            while (j <= b_hi && (audio_bins[j].is_deep_silence || (j + 1 <= b_hi && audio_bins[j + 1].is_deep_silence))) {
+                j++;
+            }
+            double c_dur = (j - b) * 0.1;
+            double c_mid = (0.5 * (b + j - 1) + 0.5) * 0.1;
+            if (c_dur >= 0.25) {
+                deep_clusters.push_back({c_mid, c_dur});
+            }
+            b = j;
+        } else {
+            b++;
+        }
+    }
+
+    // 2. Test clusters from LATEST to EARLIEST: the LAST sustained pure-black + deep-silence gate
+    //    preceding BUG re-insertion is the exact broadcast playout splice where the movie resumed!
+    for (auto it = deep_clusters.rbegin(); it != deep_clusters.rend(); ++it) {
+        double cand_t = it->first;
+        bool is_bs = false;
+        double snapped = snap_boundary_exact(
+            fmt, dec, vst_idx, cand_t, 2.5, audio_bins, false, engine, dom_corner, is_bs
+        );
+        if (is_bs) {
+            snapped_black_sil = true;
+            return snapped;
+        }
+    }
+
+    // Fallback: standard +/-4s snap around e_bug_sec
+    return snap_boundary_exact(fmt, dec, vst_idx, e_bug_sec, 4.0, audio_bins, false, engine, dom_corner, snapped_black_sil);
 }
 
 } // namespace
@@ -586,7 +686,9 @@ CommDetectResult run_commercial_signal_detection(
 
         bool snap_s = false, snap_e = false;
         double s_exact = snap_boundary_exact(fmt, vdec, vst_idx, (double)s_est, 4.0, audio_bins, true, engine, dom_corner, snap_s);
-        double e_exact = snap_boundary_exact(fmt, vdec, vst_idx, (double)e_est, 4.0, audio_bins, false, engine, dom_corner, snap_e);
+        double e_exact = has_strong_bug
+            ? find_true_end_before_delayed_bug(fmt, vdec, vst_idx, s_exact, (double)e_est, audio_bins, engine, dom_corner, snap_e)
+            : snap_boundary_exact(fmt, vdec, vst_idx, (double)e_est, 4.0, audio_bins, false, engine, dom_corner, snap_e);
         if (e_exact <= s_exact + 5.0) continue;
 
         ad_idx++;

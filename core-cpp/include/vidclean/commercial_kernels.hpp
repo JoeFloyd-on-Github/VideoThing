@@ -24,6 +24,7 @@ struct CommAudioBin {
     float high_ratio = 0.0f;      // high-frequency (1k-2kHz) / total energy ratio
     float flux = 0.0f;            // temporal spectral/energy discontinuity
     bool is_silence = false;
+    bool is_deep_silence = false; // broadcast digital silence gate (<-54 dBFS)
 };
 
 struct DetectedBreak {

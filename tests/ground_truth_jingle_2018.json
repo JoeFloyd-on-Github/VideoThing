@@ -1,0 +1,87 @@
+{
+  "video_path": "/home/jfloyd/Desktop/Jingle Around The Clock 2018.mp4",
+  "duration_sec": 7290.0,
+  "fps": 60.0,
+  "breaks": [
+    {
+      "break": 1,
+      "pred_start_sec": 1149.3,
+      "pred_end_sec": 1356.5,
+      "human_start_sec": 1149.2,
+      "human_end_sec": 1315.5,
+      "human_duration_sec": 166.3,
+      "start_err_sec": 0.1,
+      "end_err_sec": 41.0
+    },
+    {
+      "break": 2,
+      "pred_start_sec": 1692.7,
+      "pred_end_sec": 2008.6,
+      "human_start_sec": 1692.7,
+      "human_end_sec": 1964.3,
+      "human_duration_sec": 271.6,
+      "start_err_sec": 0.0,
+      "end_err_sec": 44.3
+    },
+    {
+      "break": 3,
+      "pred_start_sec": 2384.8,
+      "pred_end_sec": 2759.1,
+      "human_start_sec": 2384.8,
+      "human_end_sec": 2716.7,
+      "human_duration_sec": 331.9,
+      "start_err_sec": 0.0,
+      "end_err_sec": 42.4
+    },
+    {
+      "break": 4,
+      "pred_start_sec": 3236.3,
+      "pred_end_sec": 3530.1,
+      "human_start_sec": 3235.6,
+      "human_end_sec": 3492.1,
+      "human_duration_sec": 256.5,
+      "start_err_sec": 0.7,
+      "end_err_sec": 38.0
+    },
+    {
+      "break": 5,
+      "pred_start_sec": 3977.2,
+      "pred_end_sec": 4302.6,
+      "human_start_sec": 3976.6,
+      "human_end_sec": 4262.8,
+      "human_duration_sec": 286.2,
+      "start_err_sec": 0.6,
+      "end_err_sec": 39.8
+    },
+    {
+      "break": 6,
+      "pred_start_sec": 4659.3,
+      "pred_end_sec": 4999.6,
+      "human_start_sec": 4658.9,
+      "human_end_sec": 4959.9,
+      "human_duration_sec": 301.0,
+      "start_err_sec": 0.4,
+      "end_err_sec": 39.7
+    },
+    {
+      "break": 7,
+      "pred_start_sec": 5462.2,
+      "pred_end_sec": 5772.6,
+      "human_start_sec": 5461.9,
+      "human_end_sec": 5732.7,
+      "human_duration_sec": 270.8,
+      "start_err_sec": 0.3,
+      "end_err_sec": 39.9
+    },
+    {
+      "break": 8,
+      "pred_start_sec": 6380.1,
+      "pred_end_sec": 6705.5,
+      "human_start_sec": 6380.1,
+      "human_end_sec": 6666.8,
+      "human_duration_sec": 286.7,
+      "start_err_sec": 0.0,
+      "end_err_sec": 38.7
+    }
+  ]
+}

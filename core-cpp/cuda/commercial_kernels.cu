@@ -513,6 +513,7 @@ bool CudaCommercialEngine::process_audio_bins(
         med_db = loud_vals[loud_vals.size() / 2];
     }
     float sil_thresh = std::min(-38.0f, med_db - 16.0f);
+    float deep_sil_thresh = std::min(-52.0f, med_db - 26.0f);
 
     out_bins.resize(n_bins);
     for (int i = 0; i < n_bins; ++i) {
@@ -523,6 +524,7 @@ bool CudaCommercialEngine::process_audio_bins(
         ab.crest_db = h_bins[i * 4 + 2];
         ab.high_ratio = h_bins[i * 4 + 3];
         ab.is_silence = (ab.rms_db < sil_thresh);
+        ab.is_deep_silence = (ab.rms_db < deep_sil_thresh);
         if (i > 0) {
             ab.flux = std::abs(ab.rms_db - out_bins[i - 1].rms_db) * 0.08f +
                       std::abs(ab.high_ratio - out_bins[i - 1].high_ratio) * 2.0f;
