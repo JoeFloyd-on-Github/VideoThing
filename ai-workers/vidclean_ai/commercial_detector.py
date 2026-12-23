@@ -59,6 +59,29 @@ def detect_commercials(
     duration = analysis["stream"]["duration_sec"]
     video_path = analysis["stream"]["path"]
 
+    # AI-First Recursive Bisection Commercial Detector:
+    # When local Ollama VLM is online on real broadcast recordings (>= 3 min), let AI directly
+    # bisect the entire timeline [0, duration] to discover every commercial break and converge
+    # onto exact cut boundaries — rather than relying on brittle black/silence heuristics!
+    if duration >= 180.0 and judge.check_available():
+        from pathlib import Path as _Path
+        show_title = _Path(video_path).stem
+        est_total_probes = max(64, int(duration / 45.0))
+
+        def _on_bisect_prog(done_probes: int, msg: str) -> None:
+            if progress_cb:
+                progress_cb(done_probes, max(done_probes + 1, est_total_probes), msg)
+
+        ai_res = judge.bisect_video_commercials(
+            video_path=video_path,
+            duration_sec=duration,
+            show_title=show_title,
+            progress_cb=_on_bisect_prog,
+            cancel_check=cancel_check,
+        )
+        if ai_res is not None:
+            return ai_res
+
     if not timeline:
         return {"commercials": [], "show_segments": [], "difficult_judgments": []}
 

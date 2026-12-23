@@ -316,9 +316,11 @@ def execute_edl_direct_render(
             src_to_idx[sp] = len(unique_sources)
             unique_sources.append(sp)
 
-    cmd = ["ffmpeg", "-y", "-v", "error"]
+    cmd_nv = ["ffmpeg", "-y", "-v", "error"]
+    cmd_cpu = ["ffmpeg", "-y", "-v", "error"]
     for sp in unique_sources:
-        cmd.extend(["-i", sp])
+        cmd_nv.extend(["-hwaccel", "cuda", "-i", sp])
+        cmd_cpu.extend(["-i", sp])
 
     # Probe native fps of primary source for exact frame-locked video/audio trim equivalence
     fps_probe = subprocess.run(
@@ -416,7 +418,7 @@ def execute_edl_direct_render(
     # If video_filter already uploads to CUDA VRAM (e.g., hwupload_cuda,bwdif_cuda), keep frames
     # directly in GPU memory into h264_nvenc without forcing a CPU pixel format conversion!
     is_cuda_vf = bool(video_filter and "hwupload_cuda" in video_filter)
-    nvenc_cmd = list(cmd) + [
+    nvenc_cmd = list(cmd_nv) + [
         "-progress", "pipe:2", "-nostats",
         "-filter_complex", ";".join(filter_parts),
         "-map", v_map, "-map", "[acat]",
@@ -435,7 +437,7 @@ def execute_edl_direct_render(
         fb_filter_parts = list(filter_parts)
         if is_cuda_vf and fb_filter_parts:
             fb_filter_parts[-1] = "[vcat]bwdif=mode=send_frame:parity=auto:deint=all[vout]"
-        cpu_cmd = list(cmd) + [
+        cpu_cmd = list(cmd_cpu) + [
             "-progress", "pipe:2", "-nostats",
             "-filter_complex", ";".join(fb_filter_parts),
             "-map", v_map, "-map", "[acat]",
