@@ -1475,11 +1475,24 @@ def run_group_pipeline(
                                     stream_duration_sec=float(versions[0]["analysis"]["stream"]["duration_sec"]),
                                 )
 
+                            # Honor user's chosen GPU processing method from Same-Frame Processing Lab (if selected)
+                            chosen_art = db.load_artifact(group_id, "processing_choice") if hasattr(db, "load_artifact") else None
+                            chosen_method = (chosen_art or {}).get("method") if isinstance(chosen_art, dict) else None
+                            if chosen_method == "passthrough":
+                                use_decomb, use_deblock = False, False
+                            elif chosen_method == "cuda_deblock_only":
+                                use_decomb, use_deblock = False, True
+                            elif chosen_method == "cuda_ela_decomb_deblock":
+                                use_decomb, use_deblock = True, True
+                            else:
+                                chosen_method = "cuda_ela_decomb_deblock" if fused_gpu_deinterlace else "cuda_deblock_only"
+                                use_decomb, use_deblock = fused_gpu_deinterlace, True
+
                             rem = gpu_store.remaster_in_vram(
                                 base_src_path,
                                 keep_pairs,
-                                enable_decomb=fused_gpu_deinterlace,
-                                enable_deblock=True,
+                                enable_decomb=use_decomb,
+                                enable_deblock=use_deblock,
                                 compute_gpu=0,
                                 prefer_storage_gpu=-1,
                                 progress_cb=_rem_progress,
@@ -1647,9 +1660,13 @@ def run_group_pipeline(
                 elapsed_sec=0.0,
                 eta_sec=None,
             )
-            r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Face + Speech Lip-Sync Proof & auto-resync across all cuts (in GPU VRAM / RAM)")
+            r5 = db.start_run(group_id, "stage4_lipsync", "master", "Automated Face + Speech Lip-Sync Proof & auto-resync across all cuts (in GPU VRAM)")
+            final_output_path = master_mp4
+            colocated_info: dict[str, str] | None = None
+            cutsheet_path_str: str | None = None
             if vram_out_handle is not None:
                 from .gpu_store import GpuVideoStore
+                from .cutsheet import finalize_colocated_output, export_cutsheet, final_output_path_for
                 gpu_store = GpuVideoStore.instance()
                 lipsync_report = verify_lipsync(
                     f"vram://{vram_out_handle}",
@@ -1658,12 +1675,36 @@ def run_group_pipeline(
                     export_clips_dir=None,
                     duration_override_sec=float(assembly_report.get("output_duration_sec", 0.0)),
                 )
+                pre_mean = float(lipsync_report.get("mean_offset_ms") or 0.0)
                 rec_shift = float(lipsync_report.get("recommended_audio_shift_ms") or 0.0)
                 applied_shift = rec_shift if abs(rec_shift) >= 15.0 else 0.0
-                # Persist ONLY the final verified & resynced master MP4 ONCE directly from GPU VRAM to disk!
-                gpu_store.flush_handle_to_file(vram_out_handle, str(master_mp4), audio_offset_ms=applied_shift)
-                if applied_shift != 0.0:
-                    lipsync_report["auto_resync_applied_ms"] = applied_shift
+                lipsync_report["pre_resync_mean_offset_ms"] = round(pre_mean, 2)
+                lipsync_report["auto_resync_applied_ms"] = round(applied_shift, 2)
+                lipsync_report["post_resync_mean_offset_ms"] = round(pre_mean + applied_shift, 2)
+                lipsync_report["automated_no_gate"] = True
+
+                # Write final verified & resynced MP4 ONCE directly alongside the input file,
+                # preserving the original input with `_processed_orig` postfix + saving portable cutsheet!
+                dest_dir = Path(base_src_path).parent
+                tmp_dest = dest_dir / f".{final_output_path_for(base_src_path).name}.vidclean.tmp"
+                if gpu_store.flush_handle_to_file(vram_out_handle, str(tmp_dest), audio_offset_ms=applied_shift):
+                    colocated_info = finalize_colocated_output(base_src_path, tmp_dest)
+                    final_output_path = Path(colocated_info["final_output_path"])
+                    cs_p = export_cutsheet(
+                        colocated_info["preserved_original_path"],
+                        commercials=versions[0]["analysis"].get("commercials", []),
+                        duration_sec=float(versions[0]["analysis"]["stream"]["duration_sec"]),
+                        processing_method=str(assembly_report.get("mode", "nvdec_cuda_repair_nvenc_vram")),
+                        lipsync_report=lipsync_report,
+                    )
+                    cutsheet_path_str = str(cs_p)
+                    assembly_report["output_path"] = str(final_output_path)
+                    assembly_report["preserved_original_path"] = colocated_info["preserved_original_path"]
+                    assembly_report["cutsheet_path"] = cutsheet_path_str
+                    master_artifact["path"] = str(final_output_path)
+                    db.save_artifact(group_id, "assembled_master", master_artifact, file_path=str(final_output_path))
+                else:
+                    gpu_store.flush_handle_to_file(vram_out_handle, str(master_mp4), audio_offset_ms=applied_shift)
             else:
                 lipsync_report = verify_lipsync(
                     str(ram_master_mp4),
@@ -1671,6 +1712,8 @@ def run_group_pipeline(
                     threshold_ms=25.0,
                     export_clips_dir=clips_dir,
                 )
+                pre_mean = float(lipsync_report.get("mean_offset_ms") or 0.0)
+                lipsync_report["pre_resync_mean_offset_ms"] = round(pre_mean, 2)
                 rec_shift = float(lipsync_report.get("recommended_audio_shift_ms") or 0.0)
                 if abs(rec_shift) >= 25.0:
                     tmp_sync = ram_ws.path(master_mp4.stem + "_resynced.mp4")
@@ -1682,19 +1725,26 @@ def run_group_pipeline(
                             threshold_ms=25.0,
                             export_clips_dir=clips_dir,
                         )
-                        lipsync_report["auto_resync_applied_ms"] = rec_shift
+                        lipsync_report["pre_resync_mean_offset_ms"] = round(pre_mean, 2)
+                        lipsync_report["auto_resync_applied_ms"] = round(rec_shift, 2)
+                lipsync_report["post_resync_mean_offset_ms"] = round(float(lipsync_report.get("mean_offset_ms") or 0.0), 2)
+                lipsync_report["automated_no_gate"] = True
                 # Persist ONLY the final verified & resynced master MP4 ONCE to disk, then release RAM!
                 ram_ws.persist_final(ram_master_mp4, master_mp4)
-            lipsync_report["video_path"] = str(master_mp4)
-            db.save_artifact(group_id, "lipsync_proof", lipsync_report, file_path=str(master_mp4))
+            lipsync_report["video_path"] = str(final_output_path)
+            db.save_artifact(group_id, "lipsync_proof", lipsync_report, file_path=str(final_output_path))
             db.finish_run(r5, "completed", {
                 "overall_passed": lipsync_report["overall_passed"],
+                "pre_resync_mean_offset_ms": lipsync_report.get("pre_resync_mean_offset_ms"),
+                "post_resync_mean_offset_ms": lipsync_report.get("post_resync_mean_offset_ms"),
                 "mean_offset_ms": lipsync_report["mean_offset_ms"],
                 "max_abs_offset_ms": lipsync_report["max_abs_offset_ms"],
                 "auto_resync_applied_ms": lipsync_report.get("auto_resync_applied_ms", 0.0),
                 "checkpoints": lipsync_report["checkpoint_count"],
                 "staged_in_ram": ram_ws.in_ram,
                 "vram_resident_lipsync": vram_out_handle is not None,
+                "final_output_path": str(final_output_path),
+                "cutsheet_path": cutsheet_path_str,
             })
         finally:
             if vram_out_handle is not None:

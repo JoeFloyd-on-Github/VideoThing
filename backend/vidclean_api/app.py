@@ -982,6 +982,142 @@ def get_video(group_id: str, which: str):
     return FileResponse(p, media_type="video/mp4")
 
 
+@app.post("/api/groups/{group_id}/compare-methods")
+def compare_processing_methods(group_id: str, sample_sec: float | None = None):
+    """
+    M2: Plain-English Source Diagnostics & Exact Same-Frame GPU Processing Comparison Lab.
+    Tests candidate GPU methods on a representative 3.5s source clip in GPU VRAM and returns
+    identical-frame Original vs. Processed A/B images + artifact reduction metrics.
+    """
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="Group not found")
+    versions = g.get("versions") or []
+    if not versions:
+        raise HTTPException(status_code=400, detail="No source video in group")
+    src = versions[0]
+    from vidclean_ai.processing_lab import run_same_frame_processing_lab
+    analysis = dict(src.get("analysis") or {})
+    if not analysis.get("stream"):
+        # Load full stage1 analysis JSON from work_dir if present, or synthesize from version row
+        wf = Path(g["work_dir"]) / f"analysis_{src.get('version_id', 'v1')}.json"
+        if wf.exists():
+            try:
+                analysis = json.loads(wf.read_text())
+            except Exception:
+                pass
+    if not analysis.get("stream"):
+        analysis["stream"] = {
+            "duration_sec": float(src.get("duration_sec") or 0.0),
+            "fps": float(src.get("fps") or 30.0),
+            "width": int(src.get("width") or 1920),
+            "height": int(src.get("height") or 1080),
+        }
+    if not analysis.get("deinterlace"):
+        analysis["deinterlace"] = {
+            "classification": src.get("deinterlace_class") or "clean_progressive",
+            "mean_comb_score": float(src.get("comb_score") or 0.0),
+            "mean_block_score": float(src.get("block_score") or 0.0),
+        }
+    res = run_same_frame_processing_lab(src["path"], analysis, sample_sec=sample_sec)
+    db.save_artifact(group_id, "processing_lab", res)
+    return res
+
+
+@app.post("/api/groups/{group_id}/select-method")
+def select_processing_method(group_id: str, body: dict[str, Any]):
+    """Save the user's selected GPU processing method for Stage 3 remastering."""
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="Group not found")
+    method = str(body.get("method") or "cuda_ela_decomb_deblock")
+    if method not in ("passthrough", "cuda_deblock_only", "cuda_ela_decomb_deblock"):
+        raise HTTPException(status_code=400, detail=f"Unsupported processing method: {method}")
+    db.save_artifact(group_id, "processing_choice", {"method": method})
+    return {"group_id": group_id, "method": method}
+
+
+@app.post("/api/batch")
+def create_batch_jobs(body: dict[str, Any]):
+    """
+    M3: Independent Single-File Batch Processing Queue.
+      - mode='auto_conservative' (Mode 1): fully automatic end-to-end with conservative inward shrink
+        on uncertain commercial boundaries (no user input required).
+      - mode='review_then_auto' (Mode 2): runs commercial detection on each file and pauses at
+        AWAITING_CUT_REVIEW; once approved, finishes automatically with no further input.
+    """
+    files = body.get("files") or []
+    mode = str(body.get("mode") or "review_then_auto")
+    processing_method = str(body.get("processing_method") or "auto")
+    if not files:
+        raise HTTPException(status_code=400, detail="Provide at least one file path")
+    if mode not in ("auto_conservative", "review_then_auto"):
+        raise HTTPException(status_code=400, detail=f"Invalid batch mode: {mode}")
+
+    valid_files = [str(Path(f).expanduser().resolve()) for f in files if Path(f).expanduser().exists()]
+    if not valid_files:
+        raise HTTPException(status_code=404, detail="None of the selected files exist on disk")
+
+    created_ids: list[str] = []
+    for fpath in valid_files:
+        p = Path(fpath)
+        base_id = "".join(c if c.isalnum() else "_" for c in p.stem.lower()).strip("_")[:48] or "video"
+        gid = base_id
+        suffix = 2
+        while db.load_full_group_state(gid) is not None:
+            gid = f"{base_id}_{suffix}"
+            suffix += 1
+        db.upsert_group(gid, p.stem, str(ROOT_DIR / "data" / "groups" / gid), assembly_mode="edl_direct_render")
+        db.update_group_status(gid, "QUEUED", "queued", 0.0)
+        if processing_method in ("passthrough", "cuda_deblock_only", "cuda_ela_decomb_deblock"):
+            db.save_artifact(gid, "processing_choice", {"method": processing_method})
+        db.save_artifact(gid, "batch_meta", {"mode": mode, "source_path": fpath})
+        created_ids.append(gid)
+
+    def _batch_worker() -> None:
+        from vidclean_ai.cutsheet import load_cutsheet_if_present
+        for gid, fpath in zip(created_ids, valid_files):
+            try:
+                p = Path(fpath)
+                cs = load_cutsheet_if_present(p)
+                run_full_pipeline(
+                    group_id=gid,
+                    title=p.stem,
+                    version_paths=[fpath],
+                    work_dir=ROOT_DIR / "data" / "groups" / gid,
+                    db=db,
+                    assembly_mode="edl_direct_render",
+                    pause_before_master=(mode == "review_then_auto"),
+                )
+                if mode == "auto_conservative":
+                    # Mode 1: shrink any uncertain commercial boundaries inward, then auto-finish!
+                    gstate = db.load_full_group_state(gid)
+                    if gstate and gstate.get("versions"):
+                        v0 = gstate["versions"][0]
+                        an = v0.get("analysis") or {}
+                        from vidclean_ai.commercial_detector import apply_conservative_commercial_shrink
+                        an["commercials"] = apply_conservative_commercial_shrink(
+                            an.get("commercials") or [],
+                            float((an.get("stream") or {}).get("duration_sec") or 0.0),
+                        )
+                        db.save_version_stage1(gid, v0["version_id"], v0["path"], an)
+                    run_full_pipeline(
+                        group_id=gid,
+                        title=p.stem,
+                        version_paths=[fpath],
+                        work_dir=ROOT_DIR / "data" / "groups" / gid,
+                        db=db,
+                        assembly_mode="edl_direct_render",
+                        pause_before_master=False,
+                    )
+                    db.update_group_status(gid, "COMPLETED", "completed", 100.0)
+            except Exception as exc:
+                db.update_group_status(gid, "FAILED", "failed", 0.0, last_error=str(exc))
+
+    threading.Thread(target=_batch_worker, daemon=True, name=f"vidclean-batch-{mode}").start()
+    return {"batch_mode": mode, "group_ids": created_ids, "count": len(created_ids)}
+
+
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
 if FRONTEND_DIST.exists():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")
