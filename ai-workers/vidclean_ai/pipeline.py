@@ -1483,24 +1483,30 @@ def run_group_pipeline(
                                     output_duration_sec=dur_s,
                                 )
 
-                            # Honor user's chosen GPU processing method from Same-Frame Processing Lab (if selected)
+                            # Honor user's chosen versioned GPU processor plugin chain from Processing Lab (if selected)
                             chosen_art = db.load_artifact(group_id, "processing_choice") if hasattr(db, "load_artifact") else None
+                            chosen_chain = (chosen_art or {}).get("plugin_chain") if isinstance(chosen_art, dict) else None
                             chosen_method = (chosen_art or {}).get("method") if isinstance(chosen_art, dict) else None
-                            if chosen_method == "passthrough":
-                                use_decomb, use_deblock = False, False
-                            elif chosen_method == "cuda_deblock_only":
-                                use_decomb, use_deblock = False, True
-                            elif chosen_method == "cuda_ela_decomb_deblock":
-                                use_decomb, use_deblock = True, True
-                            else:
-                                chosen_method = "cuda_ela_decomb_deblock" if fused_gpu_deinterlace else "cuda_deblock_only"
-                                use_decomb, use_deblock = fused_gpu_deinterlace, True
+                            if not isinstance(chosen_chain, list):
+                                if chosen_method == "passthrough":
+                                    chosen_chain = []
+                                elif chosen_method == "cuda_deblock_only":
+                                    chosen_chain = [{"id": "deblock", "version": "latest", "params": {}}]
+                                elif chosen_method == "cuda_ela_decomb_deblock":
+                                    chosen_chain = [
+                                        {"id": "deinterlace", "version": "latest", "params": {}},
+                                        {"id": "deblock", "version": "latest", "params": {}},
+                                    ]
+                                else:
+                                    chosen_chain = []
+                                    if fused_gpu_deinterlace:
+                                        chosen_chain.append({"id": "deinterlace", "version": "latest", "params": {}})
+                                    chosen_chain.append({"id": "deblock", "version": "latest", "params": {}})
 
-                            rem = gpu_store.remaster_in_vram(
+                            rem = gpu_store.remaster_chain_in_vram(
                                 base_src_path,
                                 keep_pairs,
-                                enable_decomb=use_decomb,
-                                enable_deblock=use_deblock,
+                                plugin_chain=chosen_chain,
                                 compute_gpu=0,
                                 prefer_storage_gpu=-1,
                                 progress_cb=_rem_progress,
@@ -1508,7 +1514,10 @@ def run_group_pipeline(
                             vram_out_handle = int(rem["output_handle"])
                             fused_gpu_deinterlace = True
                             assembly_report = {
-                                "mode": "nvdec_cuda_repair_nvenc_vram",
+                                "mode": "nvdec_cuda_plugin_nvenc_vram",
+                                "plugin_chain": chosen_chain,
+                                "plugin_telemetry": rem.get("plugin_telemetry") or [],
+                                "total_pixels_modified": int(rem.get("total_pixels_modified", 0)),
                                 "output_path": str(master_mp4),
                                 "staged_in_ram": False,
                                 "staged_in_vram": True,

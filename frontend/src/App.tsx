@@ -16,6 +16,11 @@ import {
   Zap,
 } from 'lucide-react';
 import AddGroupModal from './AddGroupModal';
+import PluginChainBuilder, {
+  type ChainValidation,
+  type PluginChainStep,
+  type PluginInfo,
+} from './PluginChainBuilder';
 
 type TabId = 'commercials' | 'processing' | 'output' | 'lipsync';
 
@@ -89,7 +94,7 @@ interface FullGroup {
   progress_pct: number;
   batch_mode?: string;
   processing_lab_done?: boolean;
-  processing_choice?: { method?: string } | null;
+  processing_choice?: { method?: string; plugin_chain?: PluginChainStep[] } | null;
   last_error?: string | null;
   live_telemetry?: LiveTelemetry | null;
   versions?: Array<{
@@ -390,6 +395,19 @@ export default function App() {
   const [sliderPct, setSliderPct] = useState<number>(50);
   const [skipAbOverride, setSkipAbOverride] = useState<boolean>(false);
 
+  // Versioned GPU Processor Plugin Chain state (shared with Engineering Lab)
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  const [pluginChain, setPluginChain] = useState<PluginChainStep[]>([
+    { id: 'deinterlace', version: '3.0.0', params: {} },
+  ]);
+  const [chainValidation, setChainValidation] = useState<ChainValidation>({
+    valid: true,
+    errors: [],
+    warnings: [],
+  });
+  const [chainEvalLoading, setChainEvalLoading] = useState(false);
+  const [chainEvalRes, setChainEvalRes] = useState<any>(null);
+
   // Live stream preview tick & fullscreen live monitor
   const [liveTick, setLiveTick] = useState<number>(0);
   const [fullscreenLive, setFullscreenLive] = useState<boolean>(false);
@@ -436,9 +454,28 @@ export default function App() {
 
   useEffect(() => {
     fetchGroups();
+    fetch('/api/lab/plugins')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.plugins) setPlugins(d.plugins);
+      })
+      .catch(() => {});
     const t = setInterval(fetchGroups, 2500);
     return () => clearInterval(t);
   }, []);
+
+  useEffect(() => {
+    fetch('/api/lab/plugins/validate-chain', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plugin_chain: pluginChain }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setChainValidation(d);
+      })
+      .catch(() => {});
+  }, [pluginChain, plugins]);
 
   useEffect(() => {
     if (!selectedId) return;
@@ -574,7 +611,7 @@ export default function App() {
   };
 
   const isSingleFile = !group?.batch_mode || group.batch_mode === 'single';
-  const abCompleted = Boolean(labData || group?.processing_lab_done);
+  const abCompleted = Boolean(labData || chainEvalRes || group?.processing_lab_done);
   const abRequiredAndMissing = isSingleFile && !abCompleted && !skipAbOverride;
 
   const continueToProcessingLab = async () => {
@@ -600,7 +637,7 @@ export default function App() {
       await fetch(`/api/groups/${group.group_id}/select-method`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ method: selectedMethod }),
+        body: JSON.stringify({ plugin_chain: pluginChain }),
       });
       const r = await fetch(`/api/groups/${group.group_id}/build-master`, {
         method: 'POST',
@@ -617,6 +654,45 @@ export default function App() {
       setBusyMsg(null);
     } catch (e: unknown) {
       setBusyMsg(`Failed to start mastering: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const runPluginChainEval = async () => {
+    if (!group || !chainValidation.valid) return;
+    setChainEvalLoading(true);
+    setBusyMsg(null);
+    try {
+      const r = await fetch('/api/lab/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          group_id: group.group_id,
+          sample_sec: Number(labSampleSec) || 120,
+          clip_duration_sec: 3.0,
+          plugin_chain: pluginChain,
+          passthrough: pluginChain.length === 0,
+          bitrate_kbps: 14000,
+          gpu_id: 0,
+        }),
+      });
+      if (!r.ok) {
+        const txt = await r.text();
+        setBusyMsg(`Plugin chain evaluation failed: ${txt}`);
+      } else {
+        const res = await r.json();
+        setChainEvalRes(res);
+        // Also persist the tested chain as the group's processing choice
+        await fetch(`/api/groups/${group.group_id}/select-method`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ plugin_chain: pluginChain }),
+        });
+        await fetchGroupDetail(group.group_id);
+      }
+    } catch (e: unknown) {
+      setBusyMsg(`Plugin chain evaluation failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setChainEvalLoading(false);
     }
   };
 
@@ -1143,51 +1219,147 @@ export default function App() {
               )
             )}
 
-            {/* === TAB 2: PLAIN-ENGLISH SOURCE DIAGNOSTICS & EXACT SAME-FRAME PROCESSING LAB === */}
+            {/* === TAB 2: VERSIONED GPU PROCESSOR PLUGIN CHAIN & SAME-FRAME A/B LAB === */}
             {tab === 'processing' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                {/* Versioned Multi-Processor Plugin Chain Builder (shared with Engineering Lab) */}
+                <div className="card" style={{ padding: 16, display: 'grid', gridTemplateColumns: '380px 1fr', gap: 16, alignItems: 'start' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
+                    <PluginChainBuilder
+                      plugins={plugins}
+                      chain={pluginChain}
+                      validation={chainValidation}
+                      onChange={setPluginChain}
+                    />
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <label style={{ fontSize: 12, color: '#94a3b8' }}>Sample @ sec:</label>
+                      <input
+                        type="number"
+                        value={labSampleSec}
+                        onChange={(e) => setLabSampleSec(e.target.value)}
+                        style={{ width: 84, padding: '6px 8px', borderRadius: 6, background: '#0f172a', border: '1px solid rgba(148,163,184,0.25)', color: '#f8fafc' }}
+                      />
+                      <button
+                        className="btn btn-primary"
+                        onClick={runPluginChainEval}
+                        disabled={chainEvalLoading || !chainValidation.valid}
+                        style={{ flex: 1, justifyContent: 'center' }}
+                      >
+                        {chainEvalLoading ? <Loader2 size={14} className="spin" /> : <Play size={14} />}
+                        {chainEvalLoading ? 'Testing Chain in VRAM...' : 'Test Plugin Chain (A/B)'}
+                      </button>
+                    </div>
+                    <button
+                      className="btn"
+                      disabled={!chainValidation.valid}
+                      onClick={async () => {
+                        await fetch(`/api/groups/${group.group_id}/select-method`, {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ plugin_chain: pluginChain }),
+                        });
+                        await fetchGroupDetail(group.group_id);
+                        setTab('output');
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 6,
+                        background: 'rgba(16,185,129,0.2)',
+                        border: '1px solid #34d399',
+                        color: '#6ee7b7',
+                        fontWeight: 700,
+                      }}
+                    >
+                      <Play size={13} /> Save Chain &amp; Proceed to 3. Remaster &amp; Output →
+                    </button>
+                  </div>
+
+                  {/* Live Plugin Chain Evaluation Preview */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
+                    {chainEvalRes ? (
+                      <>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                          <span style={{ fontWeight: 700, fontSize: 13.5, color: '#f8fafc' }}>
+                            Chain Preview: <span className="mono" style={{ color: '#38bdf8' }}>{chainEvalRes.mode}</span>
+                          </span>
+                          <span className="mono" style={{ fontSize: 11.5, color: '#cbd5e1' }}>
+                            Sharp: <strong>{chainEvalRes.metrics?.sharpness_retention_pct}%</strong> · Bad Edges:{' '}
+                            <strong>
+                              {chainEvalRes.metrics?.bad_edge_before_pct}% → {chainEvalRes.metrics?.bad_edge_after_pct}%
+                            </strong>{' '}
+                            · SSIM: <strong>{chainEvalRes.metrics?.ssim}</strong> · {chainEvalRes.test_fps} fps
+                          </span>
+                        </div>
+                        {chainEvalRes.plugin_telemetry && chainEvalRes.plugin_telemetry.length > 0 && (
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            {chainEvalRes.plugin_telemetry.map((pt: any, i: number) => (
+                              <span
+                                key={i}
+                                className="mono"
+                                style={{
+                                  fontSize: 11,
+                                  padding: '2px 8px',
+                                  borderRadius: 6,
+                                  background: 'rgba(56,189,248,0.12)',
+                                  border: '1px solid rgba(56,189,248,0.28)',
+                                  color: '#bae6fd',
+                                }}
+                              >
+                                {pt.id}@{pt.version}: {Number(pt.total_pixels_modified || 0).toLocaleString()} px ({pt.notes})
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {chainEvalRes.metrics?.before_b64 && chainEvalRes.metrics?.after_b64 && (
+                          <div style={{ position: 'relative', width: '100%', borderRadius: 8, overflow: 'hidden', border: '1px solid rgba(148,163,184,0.2)' }}>
+                            <img src={chainEvalRes.metrics.after_b64} alt="Processed" style={{ width: '100%', display: 'block' }} />
+                            <div
+                              style={{
+                                position: 'absolute',
+                                inset: 0,
+                                clipPath: `inset(0 ${100 - sliderPct}% 0 0)`,
+                              }}
+                            >
+                              <img src={chainEvalRes.metrics.before_b64} alt="Original" style={{ width: '100%', display: 'block' }} />
+                            </div>
+                            <div style={{ position: 'absolute', top: 0, bottom: 0, left: `${sliderPct}%`, width: 2, background: '#38bdf8' }} />
+                            <input
+                              type="range"
+                              min={0}
+                              max={100}
+                              value={sliderPct}
+                              onChange={(e) => setSliderPct(Number(e.target.value))}
+                              style={{ position: 'absolute', inset: 0, opacity: 0, cursor: 'ew-resize', width: '100%', height: '100%' }}
+                            />
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div style={{ padding: 28, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
+                        Build your versioned GPU processor chain on the left (add multiple processors, reorder, or pick versions) and click{' '}
+                        <strong style={{ color: '#e2e8f0' }}>Test Plugin Chain (A/B)</strong> to inspect the exact same-frame result in VRAM.
+                      </div>
+                    )}
+                  </div>
+                </div>
+
                 <div className="card" style={{ padding: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
                   <div>
                     <div style={{ fontWeight: 700, fontSize: 15 }}>
-                      {labData?.diagnosis.headline || 'Test GPU Processing Methods on a Representative Source Clip'}
+                      {labData?.diagnosis.headline || 'Compare Built-In Presets (Side-by-Side)'}
                     </div>
                     <div style={{ fontSize: 12.5, color: '#94a3b8', marginTop: 4, maxWidth: 780 }}>
                       {labData?.diagnosis.detail ||
-                        'Runs each appropriate GPU processing method on the exact same 3.5-second source clip in GPU VRAM and renders identical-frame Original vs. Processed A/B comparisons.'}
+                        'Optionally run all built-in presets on the same 3.5-second source clip in GPU VRAM.'}
                     </div>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <label style={{ fontSize: 12, color: '#94a3b8' }}>Sample @ sec:</label>
-                    <input
-                      type="number"
-                      value={labSampleSec}
-                      onChange={(e) => setLabSampleSec(e.target.value)}
-                      style={{ width: 80, padding: '6px 8px', borderRadius: 6, background: '#0f172a', border: '1px solid rgba(148,163,184,0.25)', color: '#f8fafc' }}
-                    />
-                    <button className="btn btn-primary" onClick={runProcessingLab} disabled={labLoading}>
+                    <button className="btn btn-ghost" onClick={runProcessingLab} disabled={labLoading}>
                       {labLoading ? <Loader2 size={14} className="spin" /> : <Layers size={14} />}
-                      {labLoading ? 'Testing in GPU VRAM...' : 'Run Same-Frame A/B Test'}
+                      {labLoading ? 'Testing Presets...' : 'Compare All Presets'}
                     </button>
-                    {abCompleted && (
-                      <button
-                        className="btn"
-                        onClick={async () => {
-                          await chooseMethod(selectedMethod);
-                          setTab('output');
-                        }}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          background: 'rgba(16,185,129,0.2)',
-                          border: '1px solid #34d399',
-                          color: '#6ee7b7',
-                          fontWeight: 700,
-                        }}
-                      >
-                        <Play size={13} /> Proceed to 3. Remaster &amp; Output →
-                      </button>
-                    )}
                   </div>
                 </div>
 

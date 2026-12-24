@@ -1152,15 +1152,48 @@ def compare_processing_methods(group_id: str, sample_sec: float | None = None):
 
 @app.post("/api/groups/{group_id}/select-method")
 def select_processing_method(group_id: str, body: dict[str, Any]):
-    """Save the user's selected GPU processing method for Stage 3 remastering."""
+    """Save the user's selected versioned GPU processor plugin chain (or legacy method) for Stage 3 remastering."""
+    from vidclean_ai.gpu_store import GpuVideoStore
+
     g = db.load_full_group_state(group_id)
     if not g:
         raise HTTPException(status_code=404, detail="Group not found")
-    method = str(body.get("method") or "cuda_ela_decomb_deblock")
+
+    plugin_chain = body.get("plugin_chain")
+    method = str(body.get("method") or "").strip()
+
+    if isinstance(plugin_chain, list):
+        store = GpuVideoStore.instance()
+        val = store.validate_plugin_chain(plugin_chain)
+        if not val.get("valid", False):
+            errs = "; ".join(val.get("errors") or ["Incompatible processor plugin chain"])
+            raise HTTPException(status_code=400, detail=errs)
+        resolved = val.get("resolved_chain") or plugin_chain
+        if not method:
+            method = (
+                "passthrough"
+                if not resolved
+                else " -> ".join(f"{c['id']}@{c.get('version', 'latest')}" for c in resolved)
+            )
+        choice = {"method": method, "plugin_chain": resolved}
+        db.save_artifact(group_id, "processing_choice", choice)
+        return {"group_id": group_id, **choice}
+
+    method = method or "cuda_ela_decomb_deblock"
     if method not in ("passthrough", "cuda_deblock_only", "cuda_ela_decomb_deblock"):
         raise HTTPException(status_code=400, detail=f"Unsupported processing method: {method}")
-    db.save_artifact(group_id, "processing_choice", {"method": method})
-    return {"group_id": group_id, "method": method}
+    if method == "passthrough":
+        default_chain: list[dict[str, Any]] = []
+    elif method == "cuda_deblock_only":
+        default_chain = [{"id": "deblock", "version": "latest", "params": {}}]
+    else:
+        default_chain = [
+            {"id": "deinterlace", "version": "latest", "params": {}},
+            {"id": "deblock", "version": "latest", "params": {}},
+        ]
+    choice = {"method": method, "plugin_chain": default_chain}
+    db.save_artifact(group_id, "processing_choice", choice)
+    return {"group_id": group_id, **choice}
 
 
 @app.post("/api/batch")
