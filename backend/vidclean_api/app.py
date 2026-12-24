@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1249,7 +1250,7 @@ def create_batch_jobs(body: dict[str, Any]):
 @app.get("/api/lab/testbench")
 def get_lab_testbench() -> dict[str, Any]:
     """Return mined challenge clips, commercial regression truth fixtures, and live GPU telemetry."""
-    from vidclean_ai.testbench_miner import load_manifest
+    from vidclean_ai.testbench_miner import load_baselines, load_manifest
     from vidclean_ai.regression_capture import default_truth_dir
 
     manifest = load_manifest()
@@ -1299,6 +1300,7 @@ def get_lab_testbench() -> dict[str, Any]:
     return {
         "clips": manifest.get("clips", []),
         "truth_fixtures": truths,
+        "restoration_baselines": load_baselines(),
         "gpus": gpus,
         "plan_path": str(ROOT_DIR / "PLAN_ADVANCED_RESTORATION_LAB.md"),
     }
@@ -1347,13 +1349,28 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+@app.post("/api/lab/accept-baseline")
+def lab_accept_restoration_baseline(body: dict[str, Any]) -> dict[str, Any]:
+    """Promote an evaluated CUDA restoration result to the accepted regression baseline."""
+    from vidclean_ai.testbench_miner import accept_restoration_baseline
+
+    eval_res = body.get("eval_result")
+    if not isinstance(eval_res, dict):
+        raise HTTPException(status_code=400, detail="Missing eval_result object")
+    return accept_restoration_baseline(eval_res, note=str(body.get("note") or ""))
+
+
 @app.post("/api/lab/run-regression")
 def lab_run_comdetect_regression() -> dict[str, Any]:
-    """Execute pytest tests/test_comdetect_regression.py and return pass/fail output."""
+    """Execute commercial detection + accepted restoration baseline pytest regression suites."""
     py_bin = ROOT_DIR / ".venv" / "bin" / "pytest"
-    cmd = [str(py_bin) if py_bin.exists() else "pytest", "-v", str(ROOT_DIR / "tests" / "test_comdetect_regression.py")]
+    test_files = [str(ROOT_DIR / "tests" / "test_comdetect_regression.py")]
+    rest_test = ROOT_DIR / "tests" / "test_restoration_regression.py"
+    if rest_test.exists():
+        test_files.append(str(rest_test))
+    cmd = [str(py_bin) if py_bin.exists() else "pytest", "-v", *test_files]
     t0 = time.perf_counter()
-    res = subprocess.run(cmd, cwd=str(ROOT_DIR), capture_output=True, text=True, check=False, timeout=120)
+    res = subprocess.run(cmd, cwd=str(ROOT_DIR), capture_output=True, text=True, check=False, timeout=180)
     return {
         "passed": res.returncode == 0,
         "returncode": res.returncode,

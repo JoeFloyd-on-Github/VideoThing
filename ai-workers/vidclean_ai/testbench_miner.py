@@ -40,6 +40,84 @@ def manifest_path() -> Path:
     return testbench_dir() / "manifest.json"
 
 
+def baselines_path() -> Path:
+    return testbench_dir() / "restoration_baselines.json"
+
+
+def load_baselines() -> list[dict[str, Any]]:
+    bp = baselines_path()
+    if bp.exists():
+        try:
+            data = json.loads(bp.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return list(data.get("baselines") or [])
+        except Exception:
+            pass
+    return []
+
+
+def save_baselines(items: list[dict[str, Any]]) -> None:
+    payload = {"schema_version": 1, "updated_at": int(time.time()), "baselines": items}
+    baselines_path().write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _baseline_key(video_path: str, sample_sec: float) -> str:
+    return f"{_slugify(Path(video_path).name)}@{int(round(sample_sec))}s"
+
+
+def accept_restoration_baseline(
+    eval_result: dict[str, Any],
+    note: str = "",
+) -> dict[str, Any]:
+    """Promote an evaluated CUDA restoration result to the accepted regression baseline."""
+    vp = str(eval_result.get("video_path") or "")
+    if not vp:
+        raise ValueError("Missing video_path in evaluation result")
+    sample_sec = float(eval_result.get("sample_sec") or 0.0)
+    bkey = _baseline_key(vp, sample_sec)
+    raw_m = dict(eval_result.get("metrics") or {})
+    # Strip large base64 preview images from the persisted regression JSON
+    clean_metrics = {
+        k: v for k, v in raw_m.items()
+        if k not in ("before_b64", "after_b64", "diff_heatmap_b64")
+    }
+    entry = {
+        "baseline_id": bkey,
+        "source_name": Path(vp).name,
+        "video_path": vp,
+        "sample_sec": round(sample_sec, 3),
+        "clip_window": eval_result.get("clip_window") or [max(0.0, sample_sec - 1.75), sample_sec + 1.75],
+        "mode": eval_result.get("mode", "custom"),
+        "params": eval_result.get("params") or {},
+        "test_fps": eval_result.get("test_fps", 0.0),
+        "metrics": clean_metrics,
+        "note": note.strip(),
+        "accepted_at": int(time.time()),
+    }
+
+    items = [x for x in load_baselines() if x.get("baseline_id") != bkey]
+    items.insert(0, entry)
+    save_baselines(items)
+
+    # Also attach accepted_baseline summary onto matching clip in manifest.json
+    manifest = load_manifest()
+    changed = False
+    for c in manifest.get("clips", []):
+        if Path(c.get("clip_path", "")).resolve() == Path(vp).resolve():
+            c["accepted_baseline"] = {
+                "baseline_id": bkey,
+                "mode": entry["mode"],
+                "metrics": clean_metrics,
+                "accepted_at": entry["accepted_at"],
+                "note": entry["note"],
+            }
+            changed = True
+    if changed:
+        save_manifest(manifest)
+
+    return {"accepted": True, "baseline": entry, "total_baselines": len(items)}
+
+
 def load_manifest() -> dict[str, Any]:
     mp = manifest_path()
     if mp.exists():
@@ -246,6 +324,21 @@ def evaluate_video_with_params(
         mode_name = f"cuda(decomb={int(enable_decomb)},deblock={int(enable_deblock)},br={bitrate_kbps}k)"
 
     metrics = compute_perceptual_metrics(orig_bgr, proc_bgr)
+    bkey = _baseline_key(video_path, s0 + mid_offset)
+    existing_base = next((b for b in load_baselines() if b.get("baseline_id") == bkey), None)
+    vs_baseline = None
+    if existing_base and isinstance(existing_base.get("metrics"), dict):
+        bm = existing_base["metrics"]
+        vs_baseline = {
+            "baseline_id": bkey,
+            "baseline_mode": existing_base.get("mode"),
+            "sharpness_retention_delta": round(metrics["sharpness_retention_pct"] - float(bm.get("sharpness_retention_pct", 0.0)), 2),
+            "comb_delta": round(metrics["comb_after"] - float(bm.get("comb_after", 0.0)), 5),
+            "block_delta": round(metrics["block_after"] - float(bm.get("block_after", 0.0)), 5),
+            "ssim_delta": round(metrics["ssim"] - float(bm.get("ssim", 0.0)), 5),
+            "psnr_delta": round(metrics["psnr_db"] - float(bm.get("psnr_db", 0.0)), 2),
+        }
+
     return {
         "video_path": video_path,
         "sample_sec": round(s0 + mid_offset, 3),
@@ -261,6 +354,7 @@ def evaluate_video_with_params(
         "test_fps": test_fps,
         "elapsed_sec": round(time.perf_counter() - t0, 3),
         "metrics": metrics,
+        "vs_baseline": vs_baseline,
     }
 
 

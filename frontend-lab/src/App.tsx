@@ -65,6 +65,23 @@ interface GroupSummary {
   progress_pct: number;
 }
 
+interface RestorationBaseline {
+  baseline_id: string;
+  source_name: string;
+  video_path: string;
+  sample_sec: number;
+  mode: string;
+  test_fps: number;
+  note: string;
+  metrics: {
+    comb_after: number;
+    block_after: number;
+    sharpness_retention_pct: number;
+    ssim: number;
+    psnr_db: number;
+  };
+}
+
 interface EvalResult {
   video_path: string;
   sample_sec: number;
@@ -97,6 +114,15 @@ interface EvalResult {
     after_b64: string;
     diff_heatmap_b64: string;
   };
+  vs_baseline?: {
+    baseline_id: string;
+    baseline_mode: string;
+    sharpness_retention_delta: number;
+    comb_delta: number;
+    block_delta: number;
+    ssim_delta: number;
+    psnr_delta: number;
+  } | null;
 }
 
 function fmtSec(sec: number): string {
@@ -114,6 +140,9 @@ export default function App() {
   const [groups, setGroups] = useState<GroupSummary[]>([]);
   const [clips, setClips] = useState<ChallengeClip[]>([]);
   const [truths, setTruths] = useState<TruthFixture[]>([]);
+  const [baselines, setBaselines] = useState<RestorationBaseline[]>([]);
+  const [baselineNote, setBaselineNote] = useState<string>('');
+  const [acceptingBaseline, setAcceptingBaseline] = useState<boolean>(false);
   const [gpus, setGpus] = useState<GpuStat[]>([]);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -168,6 +197,7 @@ export default function App() {
         const tb = await rl.json();
         setClips(tb.clips || []);
         setTruths(tb.truth_fixtures || []);
+        setBaselines(tb.restoration_baselines || []);
         setGpus(tb.gpus || []);
       }
     } catch {
@@ -270,6 +300,29 @@ export default function App() {
       await refreshAll();
     } finally {
       setMining(false);
+    }
+  };
+
+  const acceptCurrentAsBaseline = async () => {
+    if (!evalRes) return;
+    setAcceptingBaseline(true);
+    setStatusMsg(null);
+    try {
+      const r = await fetch('/api/lab/accept-baseline', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ eval_result: evalRes, note: baselineNote }),
+      });
+      if (!r.ok) {
+        setStatusMsg(`Failed to accept baseline (HTTP ${r.status}): ${await r.text()}`);
+        return;
+      }
+      const d = await r.json();
+      setStatusMsg(`Accepted "${d.baseline.baseline_id}" as the new restoration regression baseline (${d.total_baselines} total).`);
+      setBaselineNote('');
+      await refreshAll();
+    } finally {
+      setAcceptingBaseline(false);
     }
   };
 
@@ -540,6 +593,63 @@ export default function App() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               {evalRes ? (
                 <>
+                  {/* Accept as Regression Baseline Bar + vs. Accepted Baseline Delta */}
+                  <div
+                    className="card"
+                    style={{
+                      padding: '10px 14px',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ fontSize: 12 }}>
+                      {evalRes.vs_baseline ? (
+                        <span className="mono" style={{ color: '#cbd5e1' }}>
+                          vs. Accepted Baseline (<strong style={{ color: '#7dd3fc' }}>{evalRes.vs_baseline.baseline_mode}</strong>):{' '}
+                          Sharp{' '}
+                          <strong style={{ color: evalRes.vs_baseline.sharpness_retention_delta >= 0 ? '#34d399' : '#f87171' }}>
+                            {evalRes.vs_baseline.sharpness_retention_delta >= 0 ? '+' : ''}
+                            {evalRes.vs_baseline.sharpness_retention_delta}%
+                          </strong>{' '}
+                          · Comb{' '}
+                          <strong style={{ color: evalRes.vs_baseline.comb_delta <= 0 ? '#34d399' : '#f87171' }}>
+                            {evalRes.vs_baseline.comb_delta >= 0 ? '+' : ''}
+                            {evalRes.vs_baseline.comb_delta}
+                          </strong>{' '}
+                          · SSIM{' '}
+                          <strong style={{ color: evalRes.vs_baseline.ssim_delta >= 0 ? '#34d399' : '#f87171' }}>
+                            {evalRes.vs_baseline.ssim_delta >= 0 ? '+' : ''}
+                            {evalRes.vs_baseline.ssim_delta}
+                          </strong>
+                        </span>
+                      ) : (
+                        <span style={{ color: '#94a3b8' }}>
+                          No accepted restoration baseline for this clip yet — promote this result when satisfied.
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <input
+                        type="text"
+                        value={baselineNote}
+                        onChange={(e) => setBaselineNote(e.target.value)}
+                        placeholder="Optional baseline note (e.g. v2 decomb)"
+                        style={{ width: 220 }}
+                      />
+                      <button
+                        className="btn btn-emerald"
+                        onClick={acceptCurrentAsBaseline}
+                        disabled={acceptingBaseline}
+                      >
+                        <CheckCircle2 size={14} />
+                        {acceptingBaseline ? 'Saving...' : 'Accept as Regression Baseline'}
+                      </button>
+                    </div>
+                  </div>
+
                   {/* Scorecard */}
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 10 }}>
                     <div
@@ -926,6 +1036,50 @@ export default function App() {
             )}
 
             <div className="card" style={{ padding: 16 }}>
+              <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 8 }}>
+                Accepted Restoration Baselines ({baselines.length}) — `tests/test_restoration_regression.py`
+              </div>
+              {baselines.length === 0 ? (
+                <div style={{ color: '#94a3b8', fontSize: 12.5 }}>
+                  No accepted restoration baselines yet. Evaluate a clip in Tab 1 (CUDA Kernel Workbench) and click{' '}
+                  <strong>Accept as Regression Baseline</strong> to lock in its perceptual &amp; artifact metrics.
+                </div>
+              ) : (
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                  <thead>
+                    <tr style={{ borderBottom: '1px solid rgba(148,163,184,0.2)', textAlign: 'left', color: '#94a3b8' }}>
+                      <th style={{ padding: 8 }}>Baseline ID</th>
+                      <th style={{ padding: 8 }}>Mode</th>
+                      <th style={{ padding: 8 }}>Sharpness Ret.</th>
+                      <th style={{ padding: 8 }}>Comb / Block</th>
+                      <th style={{ padding: 8 }}>SSIM / PSNR</th>
+                      <th style={{ padding: 8 }}>Note</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {baselines.map((b) => (
+                      <tr key={b.baseline_id} style={{ borderBottom: '1px solid rgba(148,163,184,0.08)' }}>
+                        <td className="mono" style={{ padding: 8, fontWeight: 700, color: '#34d399' }}>{b.baseline_id}</td>
+                        <td className="mono" style={{ padding: 8 }}>{b.mode}</td>
+                        <td className="mono" style={{ padding: 8 }}>{b.metrics.sharpness_retention_pct.toFixed(1)}%</td>
+                        <td className="mono" style={{ padding: 8 }}>
+                          {b.metrics.comb_after.toFixed(4)} / {b.metrics.block_after.toFixed(4)}
+                        </td>
+                        <td className="mono" style={{ padding: 8 }}>
+                          {b.metrics.ssim.toFixed(4)} / {b.metrics.psnr_db.toFixed(1)} dB
+                        </td>
+                        <td style={{ padding: 8, color: '#94a3b8' }}>{b.note || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            <div className="card" style={{ padding: 16 }}>
+              <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 8 }}>
+                Commercial Detection Truth Fixtures ({truths.length}) — `tests/test_comdetect_regression.py`
+              </div>
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
                 <thead>
                   <tr style={{ borderBottom: '1px solid rgba(148,163,184,0.2)', textAlign: 'left', color: '#94a3b8' }}>
