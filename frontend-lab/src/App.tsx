@@ -191,7 +191,7 @@ export default function App() {
   // Versioned GPU Processor Plugin Chain state
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [pluginChain, setPluginChain] = useState<PluginChainStep[]>([
-    { id: 'deinterlace', version: '6.0.0', params: {} },
+    { id: 'deinterlace', version: '7.0.0', params: {} },
   ]);
   const [chainValidation, setChainValidation] = useState<ChainValidation>({
     valid: true,
