@@ -21,7 +21,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -1365,6 +1365,10 @@ def lab_run_comdetect_regression() -> dict[str, Any]:
 
 FRONTEND_LAB_DIST = ROOT_DIR / "frontend-lab" / "dist"
 if FRONTEND_LAB_DIST.exists():
+    @app.get("/lab")
+    def redirect_lab_slash():
+        return RedirectResponse(url="/lab/")
+
     app.mount("/lab", StaticFiles(directory=str(FRONTEND_LAB_DIST), html=True), name="frontend_lab")
 
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
