@@ -735,12 +735,16 @@ CommDetectResult run_comdetect_on_format(
     }
 
     // Populate 1s video grid by nearest-neighbor interpolation from keyframe samples
+    // Track all 4 corners so we pick the true primary persistent network BUG rather than
+    // a high-contrast secondary movie-title/countdown banner that turns off early/returns late.
+    std::vector<float> corner_bug[4];
+    for (int c = 0; c < 4; ++c) corner_bug[c].assign(T, 0.0f);
     if (!video_samples.empty()) {
         size_t vi = 0;
         for (int t = 0; t < T; ++t) {
             while (vi + 1 < video_samples.size() && video_samples[vi + 1].pts_sec <= (double)t + 0.5) vi++;
             const auto& vs = video_samples[vi];
-            g_bug[t] = (dom_corner >= 0) ? vs.bug_corr[dom_corner] : 0.0f;
+            for (int c = 0; c < 4; ++c) corner_bug[c][t] = vs.bug_corr[c];
             g_blk[t] = adaptive_darkness(vs.luma_mean, luma_stats);
             g_cut[t] = std::min(1.0f, vs.scene_diff * 3.0f + vs.hist_diff * 1.5f);
             g_lbox[t] = vs.letterbox_score;
@@ -777,23 +781,76 @@ CommDetectResult run_comdetect_on_format(
         std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
         return v[v.size() / 2];
     };
-    float med_bug = (dom_corner >= 0) ? median_of(g_bug) : 0.0f;
     float med_rms = median_of(g_rms);
     float med_crest = median_of(g_crest);
     float med_cut = median_of(g_cut);
 
-    // Reject unreliable transient rating bugs (e.g. TV-G / TV-PG in top_left that only appear briefly after breaks).
-    // A true persistent network BUG must be present across the majority of the recording (>= 45% overall,
-    // and >= 55% if in top_left where rating boxes live).
-    int bug_present_secs = 0;
-    if (dom_corner >= 0 && med_bug >= 0.25f) {
+    // Evaluate ALL 4 corners for persistence & black/silence drop alignment so a secondary
+    // title/promo banner (e.g. bottom_left movie title turning off 60s early in dialogue)
+    // never overrides the primary persistent network BUG (e.g. bottom_right Hallmark logo).
+    int best_corner = -1;
+    float best_rank = -1.0f;
+    float best_med_bug = 0.0f;
+    float best_persist = 0.0f;
+    for (int c = 0; c < 4; ++c) {
+        float mc = median_of(corner_bug[c]);
+        if (mc < 0.25f) continue;
+        int pres = 0;
         for (int t = 0; t < T; ++t) {
-            if (g_bug[t] >= 0.45f * med_bug) bug_present_secs++;
+            if (corner_bug[c][t] >= 0.45f * mc) pres++;
+        }
+        float persist = (T > 0) ? ((float)pres / (float)T) : 0.0f;
+        float min_p = (c == 0) ? 0.55f : 0.45f; // stricter for top_left (TV-G rating corner)
+        if (persist < min_p) continue;
+
+        // Check how often sharp drops in corner `c` align with black/silence gates (+/-6s)
+        int drop_events = 0;
+        int aligned_drops = 0;
+        for (int t = 12; t + 12 < T; ++t) {
+            float pre_avg = 0.0f, post_avg = 0.0f;
+            for (int k = 1; k <= 6; ++k) {
+                pre_avg += corner_bug[c][t - k];
+                post_avg += corner_bug[c][t + k];
+            }
+            pre_avg /= 6.0f;
+            post_avg /= 6.0f;
+            if (pre_avg >= 0.60f * mc && post_avg <= 0.28f * mc) {
+                drop_events++;
+                bool has_gate = false;
+                for (int w = std::max(0, t - 6); w <= std::min(T - 1, t + 6); ++w) {
+                    if (g_blk[w] >= 0.45f || g_deep_sil[w] >= 0.35f || (g_blk[w] >= 0.25f && g_sil[w] >= 0.40f)) {
+                        has_gate = true;
+                        break;
+                    }
+                }
+                if (has_gate) aligned_drops++;
+                t += 20; // skip past this drop transition
+            }
+        }
+        float align_frac = (drop_events > 0) ? ((float)aligned_drops / (float)drop_events) : 0.0f;
+        float corner_prior = (c == 0) ? 0.85f : 1.0f;
+        float rank = corner_prior * persist * (1.0f + 0.85f * align_frac);
+        if (rank > best_rank) {
+            best_rank = rank;
+            best_corner = c;
+            best_med_bug = mc;
+            best_persist = persist;
         }
     }
-    float bug_persistence = (T > 0) ? ((float)bug_present_secs / (float)T) : 0.0f;
-    float min_bug_persist = (dom_corner == 0) ? 0.55f : 0.45f; // stricter for top_left (TV-G rating corner)
-    bool has_strong_bug = (dom_corner >= 0 && med_bug >= 0.25f && bug_persistence >= min_bug_persist);
+
+    if (best_corner >= 0) {
+        dom_corner = best_corner;
+        result.dominant_bug_corner = dom_corner;
+        result.dominant_bug_name = kCornerNames[dom_corner];
+        g_bug = corner_bug[dom_corner];
+    } else if (dom_corner >= 0) {
+        g_bug = corner_bug[dom_corner];
+    }
+
+    float med_bug = (best_corner >= 0) ? best_med_bug : ((dom_corner >= 0) ? median_of(g_bug) : 0.0f);
+    float bug_persistence = (best_corner >= 0) ? best_persist : 0.0f;
+    float min_bug_persist = (dom_corner == 0) ? 0.55f : 0.45f;
+    bool has_strong_bug = (best_corner >= 0 && med_bug >= 0.25f && bug_persistence >= min_bug_persist);
     if (!has_strong_bug && dom_corner >= 0) {
         result.dominant_bug_name = "none (rejected transient " + std::string(kCornerNames[dom_corner]) + ")";
     }

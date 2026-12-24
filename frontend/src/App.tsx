@@ -527,28 +527,31 @@ export default function App() {
 
   const saveCurrentBreak = async () => {
     if (!group || !activeBreak) return;
-    setBusyMsg('Saving cut...');
+    if (draftEnd <= draftStart + 0.5) {
+      setBusyMsg('End time must be at least 0.5 seconds after Start time.');
+      return;
+    }
+    setBusyMsg(`Saving Break #${selectedBreakIdx + 1}...`);
     try {
-      // Save start & end via judgment nudge endpoint or commercial update
-      const djStart = group.difficult_judgments?.find((j) => j.id === `dj_${activeBreak.id}_start`);
-      const djEnd = group.difficult_judgments?.find((j) => j.id === `dj_${activeBreak.id}_end`);
-      if (djStart) {
-        await fetch(`/api/groups/${group.group_id}/judgments/${djStart.id}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'approved', nudge_sec: Number((draftStart - djStart.timestamp_sec).toFixed(2)) }),
-        });
-      }
-      if (djEnd) {
-        await fetch(`/api/groups/${group.group_id}/judgments/${djEnd.id}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'approved', nudge_sec: Number((draftEnd - djEnd.timestamp_sec).toFixed(2)) }),
-        });
+      const r = await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/commercials/${encodeURIComponent(activeBreak.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          start_sec: Number(draftStart.toFixed(3)),
+          end_sec: Number(draftEnd.toFixed(3)),
+          note: 'Updated in interactive cut editor',
+        }),
+      });
+      if (!r.ok) {
+        const txt = await r.text().catch(() => '');
+        setBusyMsg(`Failed to save cut (HTTP ${r.status}): ${txt.slice(0, 200)}`);
+        return;
       }
       await fetchGroupDetail(group.group_id);
-    } finally {
-      setBusyMsg(null);
+      setBusyMsg(`Saved Break #${selectedBreakIdx + 1}: ${fmtTime(draftStart)} → ${fmtTime(draftEnd)}`);
+      setTimeout(() => setBusyMsg((prev) => (prev?.startsWith('Saved Break #') ? null : prev)), 3000);
+    } catch (e: unknown) {
+      setBusyMsg(`Failed to save cut: ${e instanceof Error ? e.message : String(e)}`);
     }
   };
 

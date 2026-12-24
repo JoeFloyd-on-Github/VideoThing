@@ -690,6 +690,42 @@ def add_commercial_break(group_id: str, body: AddCommercialRequest) -> dict[str,
     return {"added": True, **res}
 
 
+@app.put("/api/groups/{group_id}/commercials/{ad_id}")
+def update_commercial_break(group_id: str, ad_id: str, body: AddCommercialRequest) -> dict[str, Any]:
+    """Directly update start_sec and end_sec for an existing commercial break and rebuild EDL & cut list."""
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="Group not found")
+    if body.end_sec <= body.start_sec + 0.5:
+        raise HTTPException(status_code=400, detail="End time must be at least 0.5 seconds after Start time")
+    versions = g.get("versions") or []
+    base_vid = (g.get("splice_plan") or {}).get("base_version_id")
+    base_v = next((v for v in versions if v.get("version_id") == base_vid), versions[0] if versions else None)
+    if not base_v:
+        raise HTTPException(status_code=400, detail="No base version found in group")
+
+    ads = [dict(a) for a in (base_v.get("commercials") or [])]
+    norm_id = ad_id if ad_id.startswith("ad_") else f"ad_{ad_id}"
+    found = False
+    for a in ads:
+        if str(a.get("id")) == norm_id:
+            a["start_sec"] = round(float(body.start_sec), 3)
+            a["end_sec"] = round(float(body.end_sec), 3)
+            a["duration_sec"] = round(a["end_sec"] - a["start_sec"], 3)
+            a["manual"] = True
+            a["confidence"] = 1.0
+            a["is_difficult_judgment"] = False
+            found = True
+            break
+    if not found:
+        raise HTTPException(status_code=404, detail=f"Commercial break '{norm_id}' not found")
+
+    res = _rebuild_commercials_edl_and_decisions(group_id, g, base_v, ads, g.get("difficult_judgments") or [])
+    run_id = db.start_run(group_id, "user_review", norm_id, f"User updated {norm_id}: {body.start_sec:.2f}s -> {body.end_sec:.2f}s")
+    db.finish_run(run_id, "completed", res)
+    return {"updated": norm_id, "start_sec": round(float(body.start_sec), 3), "end_sec": round(float(body.end_sec), 3), **res}
+
+
 @app.delete("/api/groups/{group_id}/commercials/{ad_id}")
 def remove_commercial_break(group_id: str, ad_id: str) -> dict[str, Any]:
     """Remove an AI-suggested or manual commercial break so that span stays in the show."""
