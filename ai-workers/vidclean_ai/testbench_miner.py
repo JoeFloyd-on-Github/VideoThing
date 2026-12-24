@@ -231,7 +231,7 @@ def evaluate_video_with_params(
             keep_segments=[(s0, s1)],
             enable_decomb=enable_decomb,
             enable_deblock=enable_deblock,
-            bitrate_kbps=int(bitrate_kbps),
+            target_bitrate_kbps=int(bitrate_kbps),
             compute_gpu=int(gpu_id),
         )
         out_handle = int(rem["output_handle"])
