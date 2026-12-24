@@ -355,11 +355,27 @@ def _align_frame_sequences(
 
     aligned_o: list[np.ndarray] = []
     aligned_p: list[np.ndarray] = []
+    # Per-frame local refinement (+/-3 frames around running cursor) eliminates 1-frame VFR/PTS slips
+    # that otherwise cause dramatic false flashes in the difference heatmap on scene cuts/motion!
+    cur_o = best_k
     for pi in range(n_p):
-        oi = pi + best_k
-        if 0 <= oi < n_o:
-            aligned_o.append(orig_frames[oi])
-            aligned_p.append(proc_frames[pi])
+        lo = max(0, cur_o - 3)
+        hi = min(n_o - 1, cur_o + 3)
+        if lo > hi:
+            cur_o += 1
+            continue
+        best_oi = lo
+        best_d = 1e18
+        p_ref = p_small[pi]
+        for cand in range(lo, hi + 1):
+            # Tiny tie-break preference toward expected monotonic step `cur_o`
+            d = float(np.mean(np.abs(o_small[cand] - p_ref))) + 0.05 * abs(cand - cur_o)
+            if d < best_d:
+                best_d = d
+                best_oi = cand
+        aligned_o.append(orig_frames[best_oi])
+        aligned_p.append(proc_frames[pi])
+        cur_o = best_oi + 1
     return aligned_o, aligned_p, int(best_k)
 
 
