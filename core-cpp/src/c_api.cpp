@@ -49,10 +49,20 @@ int vidclean_release_buffer(int64_t handle) {
 }
 
 char* vidclean_comdetect_handle(int64_t handle, int compute_gpu) {
-    return vidclean_comdetect_handle_ex(handle, compute_gpu, nullptr, nullptr);
+    return vidclean_comdetect_handle_dump(handle, compute_gpu, nullptr, nullptr, nullptr);
 }
 
 char* vidclean_comdetect_handle_ex(int64_t handle, int compute_gpu, VidcleanProgressCb progress_cb, void* user_data) {
+    return vidclean_comdetect_handle_dump(handle, compute_gpu, nullptr, progress_cb, user_data);
+}
+
+char* vidclean_comdetect_handle_dump(
+    int64_t handle,
+    int compute_gpu,
+    const char* dump_features_path,
+    VidcleanProgressCb progress_cb,
+    void* user_data
+) {
     auto buf = vidclean::TieredVideoStore::instance().get(handle);
     if (!buf) {
         return dup_cstr(json({{"error", "invalid_handle"}}).dump());
@@ -64,7 +74,8 @@ char* vidclean_comdetect_handle_ex(int64_t handle, int compute_gpu, VidcleanProg
                 progress_cb(f, tot, fps, pts, dur, lbl, user_data);
             };
         }
-        auto res = vidclean::run_commercial_signal_detection_tiered(*buf, compute_gpu, std::move(cb));
+        std::string dump_str = dump_features_path ? std::string(dump_features_path) : std::string();
+        auto res = vidclean::run_commercial_signal_detection_tiered(*buf, compute_gpu, std::move(cb), dump_str);
         json j;
         j["compute_backend"] = res.compute_backend;
         j["storage_tier"] = vidclean::memory_tier_name(buf->tier());

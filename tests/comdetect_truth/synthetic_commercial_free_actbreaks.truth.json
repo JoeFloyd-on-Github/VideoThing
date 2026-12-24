@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "slug": "synthetic_commercial_free_actbreaks",
+  "source_name": "synthetic_commercial_free_actbreaks.mp4",
+  "duration_sec": 3600.0,
+  "verified_by": "synthetic_benchmark",
+  "notes": "Commercial-free master with 4 fade-to-black act breaks, TV-G onsets, and 44s delayed BUG returns (must detect 0 breaks).",
+  "features_file": "synthetic_commercial_free_actbreaks.features.json.gz",
+  "expected_break_count": 0,
+  "breaks": []
+}

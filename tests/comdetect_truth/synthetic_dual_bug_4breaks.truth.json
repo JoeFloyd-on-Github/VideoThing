@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "slug": "synthetic_dual_bug_4breaks",
+  "source_name": "synthetic_dual_bug_4breaks.mp4",
+  "duration_sec": 3600.0,
+  "verified_by": "synthetic_benchmark",
+  "notes": "Dual-corner BUG (secondary bottom_left drops 60s early/returns 80s late; primary bottom_right returns 35s after splice gate).",
+  "features_file": "synthetic_dual_bug_4breaks.features.json.gz",
+  "expected_break_count": 4,
+  "breaks": [
+    {
+      "break": 1,
+      "start_sec": 600.0,
+      "end_sec": 840.0,
+      "duration_sec": 240.0
+    },
+    {
+      "break": 2,
+      "start_sec": 1380.0,
+      "end_sec": 1620.0,
+      "duration_sec": 240.0
+    },
+    {
+      "break": 3,
+      "start_sec": 2160.0,
+      "end_sec": 2400.0,
+      "duration_sec": 240.0
+    },
+    {
+      "break": 4,
+      "start_sec": 2940.0,
+      "end_sec": 3180.0,
+      "duration_sec": 240.0
+    }
+  ]
+}

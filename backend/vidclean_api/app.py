@@ -726,6 +726,27 @@ def update_commercial_break(group_id: str, ad_id: str, body: AddCommercialReques
     return {"updated": norm_id, "start_sec": round(float(body.start_sec), 3), "end_sec": round(float(body.end_sec), 3), **res}
 
 
+@app.post("/api/groups/{group_id}/save-regression-fixture")
+def save_regression_fixture(group_id: str) -> dict[str, Any]:
+    """Capture the current human-verified commercial cutlist and portable feature dump into tests/comdetect_truth/."""
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="Group not found")
+    versions = g.get("versions") or []
+    if not versions:
+        raise HTTPException(status_code=400, detail="No source video in group")
+    base_v = versions[0]
+    from vidclean_ai.regression_capture import capture_verified_regression_fixture
+    dur = float((base_v.get("stream") or {}).get("duration_sec") or 0.0)
+    return capture_verified_regression_fixture(
+        source_path=base_v["path"],
+        commercials=base_v.get("commercials") or [],
+        duration_sec=dur,
+        work_dir=g.get("work_dir"),
+        verified_by="manual_api_capture",
+    )
+
+
 @app.delete("/api/groups/{group_id}/commercials/{ad_id}")
 def remove_commercial_break(group_id: str, ad_id: str) -> dict[str, Any]:
     """Remove an AI-suggested or manual commercial break so that span stays in the show."""

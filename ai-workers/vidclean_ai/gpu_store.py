@@ -72,6 +72,11 @@ class GpuVideoStore:
             ]
             lib.vidclean_comdetect_handle_ex.restype = ctypes.c_void_p
 
+            lib.vidclean_comdetect_handle_dump.argtypes = [
+                ctypes.c_int64, ctypes.c_int, ctypes.c_char_p, VIDCLEAN_PROGRESS_CB, ctypes.c_void_p,
+            ]
+            lib.vidclean_comdetect_handle_dump.restype = ctypes.c_void_p
+
             lib.vidclean_remaster_handle.argtypes = [
                 ctypes.c_int64,
                 ctypes.c_char_p,
@@ -165,10 +170,12 @@ class GpuVideoStore:
         compute_gpu: int = 0,
         prefer_storage_gpu: int = -1,
         progress_cb: Callable[[int, int, float, float, float, str], None] | None = None,
+        dump_features_path: str | None = None,
     ) -> dict[str, Any]:
         """Ingest `video_path` once into GPU VRAM (if not already resident) and run zero-copy NVDEC comdetect."""
         info = self.ingest_file(video_path, prefer_storage_gpu=prefer_storage_gpu)
         handle = int(info["handle"])
+        dump_b = dump_features_path.encode("utf-8") if dump_features_path else None
         if progress_cb is not None:
             def _cb(f: int, tot: int, fps: float, pts: float, dur: float, lbl: bytes, _ud: Any) -> None:
                 try:
@@ -176,9 +183,9 @@ class GpuVideoStore:
                 except Exception:
                     pass
             c_cb = VIDCLEAN_PROGRESS_CB(_cb)
-            ptr = self._lib.vidclean_comdetect_handle_ex(handle, int(compute_gpu), c_cb, None)
+            ptr = self._lib.vidclean_comdetect_handle_dump(handle, int(compute_gpu), dump_b, c_cb, None)
         else:
-            ptr = self._lib.vidclean_comdetect_handle(handle, int(compute_gpu))
+            ptr = self._lib.vidclean_comdetect_handle_dump(handle, int(compute_gpu), dump_b, VIDCLEAN_PROGRESS_CB(), None)
         res = self._take_json_ptr(ptr)
         if "error" in res:
             raise RuntimeError(f"GPU comdetect failed: {res['error']}")

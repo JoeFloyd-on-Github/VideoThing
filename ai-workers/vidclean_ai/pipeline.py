@@ -1244,6 +1244,7 @@ def run_group_pipeline(
                         progress_cb=_on_stage2_boundary_progress,
                         cancel_check=lambda: _check_cancelled(group_id),
                         stream_progress_cb=_on_stage2_stream_progress,
+                        dump_features_path=str(work_dir / "comdetect_features.json"),
                     )
                     boundary_calls = max(1, len(comm.get("commercials", [])) * 2)
                     total_steps = max(1, boundary_calls + len(vlm_defect_idxs))
@@ -1704,6 +1705,18 @@ def run_group_pipeline(
                         processing_method=str(assembly_report.get("mode", "nvdec_cuda_repair_nvenc_vram")),
                         lipsync_report=lipsync_report,
                     )
+                    # Automatically record human-verified cuts + portable feature dump for regression testing
+                    try:
+                        from .regression_capture import capture_verified_regression_fixture
+                        capture_verified_regression_fixture(
+                            source_path=colocated_info["preserved_original_path"],
+                            commercials=versions[0]["analysis"].get("commercials", []),
+                            duration_sec=float(versions[0]["analysis"]["stream"]["duration_sec"]),
+                            work_dir=work_dir,
+                            verified_by="manual_review_master",
+                        )
+                    except Exception:
+                        pass
                     cutsheet_path_str = str(cs_p)
                     assembly_report["output_path"] = str(final_output_path)
                     assembly_report["preserved_original_path"] = colocated_info["preserved_original_path"]

@@ -210,16 +210,25 @@ int main(int argc, char** argv) {
             return 0;
 #ifdef VIDCLEAN_HAS_CUDA
         } else if (cmd == "comdetect") {
-            if (argc < 3) throw std::runtime_error("Missing input path");
-            std::string input_path = argv[2];
+            std::string input_path;
             std::string out_path;
+            std::string dump_features_path;
+            std::string eval_features_path;
             int gpu_id = 0;
-            for (int i = 3; i < argc; ++i) {
+            for (int i = 2; i < argc; ++i) {
                 std::string a = argv[i];
                 if (a == "--out" && i + 1 < argc) out_path = argv[++i];
                 else if (a == "--gpu" && i + 1 < argc) gpu_id = std::stoi(argv[++i]);
+                else if (a == "--dump-features" && i + 1 < argc) dump_features_path = argv[++i];
+                else if (a == "--eval-features" && i + 1 < argc) eval_features_path = argv[++i];
+                else if (input_path.empty() && a.rfind("--", 0) != 0) input_path = a;
             }
-            auto res = vidclean::run_commercial_signal_detection(input_path, gpu_id);
+            if (eval_features_path.empty() && input_path.empty()) {
+                throw std::runtime_error("Missing input path or --eval-features <path>");
+            }
+            auto res = !eval_features_path.empty()
+                ? vidclean::eval_commercial_features(eval_features_path, gpu_id)
+                : vidclean::run_commercial_signal_detection(input_path, gpu_id, dump_features_path);
             json j;
             j["compute_backend"] = res.compute_backend;
             j["video_path"] = res.video_path;

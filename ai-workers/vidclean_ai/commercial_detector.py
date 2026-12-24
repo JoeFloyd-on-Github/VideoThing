@@ -87,6 +87,7 @@ def detect_commercials(
     cancel_check: Any = None,
     conservative_mode: bool = False,
     stream_progress_cb: Any = None,
+    dump_features_path: str | None = None,
 ) -> dict[str, Any]:
     """
     Detect commercial breaks using black-frame/silence gates, loudness shifts,
@@ -119,7 +120,11 @@ def detect_commercials(
                 cancel_check()
             try:
                 cd = store.comdetect_from_vram(
-                    video_path, compute_gpu=0, prefer_storage_gpu=-1, progress_cb=stream_progress_cb
+                    video_path,
+                    compute_gpu=0,
+                    prefer_storage_gpu=-1,
+                    progress_cb=stream_progress_cb,
+                    dump_features_path=dump_features_path,
                 )
             except Exception:
                 cd = None
@@ -132,8 +137,11 @@ def detect_commercials(
                     progress_cb(1, 3, "Running CUDA sm_61 Audio+Video Signal Processing & DP Break Solver...")
                 if cancel_check:
                     cancel_check()
+                cmd = [str(core_bin), "comdetect", video_path, "--gpu", "0"]
+                if dump_features_path:
+                    cmd.extend(["--dump-features", str(dump_features_path)])
                 res_p = _sub.run(
-                    [str(core_bin), "comdetect", video_path, "--gpu", "0"],
+                    cmd,
                     capture_output=True,
                     text=True,
                     check=False,

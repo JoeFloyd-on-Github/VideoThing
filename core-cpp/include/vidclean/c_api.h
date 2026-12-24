@@ -32,6 +32,13 @@ typedef void (*VidcleanProgressCb)(
 // (zero disk reads!). Returns JSON string (caller must free with vidclean_free_string).
 char* vidclean_comdetect_handle(int64_t handle, int compute_gpu);
 char* vidclean_comdetect_handle_ex(int64_t handle, int compute_gpu, VidcleanProgressCb progress_cb, void* user_data);
+char* vidclean_comdetect_handle_dump(
+    int64_t handle,
+    int compute_gpu,
+    const char* dump_features_path,
+    VidcleanProgressCb progress_cb,
+    void* user_data
+);
 
 // Fused Zero-Copy GPU Cut + Artifact Repair (ELA decomb + 8x8 deblock) + NVENC Remaster:
 // Reads kept show segments from `src_handle` (VRAM), repairs & encodes on `compute_gpu`,

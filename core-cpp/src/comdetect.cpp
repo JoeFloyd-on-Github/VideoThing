@@ -11,13 +11,17 @@ extern "C" {
 #include <libswresample/swresample.h>
 }
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -26,7 +30,219 @@ namespace vidclean {
 
 namespace {
 
+using json = nlohmann::json;
+
 constexpr const char* kCornerNames[4] = {"top_left", "top_right", "bottom_left", "bottom_right"};
+
+// Tracks which physical metrics were present in a portable feature dump so newer algorithms
+// cleanly fall back to previous behavior when evaluating older feature dumps.
+struct MetricAvailability {
+    bool luma_mean = true;
+    bool scene_diff = true;
+    bool hist_diff = true;
+    bool letterbox_score = true;
+    bool corner_bug_corr = true;
+    bool top_left_rating = true;
+    bool audio_rms_db = true;
+    bool audio_crest_db = true;
+    bool audio_flux = true;
+    bool audio_is_silence = true;
+    bool audio_is_deep_silence = true;
+};
+
+static double round_n(double v, double scale) {
+    return std::round(v * scale) / scale;
+}
+
+static void save_feature_dataset(
+    const std::string& path,
+    const std::string& source_path,
+    double duration_sec,
+    double fps,
+    int dom_corner_hint,
+    double bug_strength,
+    const std::vector<CommVideoSample>& video_samples,
+    const std::vector<CommAudioBin>& audio_bins
+) {
+    json j;
+    j["schema_version"] = 1;
+    std::string base_name = source_path;
+    auto slash = base_name.find_last_of("/\\");
+    if (slash != std::string::npos) base_name = base_name.substr(slash + 1);
+
+    j["media"] = {
+        {"source_name", base_name},
+        {"duration_sec", round_n(duration_sec, 1000.0)},
+        {"fps", round_n(fps, 1000.0)},
+        {"bug_template_strength", round_n(bug_strength, 100.0)},
+        {"initial_dom_corner", dom_corner_hint},
+    };
+    j["available_metrics"] = json::array({
+        "luma_mean", "scene_diff", "hist_diff", "letterbox_score",
+        "corner_bug_corr", "top_left_edge_density", "top_left_static",
+        "audio_rms_db", "audio_peak_db", "audio_crest_db",
+        "audio_high_ratio", "audio_flux", "audio_is_silence", "audio_is_deep_silence"
+    });
+
+    json vs_pts = json::array(), vs_luma = json::array(), vs_scene = json::array();
+    json vs_hist = json::array(), vs_lbox = json::array();
+    json vs_tl_edge = json::array(), vs_tl_stat = json::array();
+    json vs_bug[4] = {json::array(), json::array(), json::array(), json::array()};
+
+    for (const auto& s : video_samples) {
+        vs_pts.push_back(round_n(s.pts_sec, 1000.0));
+        vs_luma.push_back(round_n(s.luma_mean, 100.0));
+        vs_scene.push_back(round_n(s.scene_diff, 10000.0));
+        vs_hist.push_back(round_n(s.hist_diff, 10000.0));
+        vs_lbox.push_back(round_n(s.letterbox_score, 1000.0));
+        vs_tl_edge.push_back(round_n(s.top_left_edge_density, 10000.0));
+        vs_tl_stat.push_back(round_n(s.top_left_static, 1000.0));
+        for (int c = 0; c < 4; ++c) {
+            vs_bug[c].push_back(round_n(s.bug_corr[c], 10000.0));
+        }
+    }
+    j["video_samples"] = {
+        {"pts_sec", std::move(vs_pts)},
+        {"luma_mean", std::move(vs_luma)},
+        {"scene_diff", std::move(vs_scene)},
+        {"hist_diff", std::move(vs_hist)},
+        {"letterbox_score", std::move(vs_lbox)},
+        {"corner_bug_corr", json::array({std::move(vs_bug[0]), std::move(vs_bug[1]), std::move(vs_bug[2]), std::move(vs_bug[3])})},
+        {"top_left_edge_density", std::move(vs_tl_edge)},
+        {"top_left_static", std::move(vs_tl_stat)},
+    };
+
+    json ab_rms = json::array(), ab_peak = json::array(), ab_crest = json::array();
+    json ab_high = json::array(), ab_flux = json::array();
+    json ab_sil = json::array(), ab_dsil = json::array();
+    for (const auto& b : audio_bins) {
+        ab_rms.push_back(round_n(b.rms_db, 100.0));
+        ab_peak.push_back(round_n(b.peak_db, 100.0));
+        ab_crest.push_back(round_n(b.crest_db, 100.0));
+        ab_high.push_back(round_n(b.high_ratio, 1000.0));
+        ab_flux.push_back(round_n(b.flux, 1000.0));
+        ab_sil.push_back(b.is_silence ? 1 : 0);
+        ab_dsil.push_back(b.is_deep_silence ? 1 : 0);
+    }
+    j["audio_bins_hz"] = 10.0;
+    j["audio_bins"] = {
+        {"rms_db", std::move(ab_rms)},
+        {"peak_db", std::move(ab_peak)},
+        {"crest_db", std::move(ab_crest)},
+        {"high_ratio", std::move(ab_high)},
+        {"flux", std::move(ab_flux)},
+        {"is_silence", std::move(ab_sil)},
+        {"is_deep_silence", std::move(ab_dsil)},
+    };
+
+    std::ofstream ofs(path);
+    if (!ofs) throw std::runtime_error("Failed to open feature dump for writing: " + path);
+    ofs << j.dump();
+}
+
+static void load_feature_dataset(
+    const std::string& path,
+    std::string& out_source_name,
+    double& out_duration_sec,
+    double& out_fps,
+    int& out_dom_corner_hint,
+    double& out_bug_strength,
+    std::vector<CommVideoSample>& out_video_samples,
+    std::vector<CommAudioBin>& out_audio_bins,
+    MetricAvailability& out_avail
+) {
+    std::ifstream ifs(path);
+    if (!ifs) throw std::runtime_error("Failed to open feature dataset: " + path);
+    json j = json::parse(ifs);
+
+    const auto& media = j.at("media");
+    out_source_name = media.value("source_name", path);
+    out_duration_sec = media.value("duration_sec", 0.0);
+    out_fps = media.value("fps", 29.97);
+    out_dom_corner_hint = media.value("initial_dom_corner", -1);
+    out_bug_strength = media.value("bug_template_strength", 0.0);
+
+    std::set<std::string> listed;
+    if (j.contains("available_metrics") && j["available_metrics"].is_array()) {
+        for (const auto& m : j["available_metrics"]) {
+            if (m.is_string()) listed.insert(m.get<std::string>());
+        }
+    }
+    auto has_m = [&](const json& obj, const char* key, const char* metric_name) -> bool {
+        if (!obj.contains(key) || !obj[key].is_array()) return false;
+        return listed.empty() || listed.count(metric_name) > 0;
+    };
+
+    // Video samples (with graceful missing-metric defaults)
+    out_video_samples.clear();
+    if (j.contains("video_samples") && j["video_samples"].is_object()) {
+        const auto& vs = j["video_samples"];
+        const auto& pts = vs.at("pts_sec");
+        size_t n = pts.size();
+        out_video_samples.resize(n);
+
+        out_avail.luma_mean = has_m(vs, "luma_mean", "luma_mean");
+        out_avail.scene_diff = has_m(vs, "scene_diff", "scene_diff");
+        out_avail.hist_diff = has_m(vs, "hist_diff", "hist_diff");
+        out_avail.letterbox_score = has_m(vs, "letterbox_score", "letterbox_score");
+        out_avail.corner_bug_corr = has_m(vs, "corner_bug_corr", "corner_bug_corr") && vs["corner_bug_corr"].size() == 4;
+        out_avail.top_left_rating = has_m(vs, "top_left_edge_density", "top_left_edge_density")
+                                 && has_m(vs, "top_left_static", "top_left_static");
+
+        for (size_t i = 0; i < n; ++i) {
+            auto& s = out_video_samples[i];
+            s.pts_sec = pts[i].get<double>();
+            if (out_avail.luma_mean && i < vs["luma_mean"].size()) s.luma_mean = vs["luma_mean"][i].get<float>();
+            if (out_avail.scene_diff && i < vs["scene_diff"].size()) s.scene_diff = vs["scene_diff"][i].get<float>();
+            if (out_avail.hist_diff && i < vs["hist_diff"].size()) s.hist_diff = vs["hist_diff"][i].get<float>();
+            if (out_avail.letterbox_score && i < vs["letterbox_score"].size()) s.letterbox_score = vs["letterbox_score"][i].get<float>();
+            if (out_avail.corner_bug_corr) {
+                for (int c = 0; c < 4; ++c) {
+                    if (i < vs["corner_bug_corr"][c].size()) s.bug_corr[c] = vs["corner_bug_corr"][c][i].get<float>();
+                }
+            }
+            if (out_avail.top_left_rating) {
+                if (i < vs["top_left_edge_density"].size()) s.top_left_edge_density = vs["top_left_edge_density"][i].get<float>();
+                if (i < vs["top_left_static"].size()) s.top_left_static = vs["top_left_static"][i].get<float>();
+            }
+        }
+    }
+
+    // Audio bins (10 Hz columnar with graceful fallback for missing metrics)
+    out_audio_bins.clear();
+    if (j.contains("audio_bins") && j["audio_bins"].is_object()) {
+        const auto& ab = j["audio_bins"];
+        double hz = j.value("audio_bins_hz", 10.0);
+        out_avail.audio_rms_db = has_m(ab, "rms_db", "audio_rms_db");
+        out_avail.audio_crest_db = has_m(ab, "crest_db", "audio_crest_db");
+        out_avail.audio_flux = has_m(ab, "flux", "audio_flux");
+        out_avail.audio_is_silence = has_m(ab, "is_silence", "audio_is_silence");
+        out_avail.audio_is_deep_silence = has_m(ab, "is_deep_silence", "audio_is_deep_silence");
+
+        size_t n = out_avail.audio_rms_db ? ab["rms_db"].size() : 0;
+        out_audio_bins.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            auto& b = out_audio_bins[i];
+            b.t_sec = ((double)i + 0.5) / std::max(1.0, hz);
+            if (out_avail.audio_rms_db) b.rms_db = ab["rms_db"][i].get<float>();
+            if (ab.contains("peak_db") && i < ab["peak_db"].size()) b.peak_db = ab["peak_db"][i].get<float>();
+            if (out_avail.audio_crest_db && i < ab["crest_db"].size()) b.crest_db = ab["crest_db"][i].get<float>();
+            if (ab.contains("high_ratio") && i < ab["high_ratio"].size()) b.high_ratio = ab["high_ratio"][i].get<float>();
+            if (out_avail.audio_flux && i < ab["flux"].size()) b.flux = ab["flux"][i].get<float>();
+            // Missing silence flags gracefully fall back to rms_db thresholds
+            if (out_avail.audio_is_silence && i < ab["is_silence"].size()) {
+                b.is_silence = ab["is_silence"][i].get<int>() != 0;
+            } else if (out_avail.audio_rms_db) {
+                b.is_silence = (b.rms_db < -40.0f);
+            }
+            if (out_avail.audio_is_deep_silence && i < ab["is_deep_silence"].size()) {
+                b.is_deep_silence = ab["is_deep_silence"][i].get<int>() != 0;
+            } else if (out_avail.audio_rms_db) {
+                b.is_deep_silence = (b.rms_db < -52.0f);
+            }
+        }
+    }
+}
 
 // Adaptive video brightness distribution learned from the recording itself (zero hard black thresholds!)
 struct LumaStats {
@@ -515,11 +731,535 @@ double deep_inspect_end_for_fade_in(
 
 namespace {
 
+// Offline feature-only boundary snapping for `--eval-features` (no raw MP4 required).
+// Uses the 10 Hz audio_bins (deep_silence / silence) + video_samples (adaptive darkness) to locate
+// the commercial splice gate and detect whether a delayed-BUG phantom break lacks a real end gate.
+static double snap_boundary_from_features(
+    const std::vector<CommVideoSample>& video_samples,
+    const std::vector<CommAudioBin>& audio_bins,
+    double est_sec,
+    double min_sec,
+    double max_sec,
+    bool is_start,
+    const LumaStats& luma_stats,
+    bool& out_snapped_bs,
+    float& out_fade_score
+) {
+    out_snapped_bs = false;
+    out_fade_score = 0.0f;
+    if (audio_bins.empty()) return est_sec;
+
+    auto darkness_near = [&](double t, double win) -> float {
+        float best_d = 0.0f;
+        for (const auto& vs : video_samples) {
+            if (vs.pts_sec >= t - win && vs.pts_sec <= t + win) {
+                best_d = std::max(best_d, adaptive_darkness(vs.luma_mean, luma_stats));
+            }
+        }
+        return best_d;
+    };
+
+    // Find 10 Hz deep-silence (or silence) clusters in [min_sec, max_sec]
+    int b_min = std::max(0, (int)std::floor(min_sec * 10.0));
+    int b_max = std::min((int)audio_bins.size() - 1, (int)std::ceil(max_sec * 10.0));
+    double best_t = est_sec;
+    double best_score = -1e9;
+    bool best_bs = false;
+    float best_fade = 0.0f;
+
+    for (int b = b_min; b <= b_max; ) {
+        if (!audio_bins[b].is_deep_silence) { b++; continue; }
+        int b_end = b;
+        while (b_end <= b_max && (audio_bins[b_end].is_deep_silence || (b_end + 1 <= b_max && audio_bins[b_end + 1].is_deep_silence))) {
+            b_end++;
+        }
+        int run_len = b_end - b;
+        double mid_t = 0.5 * (audio_bins[b].t_sec + audio_bins[std::min(b_end - 1, b_max)].t_sec);
+        if (run_len >= 2) {
+            float dark = darkness_near(mid_t, 2.2);
+            float fade_est = (dark >= 0.45f) ? std::min(1.0f, 0.35f + 0.65f * dark) : (run_len >= 4 ? 0.25f : 0.0f);
+            bool is_bs = (dark >= 0.30f || run_len >= 4);
+            double dist_pen = is_start ? (0.4 * std::abs(mid_t - est_sec)) : (0.04 * std::abs(mid_t - est_sec));
+            // For END (delayed BUG return), prefer the latest corroborated deep-silence gate before est_sec
+            double sc = 4.0 * dark + 0.35 * std::min(run_len, 15) + (is_start ? 0.0 : 0.05 * (mid_t - min_sec)) - dist_pen;
+            if (is_bs && sc > best_score) {
+                best_score = sc;
+                best_t = mid_t;
+                best_bs = true;
+                best_fade = fade_est;
+            }
+        }
+        b = b_end + 1;
+    }
+
+    if (best_bs) {
+        out_snapped_bs = true;
+        out_fade_score = best_fade;
+        return best_t;
+    }
+    return est_sec;
+}
+
+static void solve_breaks_from_features(
+    const std::vector<CommVideoSample>& video_samples,
+    const std::vector<CommAudioBin>& audio_bins,
+    const MetricAvailability& avail,
+    double duration_sec,
+    int dom_corner,
+    CudaCommercialEngine& engine,
+    AVFormatContext* fmt,
+    AVCodecContext* vdec,
+    int vst_idx,
+    CommDetectResult& result
+) {
+    result.video_samples_processed = (int)video_samples.size();
+    result.audio_bins_processed = (int)audio_bins.size();
+
+    // === PASS C: Unified 1-Second Multi-Signal Grid + Bidirectional Time-Symmetric DP Break Solver ===
+    int T = std::max(1, (int)std::ceil(duration_sec));
+    std::vector<float> g_bug(T, 0.0f);
+    std::vector<float> g_blk(T, 0.0f);
+    std::vector<float> g_cut(T, 0.0f);
+    std::vector<float> g_sil(T, 0.0f);
+    std::vector<float> g_deep_sil(T, 0.0f);
+    std::vector<float> g_rms(T, -30.0f);
+    std::vector<float> g_crest(T, 15.0f);
+    std::vector<float> g_flux(T, 0.0f);
+    std::vector<float> g_lbox(T, 0.0f);
+
+    // Compute adaptive video brightness distribution (2nd percentile floor + median) — zero hard black thresholds!
+    LumaStats luma_stats;
+    if (avail.luma_mean && !video_samples.empty()) {
+        std::vector<float> all_luma;
+        all_luma.reserve(video_samples.size());
+        for (const auto& vs : video_samples) all_luma.push_back(vs.luma_mean);
+        std::sort(all_luma.begin(), all_luma.end());
+        luma_stats.floor_p02 = all_luma[std::min(all_luma.size() - 1, (size_t)(all_luma.size() * 0.02))];
+        luma_stats.median_p50 = all_luma[all_luma.size() / 2];
+        luma_stats.range = std::max(25.0f, luma_stats.median_p50 - luma_stats.floor_p02);
+    }
+
+    // Populate 1s video grid by nearest-neighbor interpolation from keyframe samples
+    // Track all 4 corners so we pick the true primary persistent network BUG rather than
+    // a high-contrast secondary movie-title/countdown banner that turns off early/returns late.
+    std::vector<float> corner_bug[4];
+    for (int c = 0; c < 4; ++c) corner_bug[c].assign(T, 0.0f);
+    if (!video_samples.empty()) {
+        size_t vi = 0;
+        for (int t = 0; t < T; ++t) {
+            while (vi + 1 < video_samples.size() && video_samples[vi + 1].pts_sec <= (double)t + 0.5) vi++;
+            const auto& vs = video_samples[vi];
+            if (avail.corner_bug_corr) {
+                for (int c = 0; c < 4; ++c) corner_bug[c][t] = vs.bug_corr[c];
+            }
+            g_blk[t] = avail.luma_mean ? adaptive_darkness(vs.luma_mean, luma_stats) : 0.0f;
+            float sc_d = avail.scene_diff ? vs.scene_diff : 0.0f;
+            float hi_d = avail.hist_diff ? vs.hist_diff : 0.0f;
+            g_cut[t] = std::min(1.0f, sc_d * 3.0f + hi_d * 1.5f);
+            g_lbox[t] = avail.letterbox_score ? vs.letterbox_score : 0.0f;
+        }
+    }
+
+    // Populate 1s audio grid from 10 Hz GPU audio bins
+    if (!audio_bins.empty()) {
+        for (int t = 0; t < T; ++t) {
+            int b0 = t * 10;
+            int b1 = std::min((int)audio_bins.size(), b0 + 10);
+            if (b0 >= b1) continue;
+            float rms_s = 0.0f, cr_s = 0.0f, fl_m = 0.0f;
+            int sil_c = 0, deep_c = 0;
+            for (int b = b0; b < b1; ++b) {
+                rms_s += audio_bins[b].rms_db;
+                cr_s += audio_bins[b].crest_db;
+                fl_m = std::max(fl_m, audio_bins[b].flux);
+                if (audio_bins[b].is_silence) sil_c++;
+                if (audio_bins[b].is_deep_silence) deep_c++;
+            }
+            float inv = 1.0f / (float)(b1 - b0);
+            g_rms[t] = avail.audio_rms_db ? (rms_s * inv) : -30.0f;
+            g_crest[t] = avail.audio_crest_db ? (cr_s * inv) : 15.0f;
+            g_flux[t] = avail.audio_flux ? fl_m : 0.0f;
+            g_sil[t] = (sil_c >= 1) ? std::min(1.0f, sil_c * 0.5f) : 0.0f;
+            g_deep_sil[t] = (deep_c >= 2) ? std::min(1.0f, deep_c * 0.4f) : 0.0f;
+        }
+    }
+
+    // Compute robust baseline medians (representing main show content)
+    auto median_of = [](std::vector<float> v) -> float {
+        if (v.empty()) return 0.0f;
+        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+        return v[v.size() / 2];
+    };
+    float med_rms = median_of(g_rms);
+    float med_crest = median_of(g_crest);
+    float med_cut = median_of(g_cut);
+
+    // Evaluate ALL 4 corners for persistence & black/silence drop alignment
+    int best_corner = -1;
+    float best_rank = -1.0f;
+    float best_med_bug = 0.0f;
+    float best_persist = 0.0f;
+    if (avail.corner_bug_corr) {
+        for (int c = 0; c < 4; ++c) {
+            float mc = median_of(corner_bug[c]);
+            if (mc < 0.25f) continue;
+            int pres = 0;
+            for (int t = 0; t < T; ++t) {
+                if (corner_bug[c][t] >= 0.45f * mc) pres++;
+            }
+            float persist = (T > 0) ? ((float)pres / (float)T) : 0.0f;
+            float min_p = (c == 0) ? 0.55f : 0.45f;
+            if (persist < min_p) continue;
+
+            int drop_events = 0;
+            int aligned_drops = 0;
+            for (int t = 12; t + 12 < T; ++t) {
+                float pre_avg = 0.0f, post_avg = 0.0f;
+                for (int k = 1; k <= 6; ++k) {
+                    pre_avg += corner_bug[c][t - k];
+                    post_avg += corner_bug[c][t + k];
+                }
+                pre_avg /= 6.0f;
+                post_avg /= 6.0f;
+                if (pre_avg >= 0.60f * mc && post_avg <= 0.28f * mc) {
+                    drop_events++;
+                    bool has_gate = false;
+                    for (int w = std::max(0, t - 6); w <= std::min(T - 1, t + 6); ++w) {
+                        if (g_blk[w] >= 0.45f || g_deep_sil[w] >= 0.35f || (g_blk[w] >= 0.25f && g_sil[w] >= 0.40f)) {
+                            has_gate = true;
+                            break;
+                        }
+                    }
+                    if (has_gate) aligned_drops++;
+                    t += 20;
+                }
+            }
+            float align_frac = (drop_events > 0) ? ((float)aligned_drops / (float)drop_events) : 0.0f;
+            float corner_prior = (c == 0) ? 0.85f : 1.0f;
+            float rank = corner_prior * persist * (1.0f + 0.85f * align_frac);
+            if (rank > best_rank) {
+                best_rank = rank;
+                best_corner = c;
+                best_med_bug = mc;
+                best_persist = persist;
+            }
+        }
+    }
+
+    if (best_corner >= 0) {
+        dom_corner = best_corner;
+        result.dominant_bug_corner = dom_corner;
+        result.dominant_bug_name = kCornerNames[dom_corner];
+        g_bug = corner_bug[dom_corner];
+    } else if (dom_corner >= 0 && avail.corner_bug_corr) {
+        g_bug = corner_bug[dom_corner];
+    }
+
+    float med_bug = (best_corner >= 0) ? best_med_bug : ((dom_corner >= 0) ? median_of(g_bug) : 0.0f);
+    float bug_persistence = (best_corner >= 0) ? best_persist : 0.0f;
+    float min_bug_persist = (dom_corner == 0) ? 0.55f : 0.45f;
+    bool has_strong_bug = (best_corner >= 0 && med_bug >= 0.25f && bug_persistence >= min_bug_persist);
+    if (!has_strong_bug && dom_corner >= 0) {
+        result.dominant_bug_name = "none (rejected transient " + std::string(kCornerNames[dom_corner]) + ")";
+    }
+
+    std::vector<float> s_bug(T, 0.0f);
+    if (has_strong_bug) {
+        for (int t = 0; t < T; ++t) {
+            float sum = 0.0f;
+            int cnt = 0;
+            for (int k = std::max(0, t - 2); k <= std::min(T - 1, t + 2); ++k) {
+                sum += g_bug[k];
+                cnt++;
+            }
+            s_bug[t] = (sum / (float)cnt) / std::max(0.15f, med_bug);
+        }
+    }
+
+    auto mean_win = [](const std::vector<float>& v, int a, int b) -> float {
+        int n = (int)v.size();
+        a = std::max(0, a);
+        b = std::min(n - 1, b);
+        if (a > b) return 0.0f;
+        float s = 0.0f;
+        for (int i = a; i <= b; ++i) s += v[i];
+        return s / (float)(b - a + 1);
+    };
+
+    std::vector<float> R_int(T, 0.0f);
+    std::vector<float> S_start(T, 0.0f);
+    std::vector<float> S_end(T, 0.0f);
+
+    if (!engine.compute_bidirectional_timeline_gpu(
+            T, has_strong_bug, med_rms, med_crest, med_cut,
+            s_bug, g_blk, g_sil, g_deep_sil, g_rms, g_crest, g_cut, g_flux, g_lbox,
+            R_int, S_start, S_end)) {
+        throw std::runtime_error("CUDA bidirectional timeline scoring kernel failed");
+    }
+
+    std::vector<double> pref_R(T + 1, 0.0);
+    for (int t = 0; t < T; ++t) pref_R[t + 1] = pref_R[t] + (double)R_int[t];
+
+    auto duration_prior = [](int d) -> double {
+        if (d < 12) return -1e6;
+        if (d > 480) return -1e6;
+        double score = 0.0;
+        if (d >= 45 && d <= 360) score += 8.0;
+        else if (d >= 25 && d < 45) score += 2.0;
+        else if (d > 360) score -= 0.08 * (double)(d - 360);
+        double rem10 = std::fmod((double)d, 10.0);
+        double dist10 = std::min(rem10, 10.0 - rem10);
+        double rem15 = std::fmod((double)d, 15.0);
+        double dist15 = std::min(rem15, 15.0 - rem15);
+        double dist_grid = std::min(dist10, dist15);
+        if (dist_grid <= 3.0) score += 5.0 * (1.0 - dist_grid / 3.0);
+        return score;
+    };
+
+    int min_ad_dur = (T >= 600) ? 25 : 8;
+    int max_ad_dur = (T >= 600) ? 450 : std::min(450, T / 2);
+    int min_show_gap = (T >= 600) ? 180 : 12;
+
+    int step_s = (T >= 600) ? 2 : 1;
+    int N = (T + step_s - 1) / step_s;
+    std::vector<double> dp(N + 1, 0.0);
+    std::vector<int> prev_state(N + 1, -1);
+
+    double break_entry_threshold = has_strong_bug ? 42.0 : 28.0;
+
+    for (int i = 1; i <= N; ++i) {
+        dp[i] = dp[i - 1];
+        prev_state[i] = -1;
+
+        int e_sec = std::min(T - 1, i * step_s);
+        int j_min = std::max(0, (e_sec - max_ad_dur) / step_s);
+        int j_max = (e_sec - min_ad_dur) / step_s;
+        for (int j = j_min; j <= j_max; ++j) {
+            int s_sec = j * step_s;
+            int d = e_sec - s_sec;
+            if (d < min_ad_dur || d > max_ad_dur) continue;
+
+            double interior = pref_R[e_sec] - pref_R[s_sec];
+            if (interior <= 0.0) continue;
+
+            double seg_score = interior + (double)S_start[s_sec] + (double)S_end[e_sec]
+                             + duration_prior(d) - break_entry_threshold;
+            if (seg_score <= 0.0) continue;
+
+            int prev_ok = std::max(0, j - (min_show_gap / step_s));
+            double cand = dp[prev_ok] + seg_score;
+            if (cand > dp[i]) {
+                dp[i] = cand;
+                prev_state[i] = j;
+            }
+        }
+    }
+
+    std::vector<std::pair<int, int>> raw_breaks;
+    int cur = N;
+    while (cur > 0) {
+        if (prev_state[cur] >= 0) {
+            int j = prev_state[cur];
+            int s_sec = j * step_s;
+            int e_sec = std::min(T - 1, cur * step_s);
+            raw_breaks.push_back({s_sec, e_sec});
+            cur = std::max(0, j - (min_show_gap / step_s));
+        } else {
+            cur--;
+        }
+    }
+    std::reverse(raw_breaks.begin(), raw_breaks.end());
+
+    // === PASS D: Boundary Snapping (Live 20fps GPU NVDEC or Offline Feature Replay) ===
+    int ad_idx = 0;
+    for (const auto& [s_est, e_est] : raw_breaks) {
+        float b_drop_chk = has_strong_bug ? std::max(0.0f, mean_win(s_bug, s_est - 12, s_est - 1) - mean_win(s_bug, s_est + 1, s_est + 12)) : 1.0f;
+        float b_ret_chk = has_strong_bug ? std::max(0.0f, mean_win(s_bug, e_est + 1, e_est + 12) - mean_win(s_bug, e_est - 12, e_est - 1)) : 1.0f;
+        if (T >= 600 && has_strong_bug) {
+            if (s_est < 180 && b_drop_chk < 0.15f) continue;
+            if (e_est > T - 150 && b_ret_chk < 0.15f) continue;
+        }
+
+        bool snap_s = false, snap_e = false;
+        float fade_s = 0.0f, fade_e = 0.0f;
+        bool deep_inspected_e = false;
+        double s_exact = (double)s_est;
+        double e_exact = (double)e_est;
+
+        if (fmt != nullptr && vdec != nullptr) {
+            s_exact = snap_boundary_exact(fmt, vdec, vst_idx, (double)s_est, 4.0, audio_bins, true, engine, dom_corner, luma_stats, snap_s, fade_s);
+            e_exact = has_strong_bug
+                ? find_true_end_before_delayed_bug(fmt, vdec, vst_idx, s_exact, (double)e_est, audio_bins, engine, dom_corner, luma_stats, snap_e, fade_e)
+                : snap_boundary_exact(fmt, vdec, vst_idx, (double)e_est, 4.0, audio_bins, false, engine, dom_corner, luma_stats, snap_e, fade_e);
+            if (fade_e < 0.20f) {
+                deep_inspected_e = true;
+                e_exact = deep_inspect_end_for_fade_in(
+                    fmt, vdec, vst_idx, s_exact, e_exact, duration_sec, audio_bins, engine, dom_corner, luma_stats, snap_e, fade_e
+                );
+            }
+        } else {
+            // Offline `--eval-features` boundary snapping from 10 Hz audio_bins + video_samples
+            s_exact = snap_boundary_from_features(
+                video_samples, audio_bins, (double)s_est, std::max(0.0, (double)s_est - 6.0), (double)s_est + 6.0,
+                true, luma_stats, snap_s, fade_s
+            );
+            double e_min = has_strong_bug ? std::max(s_exact + 45.0, (double)e_est - 62.0) : std::max(s_exact + 10.0, (double)e_est - 6.0);
+            double e_max = std::min(duration_sec, (double)e_est + 6.0);
+            if (e_min < e_max) {
+                e_exact = snap_boundary_from_features(
+                    video_samples, audio_bins, (double)e_est, e_min, e_max,
+                    false, luma_stats, snap_e, fade_e
+                );
+            }
+            if (fade_e < 0.20f) {
+                deep_inspected_e = true;
+            }
+        }
+        if (e_exact <= s_exact + 5.0) continue;
+
+        ad_idx++;
+        DetectedBreak brk;
+        brk.id = "ad_" + std::to_string(ad_idx);
+        brk.start_sec = std::round(s_exact * 1000.0) / 1000.0;
+        brk.end_sec = std::round(e_exact * 1000.0) / 1000.0;
+        brk.duration_sec = std::round((brk.end_sec - brk.start_sec) * 1000.0) / 1000.0;
+        brk.start_score = S_start[std::clamp(s_est, 0, T - 1)];
+        brk.end_score = S_end[std::clamp(e_est, 0, T - 1)];
+        double interior = pref_R[std::clamp(e_est, 0, T)] - pref_R[std::clamp(s_est, 0, T)];
+        brk.total_score = std::round((interior + brk.start_score + brk.end_score) * 10.0) / 10.0;
+
+        float b_drop = has_strong_bug ? std::max(0.0f, mean_win(s_bug, s_est - 12, s_est - 1) - mean_win(s_bug, s_est + 1, s_est + 12)) : 0.0f;
+        float b_ret = has_strong_bug ? std::max(0.0f, mean_win(s_bug, e_est + 1, e_est + 12) - mean_win(s_bug, e_est - 12, e_est - 1)) : 0.0f;
+        brk.bug_drop_delta = std::round(b_drop * 1000.0) / 1000.0;
+        brk.bug_return_delta = std::round(b_ret * 1000.0) / 1000.0;
+        brk.loudness_delta_db = std::round((mean_win(g_rms, s_est, e_est) - med_rms) * 100.0) / 100.0;
+        brk.cut_rate_per_min = std::round(mean_win(g_cut, s_est, e_est) * 60.0 * 10.0) / 10.0;
+        brk.snapped_start_black_silence = snap_s;
+        brk.snapped_end_black_silence = snap_e;
+        brk.start_fade_score = std::round(fade_s * 1000.0) / 1000.0;
+        brk.end_fade_score = std::round(fade_e * 1000.0) / 1000.0;
+        brk.deep_inspected_end = deep_inspected_e;
+
+        double avg_r = interior / std::max(1.0, brk.duration_sec);
+        brk.confidence = std::round(std::clamp(0.55 + 0.35 * avg_r + (snap_s && snap_e ? 0.08 : 0.0), 0.45, 0.99) * 1000.0) / 1000.0;
+        bool missing_end_fade_in = (fade_e < 0.20f);
+        brk.needs_review = (brk.confidence < 0.82) || (!snap_s) || (!snap_e) || missing_end_fade_in;
+
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2)
+            << "[CUDA Signal DP: score=" << brk.total_score
+            << ", dur=" << brk.duration_sec << "s";
+        if (has_strong_bug) {
+            oss << ", BUG(" << result.dominant_bug_name << ") drop=" << brk.bug_drop_delta
+                << " return=" << brk.bug_return_delta;
+        }
+        oss << ", loudness=" << (brk.loudness_delta_db >= 0 ? "+" : "") << brk.loudness_delta_db << "dB"
+            << ", fade(S=" << brk.start_fade_score << ",E=" << brk.end_fade_score << ")"
+            << (deep_inspected_e ? (missing_end_fade_in ? ", deep_inspect=no_fade_in(review)" : ", deep_inspect=fade_in_found") : "")
+            << ", snap(S=" << (snap_s ? "black/sil" : "cut")
+            << ",E=" << (snap_e ? "black/sil" : "cut") << ")]";
+        brk.reasoning = oss.str();
+        result.breaks.push_back(std::move(brk));
+    }
+
+    // === PASS E: Transient Top-Left Rating-BUG (TV-G / TV-PG / TV-14) END-Inspection Trigger ===
+    std::vector<double> rating_onsets;
+    if (avail.top_left_rating && T >= 600 && !(has_strong_bug && dom_corner == 0) && !video_samples.empty()) {
+        std::vector<float> tl_edges;
+        tl_edges.reserve(video_samples.size());
+        for (const auto& vs : video_samples) tl_edges.push_back(vs.top_left_edge_density);
+        float med_tl_edge = median_of(tl_edges);
+
+        for (size_t i = 0; i < video_samples.size(); ) {
+            bool is_tl_box = (video_samples[i].top_left_edge_density > med_tl_edge + 0.035f)
+                          && (video_samples[i].top_left_static >= 0.45f);
+            if (is_tl_box) {
+                size_t j = i;
+                while (j < video_samples.size()
+                       && video_samples[j].top_left_edge_density > med_tl_edge + 0.020f) {
+                    j++;
+                }
+                double dur_box = video_samples[j - 1].pts_sec - video_samples[i].pts_sec;
+                if (dur_box >= 3.5 && dur_box <= 28.0) {
+                    rating_onsets.push_back(video_samples[i].pts_sec);
+                }
+                i = j;
+            } else {
+                i++;
+            }
+        }
+
+        if (fmt != nullptr && vdec != nullptr) {
+            for (double t_rating : rating_onsets) {
+                bool has_recent_end = false;
+                for (const auto& b : result.breaks) {
+                    if (b.end_sec >= t_rating - 15.0 && b.end_sec <= t_rating + 4.0) {
+                        has_recent_end = true;
+                        break;
+                    }
+                }
+                if (has_recent_end) continue;
+
+                for (auto& b : result.breaks) {
+                    if (t_rating >= b.start_sec + 45.0 && t_rating <= b.end_sec - 15.0) {
+                        bool r_bs = false;
+                        float r_fade = 0.0f;
+                        double r_end = snap_boundary_exact(
+                            fmt, vdec, vst_idx, std::max(b.start_sec + 45.0, t_rating - 4.0), 6.5,
+                            audio_bins, false, engine, dom_corner, luma_stats, r_bs, r_fade, 0.048
+                        );
+                        if (r_bs && r_fade >= 0.22f && r_end > b.start_sec + 45.0 && r_end < t_rating + 2.0) {
+                            b.end_sec = std::round(r_end * 1000.0) / 1000.0;
+                            b.duration_sec = std::round((b.end_sec - b.start_sec) * 1000.0) / 1000.0;
+                            b.end_fade_score = std::round(r_fade * 1000.0) / 1000.0;
+                            b.snapped_end_black_silence = true;
+                            b.deep_inspected_end = true;
+                            b.reasoning += " [rating_bug_triggered_end@" + std::to_string((int)std::round(t_rating)) + "s]";
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // === PASS F: Reject Commercial-Free Act-Break Phantom Cuts ===
+    if (!result.breaks.empty()) {
+        std::vector<DetectedBreak> filtered;
+        filtered.reserve(result.breaks.size());
+        for (auto& b : result.breaks) {
+            bool rating_at_start = false;
+            for (double t_rating : rating_onsets) {
+                if (t_rating >= b.start_sec - 2.0 && t_rating <= b.start_sec + 22.0) {
+                    rating_at_start = true;
+                    break;
+                }
+            }
+            bool no_end_fade = (b.end_fade_score < 0.12);
+            bool delayed_bug_phantom = has_strong_bug && no_end_fade && b.deep_inspected_end
+                                    && ((rating_at_start && b.duration_sec < 85.0)
+                                        || (b.duration_sec < 65.0 && (b.loudness_delta_db < -1.5 || !b.snapped_end_black_silence)));
+            bool no_bug_scene_fade = (!has_strong_bug)
+                                  && (b.loudness_delta_db < -1.0)
+                                  && (b.start_fade_score < 0.15 || b.end_fade_score < 0.15 || b.cut_rate_per_min < 20.0);
+            if (delayed_bug_phantom || no_bug_scene_fade) {
+                continue;
+            }
+            filtered.push_back(std::move(b));
+        }
+        result.breaks = std::move(filtered);
+        for (size_t idx = 0; idx < result.breaks.size(); ++idx) {
+            result.breaks[idx].id = "ad_" + std::to_string(idx + 1);
+        }
+    }
+}
+
 CommDetectResult run_comdetect_on_format(
     AVFormatContext* fmt,
     const std::string& label_path,
     int cuda_device,
-    ComdetectProgressFn progress_cb = nullptr
+    ComdetectProgressFn progress_cb = nullptr,
+    const std::string& dump_features_path = ""
 ) {
     auto t_start = std::chrono::steady_clock::now();
     CommDetectResult result;
@@ -710,451 +1450,18 @@ CommDetectResult run_comdetect_on_format(
     result.video_samples_processed = (int)video_samples.size();
     result.audio_bins_processed = (int)audio_bins.size();
 
-    // === PASS C: Unified 1-Second Multi-Signal Grid + Bidirectional Time-Symmetric DP Break Solver ===
-    int T = std::max(1, (int)std::ceil(duration_sec));
-    std::vector<float> g_bug(T, 0.0f);
-    std::vector<float> g_blk(T, 0.0f);
-    std::vector<float> g_cut(T, 0.0f);
-    std::vector<float> g_sil(T, 0.0f);
-    std::vector<float> g_deep_sil(T, 0.0f);
-    std::vector<float> g_rms(T, -30.0f);
-    std::vector<float> g_crest(T, 15.0f);
-    std::vector<float> g_flux(T, 0.0f);
-    std::vector<float> g_lbox(T, 0.0f);
-
-    // Compute adaptive video brightness distribution (2nd percentile floor + median) — zero hard black thresholds!
-    LumaStats luma_stats;
-    if (!video_samples.empty()) {
-        std::vector<float> all_luma;
-        all_luma.reserve(video_samples.size());
-        for (const auto& vs : video_samples) all_luma.push_back(vs.luma_mean);
-        std::sort(all_luma.begin(), all_luma.end());
-        luma_stats.floor_p02 = all_luma[std::min(all_luma.size() - 1, (size_t)(all_luma.size() * 0.02))];
-        luma_stats.median_p50 = all_luma[all_luma.size() / 2];
-        luma_stats.range = std::max(25.0f, luma_stats.median_p50 - luma_stats.floor_p02);
+    if (!dump_features_path.empty()) {
+        save_feature_dataset(
+            dump_features_path, label_path, duration_sec, result.fps,
+            dom_corner, result.bug_template_strength, video_samples, audio_bins
+        );
     }
 
-    // Populate 1s video grid by nearest-neighbor interpolation from keyframe samples
-    // Track all 4 corners so we pick the true primary persistent network BUG rather than
-    // a high-contrast secondary movie-title/countdown banner that turns off early/returns late.
-    std::vector<float> corner_bug[4];
-    for (int c = 0; c < 4; ++c) corner_bug[c].assign(T, 0.0f);
-    if (!video_samples.empty()) {
-        size_t vi = 0;
-        for (int t = 0; t < T; ++t) {
-            while (vi + 1 < video_samples.size() && video_samples[vi + 1].pts_sec <= (double)t + 0.5) vi++;
-            const auto& vs = video_samples[vi];
-            for (int c = 0; c < 4; ++c) corner_bug[c][t] = vs.bug_corr[c];
-            g_blk[t] = adaptive_darkness(vs.luma_mean, luma_stats);
-            g_cut[t] = std::min(1.0f, vs.scene_diff * 3.0f + vs.hist_diff * 1.5f);
-            g_lbox[t] = vs.letterbox_score;
-        }
-    }
-
-    // Populate 1s audio grid from 10 Hz GPU audio bins
-    if (!audio_bins.empty()) {
-        for (int t = 0; t < T; ++t) {
-            int b0 = t * 10;
-            int b1 = std::min((int)audio_bins.size(), b0 + 10);
-            if (b0 >= b1) continue;
-            float rms_s = 0.0f, cr_s = 0.0f, fl_m = 0.0f;
-            int sil_c = 0, deep_c = 0;
-            for (int b = b0; b < b1; ++b) {
-                rms_s += audio_bins[b].rms_db;
-                cr_s += audio_bins[b].crest_db;
-                fl_m = std::max(fl_m, audio_bins[b].flux);
-                if (audio_bins[b].is_silence) sil_c++;
-                if (audio_bins[b].is_deep_silence) deep_c++;
-            }
-            float inv = 1.0f / (float)(b1 - b0);
-            g_rms[t] = rms_s * inv;
-            g_crest[t] = cr_s * inv;
-            g_flux[t] = fl_m;
-            g_sil[t] = (sil_c >= 1) ? std::min(1.0f, sil_c * 0.5f) : 0.0f;
-            g_deep_sil[t] = (deep_c >= 2) ? std::min(1.0f, deep_c * 0.4f) : 0.0f;
-        }
-    }
-
-    // Compute robust baseline medians (representing main show content)
-    auto median_of = [](std::vector<float> v) -> float {
-        if (v.empty()) return 0.0f;
-        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
-        return v[v.size() / 2];
-    };
-    float med_rms = median_of(g_rms);
-    float med_crest = median_of(g_crest);
-    float med_cut = median_of(g_cut);
-
-    // Evaluate ALL 4 corners for persistence & black/silence drop alignment so a secondary
-    // title/promo banner (e.g. bottom_left movie title turning off 60s early in dialogue)
-    // never overrides the primary persistent network BUG (e.g. bottom_right Hallmark logo).
-    int best_corner = -1;
-    float best_rank = -1.0f;
-    float best_med_bug = 0.0f;
-    float best_persist = 0.0f;
-    for (int c = 0; c < 4; ++c) {
-        float mc = median_of(corner_bug[c]);
-        if (mc < 0.25f) continue;
-        int pres = 0;
-        for (int t = 0; t < T; ++t) {
-            if (corner_bug[c][t] >= 0.45f * mc) pres++;
-        }
-        float persist = (T > 0) ? ((float)pres / (float)T) : 0.0f;
-        float min_p = (c == 0) ? 0.55f : 0.45f; // stricter for top_left (TV-G rating corner)
-        if (persist < min_p) continue;
-
-        // Check how often sharp drops in corner `c` align with black/silence gates (+/-6s)
-        int drop_events = 0;
-        int aligned_drops = 0;
-        for (int t = 12; t + 12 < T; ++t) {
-            float pre_avg = 0.0f, post_avg = 0.0f;
-            for (int k = 1; k <= 6; ++k) {
-                pre_avg += corner_bug[c][t - k];
-                post_avg += corner_bug[c][t + k];
-            }
-            pre_avg /= 6.0f;
-            post_avg /= 6.0f;
-            if (pre_avg >= 0.60f * mc && post_avg <= 0.28f * mc) {
-                drop_events++;
-                bool has_gate = false;
-                for (int w = std::max(0, t - 6); w <= std::min(T - 1, t + 6); ++w) {
-                    if (g_blk[w] >= 0.45f || g_deep_sil[w] >= 0.35f || (g_blk[w] >= 0.25f && g_sil[w] >= 0.40f)) {
-                        has_gate = true;
-                        break;
-                    }
-                }
-                if (has_gate) aligned_drops++;
-                t += 20; // skip past this drop transition
-            }
-        }
-        float align_frac = (drop_events > 0) ? ((float)aligned_drops / (float)drop_events) : 0.0f;
-        float corner_prior = (c == 0) ? 0.85f : 1.0f;
-        float rank = corner_prior * persist * (1.0f + 0.85f * align_frac);
-        if (rank > best_rank) {
-            best_rank = rank;
-            best_corner = c;
-            best_med_bug = mc;
-            best_persist = persist;
-        }
-    }
-
-    if (best_corner >= 0) {
-        dom_corner = best_corner;
-        result.dominant_bug_corner = dom_corner;
-        result.dominant_bug_name = kCornerNames[dom_corner];
-        g_bug = corner_bug[dom_corner];
-    } else if (dom_corner >= 0) {
-        g_bug = corner_bug[dom_corner];
-    }
-
-    float med_bug = (best_corner >= 0) ? best_med_bug : ((dom_corner >= 0) ? median_of(g_bug) : 0.0f);
-    float bug_persistence = (best_corner >= 0) ? best_persist : 0.0f;
-    float min_bug_persist = (dom_corner == 0) ? 0.55f : 0.45f;
-    bool has_strong_bug = (best_corner >= 0 && med_bug >= 0.25f && bug_persistence >= min_bug_persist);
-    if (!has_strong_bug && dom_corner >= 0) {
-        result.dominant_bug_name = "none (rejected transient " + std::string(kCornerNames[dom_corner]) + ")";
-    }
-
-    // Smooth BUG curve lightly (5s mean) to prevent single-frame occlusion noise
-    std::vector<float> s_bug(T, 0.0f);
-    for (int t = 0; t < T; ++t) {
-        float acc = 0.0f; int cnt = 0;
-        for (int k = std::max(0, t - 2); k <= std::min(T - 1, t + 2); ++k) { acc += g_bug[k]; cnt++; }
-        s_bug[t] = (has_strong_bug && med_bug > 1e-3f) ? std::min(1.5f, (acc / cnt) / med_bug) : 0.0f;
-    }
-
-    auto mean_win = [&](const std::vector<float>& arr, int a, int b) -> float {
-        a = std::max(0, a); b = std::min(T, b);
-        if (a >= b) return 0.0f;
-        float s = 0.0f;
-        for (int i = a; i < b; ++i) s += arr[i];
-        return s / (float)(b - a);
-    };
-
-    // === GPU BIDIRECTIONAL TIME-SYMMETRIC TIMELINE SCORING ===
-    // Computes interior commercial evidence R_int[t], Forward START S_start[t] (0->T),
-    // and exact Time-Reversed END S_end[t] (T->0) in parallel on Tesla P40!
-    std::vector<float> R_int(T, 0.0f);
-    std::vector<float> S_start(T, 0.0f);
-    std::vector<float> S_end(T, 0.0f);
-    engine.compute_bidirectional_timeline_gpu(
-        T, has_strong_bug, med_rms, med_crest, med_cut,
-        s_bug, g_blk, g_sil, g_deep_sil, g_rms, g_crest, g_cut, g_flux, g_lbox,
-        R_int, S_start, S_end
+    MetricAvailability full_avail;
+    solve_breaks_from_features(
+        video_samples, audio_bins, full_avail, duration_sec, dom_corner,
+        engine, fmt, vdec, vst_idx, result
     );
-
-    // Prefix sum of R_int for O(1) interval interior scoring
-    std::vector<double> pref_R(T + 1, 0.0);
-    for (int t = 0; t < T; ++t) pref_R[t + 1] = pref_R[t] + (double)R_int[t];
-
-    // Soft duration prior supporting flexible broadcast spot multiples (10s/15s/30s/etc.)
-    // while penalizing implausibly short blips (<45s) and overly long spans (>390s = missed end point!)
-    int min_ad_dur = (T >= 600) ? 45 : 6;
-    int max_ad_dur = (T >= 600) ? 480 : std::max(15, T / 2);
-    int min_show_gap = (T >= 600) ? 150 : 6;
-
-    auto duration_prior = [&](int d) -> double {
-        if (d < min_ad_dur || d > max_ad_dur) return -1e9;
-        double bonus = 0.0;
-        if (T >= 600) {
-            // Soft alignment bonus to 15s / 10s broadcast spot multiples (1/2, 1/3, 1, 2, 2.5, 3... x 30s)
-            double m15 = std::fmod((double)d, 15.0);
-            double dist15 = std::min(m15, 15.0 - m15);
-            double m10 = std::fmod((double)d, 10.0);
-            double dist10 = std::min(m10, 10.0 - m10);
-            bonus += 3.5 * std::exp(-(dist15 * dist15) / 9.0) + 1.5 * std::exp(-(dist10 * dist10) / 6.0);
-            // Penalize breaks longer than 6.5 min (390s) to force finding a missed end point inside!
-            if (d > 390) bonus -= 0.45 * (double)(d - 390);
-            if (d < 75) bonus -= 0.35 * (double)(75 - d);
-        }
-        return bonus;
-    };
-
-    // Global 1D Dynamic Programming (step = 2s for ultra-fast <0.05s solve on 2-hour movie!)
-    int step_s = (T >= 600) ? 2 : 1;
-    int N = (T + step_s - 1) / step_s;
-    std::vector<double> dp(N + 1, 0.0);
-    std::vector<int> prev_state(N + 1, -1); // -1 = stay in show; >= 0 = break starting at index `prev_state[i]`
-
-    double break_entry_threshold = has_strong_bug ? 42.0 : 28.0;
-
-    for (int i = 1; i <= N; ++i) {
-        // Option 1: second `i-1` is part of the show
-        dp[i] = dp[i - 1];
-        prev_state[i] = -1;
-
-        int e_sec = std::min(T - 1, i * step_s);
-        // Option 2: a commercial break ends at `e_sec` and started at `s_sec`
-        int j_min = std::max(0, (e_sec - max_ad_dur) / step_s);
-        int j_max = (e_sec - min_ad_dur) / step_s;
-        for (int j = j_min; j <= j_max; ++j) {
-            int s_sec = j * step_s;
-            int d = e_sec - s_sec;
-            if (d < min_ad_dur || d > max_ad_dur) continue;
-
-            double interior = pref_R[e_sec] - pref_R[s_sec];
-            if (interior <= 0.0) continue; // Interior must look more like commercial than show
-
-            double seg_score = interior + (double)S_start[s_sec] + (double)S_end[e_sec]
-                             + duration_prior(d) - break_entry_threshold;
-            if (seg_score <= 0.0) continue;
-
-            // Enforce minimum show-act gap before this break
-            int prev_ok = std::max(0, j - (min_show_gap / step_s));
-            double cand = dp[prev_ok] + seg_score;
-            if (cand > dp[i]) {
-                dp[i] = cand;
-                prev_state[i] = j;
-            }
-        }
-    }
-
-    // Backtrack globally optimal non-overlapping commercial breaks
-    std::vector<std::pair<int, int>> raw_breaks;
-    int cur = N;
-    while (cur > 0) {
-        if (prev_state[cur] >= 0) {
-            int j = prev_state[cur];
-            int s_sec = j * step_s;
-            int e_sec = std::min(T - 1, cur * step_s);
-            raw_breaks.push_back({s_sec, e_sec});
-            cur = std::max(0, j - (min_show_gap / step_s));
-        } else {
-            cur--;
-        }
-    }
-    std::reverse(raw_breaks.begin(), raw_breaks.end());
-
-    // === PASS D: Exact Frame-Level Boundary Snapping (+/-4s full-frame decode on GPU) ===
-    int ad_idx = 0;
-    for (const auto& [s_est, e_est] : raw_breaks) {
-        // Guard against cutting opening credits (before station turns on BUG) or end credits (after BUG turns off)
-        float b_drop_chk = has_strong_bug ? std::max(0.0f, mean_win(s_bug, s_est - 12, s_est - 1) - mean_win(s_bug, s_est + 1, s_est + 12)) : 1.0f;
-        float b_ret_chk = has_strong_bug ? std::max(0.0f, mean_win(s_bug, e_est + 1, e_est + 12) - mean_win(s_bug, e_est - 12, e_est - 1)) : 1.0f;
-        if (T >= 600 && has_strong_bug) {
-            if (s_est < 180 && b_drop_chk < 0.15f) continue;       // Opening titles before BUG appears
-            if (e_est > T - 150 && b_ret_chk < 0.15f) continue;    // End credits after BUG disappears
-        }
-
-        bool snap_s = false, snap_e = false;
-        float fade_s = 0.0f, fade_e = 0.0f;
-        bool deep_inspected_e = false;
-        double s_exact = snap_boundary_exact(fmt, vdec, vst_idx, (double)s_est, 4.0, audio_bins, true, engine, dom_corner, luma_stats, snap_s, fade_s);
-        double e_exact = has_strong_bug
-            ? find_true_end_before_delayed_bug(fmt, vdec, vst_idx, s_exact, (double)e_est, audio_bins, engine, dom_corner, luma_stats, snap_e, fade_e)
-            : snap_boundary_exact(fmt, vdec, vst_idx, (double)e_est, 4.0, audio_bins, false, engine, dom_corner, luma_stats, snap_e, fade_e);
-
-        // If commercial END lacks a clear fade-in from near-black (fade_e < 0.20), trigger deeper 20 fps inspection
-        // across a wider +/-45s silence-cluster window to verify whether a true fade-in gate exists nearby.
-        if (fade_e < 0.20f) {
-            deep_inspected_e = true;
-            e_exact = deep_inspect_end_for_fade_in(
-                fmt, vdec, vst_idx, s_exact, e_exact, duration_sec, audio_bins, engine, dom_corner, luma_stats, snap_e, fade_e
-            );
-        }
-        if (e_exact <= s_exact + 5.0) continue;
-
-        ad_idx++;
-        DetectedBreak brk;
-        brk.id = "ad_" + std::to_string(ad_idx);
-        brk.start_sec = std::round(s_exact * 1000.0) / 1000.0;
-        brk.end_sec = std::round(e_exact * 1000.0) / 1000.0;
-        brk.duration_sec = std::round((brk.end_sec - brk.start_sec) * 1000.0) / 1000.0;
-        brk.start_score = S_start[std::clamp(s_est, 0, T - 1)];
-        brk.end_score = S_end[std::clamp(e_est, 0, T - 1)];
-        double interior = pref_R[std::clamp(e_est, 0, T)] - pref_R[std::clamp(s_est, 0, T)];
-        brk.total_score = std::round((interior + brk.start_score + brk.end_score) * 10.0) / 10.0;
-
-        float b_drop = has_strong_bug ? std::max(0.0f, mean_win(s_bug, s_est - 12, s_est - 1) - mean_win(s_bug, s_est + 1, s_est + 12)) : 0.0f;
-        float b_ret = has_strong_bug ? std::max(0.0f, mean_win(s_bug, e_est + 1, e_est + 12) - mean_win(s_bug, e_est - 12, e_est - 1)) : 0.0f;
-        brk.bug_drop_delta = std::round(b_drop * 1000.0) / 1000.0;
-        brk.bug_return_delta = std::round(b_ret * 1000.0) / 1000.0;
-        brk.loudness_delta_db = std::round((mean_win(g_rms, s_est, e_est) - med_rms) * 100.0) / 100.0;
-        brk.cut_rate_per_min = std::round(mean_win(g_cut, s_est, e_est) * 60.0 * 10.0) / 10.0;
-        brk.snapped_start_black_silence = snap_s;
-        brk.snapped_end_black_silence = snap_e;
-        brk.start_fade_score = std::round(fade_s * 1000.0) / 1000.0;
-        brk.end_fade_score = std::round(fade_e * 1000.0) / 1000.0;
-        brk.deep_inspected_end = deep_inspected_e;
-
-        double avg_r = interior / std::max(1.0, brk.duration_sec);
-        brk.confidence = std::round(std::clamp(0.55 + 0.35 * avg_r + (snap_s && snap_e ? 0.08 : 0.0), 0.45, 0.99) * 1000.0) / 1000.0;
-        bool missing_end_fade_in = (fade_e < 0.20f);
-        brk.needs_review = (brk.confidence < 0.82) || (!snap_s) || (!snap_e) || missing_end_fade_in;
-
-        std::ostringstream oss;
-        oss << std::fixed << std::setprecision(2)
-            << "[CUDA Signal DP: score=" << brk.total_score
-            << ", dur=" << brk.duration_sec << "s";
-        if (has_strong_bug) {
-            oss << ", BUG(" << result.dominant_bug_name << ") drop=" << brk.bug_drop_delta
-                << " return=" << brk.bug_return_delta;
-        }
-        oss << ", loudness=" << (brk.loudness_delta_db >= 0 ? "+" : "") << brk.loudness_delta_db << "dB"
-            << ", fade(S=" << brk.start_fade_score << ",E=" << brk.end_fade_score << ")"
-            << (deep_inspected_e ? (missing_end_fade_in ? ", deep_inspect=no_fade_in(review)" : ", deep_inspect=fade_in_found") : "")
-            << ", snap(S=" << (snap_s ? "black/sil" : "cut")
-            << ",E=" << (snap_e ? "black/sil" : "cut") << ")]";
-        brk.reasoning = oss.str();
-        result.breaks.push_back(std::move(brk));
-    }
-
-    // === PASS E: Transient Top-Left Rating-BUG (TV-G / TV-PG / TV-14) END-Inspection Trigger ===
-    // A transient rating BUG in top_left is NOT reliable as a primary marker, but when seen
-    // (4-25s static crisp graphic burst in top_left while scene moves, when top_left is not the persistent BUG),
-    // it triggers an inspection of the prior ~15s for a commercial END if one has not already occurred there.
-    if (T >= 600 && !(has_strong_bug && dom_corner == 0) && !video_samples.empty()) {
-        std::vector<float> tl_edges;
-        tl_edges.reserve(video_samples.size());
-        for (const auto& vs : video_samples) tl_edges.push_back(vs.top_left_edge_density);
-        float med_tl_edge = median_of(tl_edges);
-
-        std::vector<double> rating_onsets;
-        for (size_t i = 0; i < video_samples.size(); ) {
-            bool is_tl_box = (video_samples[i].top_left_edge_density > med_tl_edge + 0.035f)
-                          && (video_samples[i].top_left_static >= 0.45f);
-            if (is_tl_box) {
-                size_t j = i;
-                while (j < video_samples.size()
-                       && video_samples[j].top_left_edge_density > med_tl_edge + 0.020f) {
-                    j++;
-                }
-                double dur_box = video_samples[j - 1].pts_sec - video_samples[i].pts_sec;
-                // Typical broadcast rating box lasts 4s - 25s right after returning from commercial
-                if (dur_box >= 3.5 && dur_box <= 28.0) {
-                    rating_onsets.push_back(video_samples[i].pts_sec);
-                }
-                i = j;
-            } else {
-                i++;
-            }
-        }
-
-        for (double t_rating : rating_onsets) {
-            // Skip if a commercial END already occurred within the prior ~15s (or +4s)
-            bool has_recent_end = false;
-            for (const auto& b : result.breaks) {
-                if (b.end_sec >= t_rating - 15.0 && b.end_sec <= t_rating + 4.0) {
-                    has_recent_end = true;
-                    break;
-                }
-            }
-            if (has_recent_end) continue;
-
-            // If this rating-BUG onset falls inside a detected break (meaning END may have been placed too late),
-            // inspect the prior ~15s at 20 fps for a corroborated fade-in commercial END gate!
-            for (auto& b : result.breaks) {
-                if (t_rating >= b.start_sec + 45.0 && t_rating <= b.end_sec - 15.0) {
-                    bool r_bs = false;
-                    float r_fade = 0.0f;
-                    double r_end = snap_boundary_exact(
-                        fmt, vdec, vst_idx, std::max(b.start_sec + 45.0, t_rating - 4.0), 6.5,
-                        audio_bins, false, engine, dom_corner, luma_stats, r_bs, r_fade, 0.048
-                    );
-                    if (r_bs && r_fade >= 0.22f && r_end > b.start_sec + 45.0 && r_end < t_rating + 2.0) {
-                        b.end_sec = std::round(r_end * 1000.0) / 1000.0;
-                        b.duration_sec = std::round((b.end_sec - b.start_sec) * 1000.0) / 1000.0;
-                        b.end_fade_score = std::round(r_fade * 1000.0) / 1000.0;
-                        b.snapped_end_black_silence = true;
-                        b.deep_inspected_end = true;
-                        b.reasoning += " [rating_bug_triggered_end@" + std::to_string((int)std::round(t_rating)) + "s]";
-                    }
-                    break;
-                }
-            }
-        }
-
-        // === PASS F: Reject Commercial-Free Act-Break Phantom Cuts ===
-        // 1) If a transient TV-G / TV-PG rating BUG appears right after start_sec (within +22s)
-        //    and there is no fade-in at end_sec, the program resumed immediately after a fade-to-black
-        //    act break (with delayed corner BUG return ~40-50s later), NOT a commercial break.
-        std::vector<DetectedBreak> filtered;
-        filtered.reserve(result.breaks.size());
-        for (auto& b : result.breaks) {
-            bool rating_at_start = false;
-            for (double t_rating : rating_onsets) {
-                if (t_rating >= b.start_sec - 2.0 && t_rating <= b.start_sec + 22.0) {
-                    rating_at_start = true;
-                    break;
-                }
-            }
-            bool no_end_fade = (b.end_fade_score < 0.12);
-            bool delayed_bug_phantom = has_strong_bug && no_end_fade && b.deep_inspected_end
-                                    && ((rating_at_start && b.duration_sec < 85.0)
-                                        || (b.duration_sec < 65.0 && (b.loudness_delta_db < -1.5 || !b.snapped_end_black_silence)));
-            bool no_bug_scene_fade = (!has_strong_bug)
-                                  && (b.loudness_delta_db < -1.0)
-                                  && (b.start_fade_score < 0.15 || b.end_fade_score < 0.15 || b.cut_rate_per_min < 20.0);
-            if (delayed_bug_phantom || no_bug_scene_fade) {
-                continue;
-            }
-            filtered.push_back(std::move(b));
-        }
-        result.breaks = std::move(filtered);
-        for (size_t idx = 0; idx < result.breaks.size(); ++idx) {
-            result.breaks[idx].id = "ad_" + std::to_string(idx + 1);
-        }
-    } else if (!result.breaks.empty()) {
-        // Still apply delayed-BUG & no-BUG scene-fade rejection when PASS E rating-BUG scan was skipped
-        std::vector<DetectedBreak> filtered;
-        filtered.reserve(result.breaks.size());
-        for (auto& b : result.breaks) {
-            bool no_end_fade = (b.end_fade_score < 0.12);
-            bool delayed_bug_phantom = has_strong_bug && no_end_fade && b.deep_inspected_end
-                                    && (b.duration_sec < 65.0 && (b.loudness_delta_db < -1.5 || !b.snapped_end_black_silence));
-            bool no_bug_scene_fade = (!has_strong_bug)
-                                  && (b.loudness_delta_db < -1.0)
-                                  && (b.start_fade_score < 0.15 || b.end_fade_score < 0.15 || b.cut_rate_per_min < 20.0);
-            if (delayed_bug_phantom || no_bug_scene_fade) {
-                continue;
-            }
-            filtered.push_back(std::move(b));
-        }
-        result.breaks = std::move(filtered);
-        for (size_t idx = 0; idx < result.breaks.size(); ++idx) {
-            result.breaks[idx].id = "ad_" + std::to_string(idx + 1);
-        }
-    }
 
     av_channel_layout_uninit(&swr_in_layout);
     if (swr) swr_free(&swr);
@@ -1171,7 +1478,8 @@ CommDetectResult run_comdetect_on_format(
 
 CommDetectResult run_commercial_signal_detection(
     const std::string& video_path,
-    int cuda_device
+    int cuda_device,
+    const std::string& dump_features_path
 ) {
     AVFormatContext* fmt = nullptr;
     if (avformat_open_input(&fmt, video_path.c_str(), nullptr, nullptr) < 0) {
@@ -1182,7 +1490,7 @@ CommDetectResult run_commercial_signal_detection(
         throw std::runtime_error("Failed to probe stream info: " + video_path);
     }
     try {
-        CommDetectResult res = run_comdetect_on_format(fmt, video_path, cuda_device);
+        CommDetectResult res = run_comdetect_on_format(fmt, video_path, cuda_device, nullptr, dump_features_path);
         avformat_close_input(&fmt);
         return res;
     } catch (...) {
@@ -1191,16 +1499,60 @@ CommDetectResult run_commercial_signal_detection(
     }
 }
 
+CommDetectResult eval_commercial_features(
+    const std::string& features_path,
+    int cuda_device
+) {
+    auto t_start = std::chrono::steady_clock::now();
+    std::string source_name;
+    double duration_sec = 0.0;
+    double fps = 29.97;
+    int dom_corner_hint = -1;
+    double bug_strength = 0.0;
+    std::vector<CommVideoSample> video_samples;
+    std::vector<CommAudioBin> audio_bins;
+    MetricAvailability avail;
+
+    load_feature_dataset(
+        features_path, source_name, duration_sec, fps, dom_corner_hint,
+        bug_strength, video_samples, audio_bins, avail
+    );
+
+    CudaCommercialEngine engine(cuda_device);
+    if (!engine.is_ready()) {
+        throw std::runtime_error("CUDA Commercial Engine failed to initialize on GPU " + std::to_string(cuda_device));
+    }
+
+    CommDetectResult result;
+    result.compute_backend = "cuda_sm61_fp32_feature_eval";
+    result.video_path = source_name;
+    result.duration_sec = duration_sec;
+    result.fps = fps;
+    result.dominant_bug_corner = dom_corner_hint;
+    result.dominant_bug_name = (dom_corner_hint >= 0 && dom_corner_hint < 4) ? kCornerNames[dom_corner_hint] : "none";
+    result.bug_template_strength = bug_strength;
+
+    solve_breaks_from_features(
+        video_samples, audio_bins, avail, duration_sec, dom_corner_hint,
+        engine, nullptr, nullptr, -1, result
+    );
+
+    auto t_end = std::chrono::steady_clock::now();
+    result.elapsed_sec = std::chrono::duration<double>(t_end - t_start).count();
+    return result;
+}
+
 CommDetectResult run_commercial_signal_detection_tiered(
     const TieredMemoryBuffer& buf,
     int cuda_device,
-    ComdetectProgressFn progress_cb
+    ComdetectProgressFn progress_cb,
+    const std::string& dump_features_path
 ) {
     TieredAvFormat tav;
     if (!tav.open(buf)) {
         throw std::runtime_error("Failed to open TieredMemoryBuffer via custom AVIOContext: " + buf.source_path());
     }
-    return run_comdetect_on_format(tav.fmt, buf.source_path(), cuda_device, std::move(progress_cb));
+    return run_comdetect_on_format(tav.fmt, buf.source_path(), cuda_device, std::move(progress_cb), dump_features_path);
 }
 
 } // namespace vidclean

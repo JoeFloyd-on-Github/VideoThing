@@ -157,9 +157,15 @@ private:
 
 class TieredMemoryBuffer;
 
-// Entry points for `vidclean-core comdetect` (file path or resident TieredMemoryBuffer in GPU VRAM / Host RAM)
+// Entry points for `vidclean-core comdetect` (file path, resident TieredMemoryBuffer, or portable feature dataset)
 CommDetectResult run_commercial_signal_detection(
     const std::string& video_path,
+    int cuda_device = 0,
+    const std::string& dump_features_path = ""
+);
+
+CommDetectResult eval_commercial_features(
+    const std::string& features_path,
     int cuda_device = 0
 );
 
@@ -175,7 +181,8 @@ using ComdetectProgressFn = std::function<void(
 CommDetectResult run_commercial_signal_detection_tiered(
     const TieredMemoryBuffer& buf,
     int cuda_device = 0,
-    ComdetectProgressFn progress_cb = nullptr
+    ComdetectProgressFn progress_cb = nullptr,
+    const std::string& dump_features_path = ""
 );
 
 } // namespace vidclean
