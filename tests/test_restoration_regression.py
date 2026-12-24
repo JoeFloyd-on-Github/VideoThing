@@ -89,11 +89,12 @@ def test_plugin_discovery_and_compatibility():
     keys = {p["key"] for p in plugins}
     assert "deinterlace@1.0.0" in keys, f"Missing deinterlace@1.0.0 plugin: {keys}"
     assert "deinterlace@2.0.0" in keys, f"Missing deinterlace@2.0.0 plugin: {keys}"
+    assert "deinterlace@3.0.0" in keys, f"Missing deinterlace@3.0.0 plugin: {keys}"
     assert "deblock@1.0.0" in keys, f"Missing deblock@1.0.0 plugin: {keys}"
 
     # All built-in plugins should self-calibrate without mandatory user params
     for p in plugins:
-        if p["key"] in ("deinterlace@1.0.0", "deinterlace@2.0.0", "deblock@1.0.0"):
+        if p["key"] in ("deinterlace@1.0.0", "deinterlace@2.0.0", "deinterlace@3.0.0", "deblock@1.0.0"):
             assert p["self_calibrating"] is True
 
     # Incompatible: stacking two deinterlacers (exclusive category)
@@ -128,23 +129,24 @@ def test_deinterlace_zero_harm_on_progressive():
     with tempfile.TemporaryDirectory() as td:
         clip_p = Path(td) / "true_progressive.mp4"
         _write_synthetic_clip(clip_p, baked_combing=False)
-        res = evaluate_video_with_params(
-            video_path=str(clip_p),
-            sample_sec=0.0,
-            clip_duration_sec=2.0,
-            plugin_chain=[{"id": "deinterlace", "version": "2.0.0", "params": {}}],
-            bitrate_kbps=-1,  # Lossless NVENC (qp=0) to isolate true processor fidelity
-            gpu_id=0,
-        )
-        m = res["metrics"]
-        assert res.get("total_pixels_modified", -1) == 0, (
-            f"deinterlace@2.0.0 altered {res.get('total_pixels_modified')} pixels on true progressive video!"
-        )
-        assert m["sharpness_retention_pct"] >= 99.5, f"Deinterlacer softened true progressive video: {m['sharpness_retention_pct']}%"
-        assert m["ssim"] >= 0.999, f"Deinterlacer altered true progressive video: SSIM={m['ssim']}"
-        assert m.get("bad_edge_after_pct", 0.0) <= m.get("bad_edge_before_pct", 0.0) + 0.05, (
-            f"Deinterlacer introduced artificial bad edges: {m.get('bad_edge_before_pct')}% -> {m.get('bad_edge_after_pct')}%"
-        )
+        for ver in ("2.0.0", "3.0.0"):
+            res = evaluate_video_with_params(
+                video_path=str(clip_p),
+                sample_sec=0.0,
+                clip_duration_sec=2.0,
+                plugin_chain=[{"id": "deinterlace", "version": ver, "params": {}}],
+                bitrate_kbps=-1,  # Lossless NVENC (qp=0) to isolate true processor fidelity
+                gpu_id=0,
+            )
+            m = res["metrics"]
+            assert res.get("total_pixels_modified", -1) == 0, (
+                f"deinterlace@{ver} altered {res.get('total_pixels_modified')} pixels on true progressive video!"
+            )
+            assert m["sharpness_retention_pct"] >= 99.5, f"deinterlace@{ver} softened true progressive video: {m['sharpness_retention_pct']}%"
+            assert m["ssim"] >= 0.999, f"deinterlace@{ver} altered true progressive video: SSIM={m['ssim']}"
+            assert m.get("bad_edge_after_pct", 0.0) <= m.get("bad_edge_before_pct", 0.0) + 0.05, (
+                f"deinterlace@{ver} introduced artificial bad edges: {m.get('bad_edge_before_pct')}% -> {m.get('bad_edge_after_pct')}%"
+            )
 
 
 def test_deinterlace_repairs_baked_combing():

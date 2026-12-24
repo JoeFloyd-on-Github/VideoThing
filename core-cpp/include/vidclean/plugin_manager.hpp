@@ -99,10 +99,11 @@ public:
     bool ok() const { return ok_; }
     const std::string& error() const { return error_; }
     bool empty() const { return active_steps_.empty(); }
+    bool needs_lookahead() const { return max_lookahead_ > 0; }
 
     void reset_temporal();
 
-    // Process one NV12 frame through the entire plugin chain purely in GPU VRAM.
+    // Process one NV12 frame through the entire plugin chain purely in GPU VRAM (no lookahead).
     bool process_nv12_vram(
         const uint8_t* src_y, int src_y_stride,
         const uint8_t* src_uv, int src_uv_stride,
@@ -111,6 +112,27 @@ public:
         int width, int height,
         double pts_sec,
         int64_t frame_index
+    );
+
+    // Lookahead-aware streaming API (purely in GPU VRAM):
+    // Returns 1 if an output frame was written to dst (with its PTS in `out_pts_sec`),
+    // 0 if the frame was buffered awaiting lookahead, or -1 on error.
+    int push_and_process_nv12_vram(
+        const uint8_t* src_y, int src_y_stride,
+        const uint8_t* src_uv, int src_uv_stride,
+        uint8_t* dst_y, int dst_y_stride,
+        uint8_t* dst_uv, int dst_uv_stride,
+        int width, int height,
+        double pts_sec,
+        int64_t frame_index,
+        double* out_pts_sec
+    );
+
+    // Flush the final buffered frame at end-of-segment (returns 1 if written, 0 if empty, -1 on error).
+    int flush_one_nv12_vram(
+        uint8_t* dst_y, int dst_y_stride,
+        uint8_t* dst_uv, int dst_uv_stride,
+        double* out_pts_sec
     );
 
     std::vector<PluginStepTelemetry> telemetry() const;
@@ -126,22 +148,38 @@ private:
         std::string last_notes;
     };
 
+    struct VramSlot {
+        uint8_t* d_y = nullptr;
+        uint8_t* d_uv = nullptr;
+        double pts_sec = 0.0;
+        int64_t frame_index = -1;
+        bool valid = false;
+    };
+
     int device_id_ = 0;
     bool ok_ = false;
+    int max_lookahead_ = 0;
     std::string error_;
     std::vector<ActiveStep> active_steps_;
 
-    // GPU VRAM scratch buffers (ping-pong for multi-plugin chains + temporal lookback ring)
+    // GPU VRAM scratch buffers: ping-pong for multi-plugin chains + 3-slot [prev, cur, next] window
     uint8_t* d_ping_y_ = nullptr;
     uint8_t* d_ping_uv_ = nullptr;
     uint8_t* d_prev_y_ = nullptr;
     uint8_t* d_prev_uv_ = nullptr;
+    VramSlot ring_[3];
+    int ring_count_ = 0; // 0, 1 (only cur), 2 (cur+next or prev+cur), 3 (prev+cur+next)
     int buf_w_ = 0;
     int buf_h_ = 0;
     bool has_prev_ = false;
     double prev_pts_sec_ = 0.0;
     int64_t prev_frame_idx_ = -1;
 
+    bool run_window_vram(
+        const VcGpuFrameView* window, int window_len, int center_idx,
+        uint8_t* dst_y, int dst_y_stride,
+        uint8_t* dst_uv, int dst_uv_stride
+    );
     bool ensure_vram_buffers(int width, int height);
     void free_vram_buffers();
 };

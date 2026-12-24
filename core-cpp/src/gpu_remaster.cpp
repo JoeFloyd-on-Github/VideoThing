@@ -345,18 +345,21 @@ RemasterResult remaster_tiered_segments(
                         av_frame_unref(out_fr);
                         if (av_hwframe_get_buffer(enc_frames_ref, out_fr, 0) < 0) continue;
 
-                        // Pure GPU VRAM -> VRAM versioned processor plugin chain
-                        plugin_runner.process_nv12_vram(
+                        // Pure GPU VRAM -> VRAM versioned processor plugin chain (with lookback + lookahead!)
+                        double proc_pts = t;
+                        int produced = plugin_runner.push_and_process_nv12_vram(
                             dec_fr->data[0], dec_fr->linesize[0],
                             dec_fr->data[1], dec_fr->linesize[1],
                             out_fr->data[0], out_fr->linesize[0],
                             out_fr->data[1], out_fr->linesize[1],
                             width, height,
                             t,
-                            frames_encoded
+                            frames_encoded,
+                            &proc_pts
                         );
+                        if (produced <= 0) continue;
 
-                        double out_t = timeline_offset + (t - seg_s);
+                        double out_t = timeline_offset + (proc_pts - seg_s);
                         int64_t pts90k = (int64_t)std::llround(out_t * 90000.0);
                         if (pts90k <= last_v_pts) pts90k = last_v_pts + 1;
                         last_v_pts = pts90k;
@@ -404,6 +407,28 @@ RemasterResult remaster_tiered_segments(
                 }
             }
             av_packet_unref(pkt);
+        }
+
+        // Flush final lookahead-buffered frame at end of segment
+        if (plugin_runner.needs_lookahead()) {
+            av_frame_unref(out_fr);
+            if (av_hwframe_get_buffer(enc_frames_ref, out_fr, 0) == 0) {
+                double flush_pts = seg_e;
+                if (plugin_runner.flush_one_nv12_vram(
+                        out_fr->data[0], out_fr->linesize[0],
+                        out_fr->data[1], out_fr->linesize[1],
+                        &flush_pts) > 0) {
+                    double out_t = timeline_offset + (flush_pts - seg_s);
+                    int64_t pts90k = (int64_t)std::llround(out_t * 90000.0);
+                    if (pts90k <= last_v_pts) pts90k = last_v_pts + 1;
+                    last_v_pts = pts90k;
+                    out_fr->pts = pts90k;
+                    if (avcodec_send_frame(venc, out_fr) == 0) {
+                        drain_encoder(venc, ofmt, out_vst, enc_pkt);
+                        frames_encoded++;
+                    }
+                }
+            }
         }
 
         timeline_offset += (seg_e - seg_s);

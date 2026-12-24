@@ -232,7 +232,7 @@ export default function App() {
   // Versioned GPU Processor Plugin Chain state
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [pluginChain, setPluginChain] = useState<PluginChainStep[]>([
-    { id: 'deinterlace', version: '2.0.0', params: {} },
+    { id: 'deinterlace', version: '3.0.0', params: {} },
   ]);
   const [addPluginKey, setAddPluginKey] = useState<string>('');
   const [chainValidation, setChainValidation] = useState<ChainValidation>({
@@ -624,35 +624,46 @@ export default function App() {
                 </div>
               )}
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 10 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                   <label style={{ fontSize: 11.5, color: '#94a3b8' }}>Sample @ sec</label>
-                  <input type="number" value={sampleSec} onChange={(e) => setSampleSec(Number(e.target.value))} />
+                  <input
+                    type="number"
+                    value={sampleSec}
+                    onChange={(e) => setSampleSec(Number(e.target.value))}
+                    style={{ width: '100%', minWidth: 0, boxSizing: 'border-box' }}
+                  />
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                   <label style={{ fontSize: 11.5, color: '#94a3b8' }}>Clip Window (s)</label>
                   <input
                     type="number"
                     step="0.5"
                     value={clipDurSec}
                     onChange={(e) => setClipDurSec(Number(e.target.value))}
+                    style={{ width: '100%', minWidth: 0, boxSizing: 'border-box' }}
                   />
                 </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 10 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                   <label style={{ fontSize: 11.5, color: '#94a3b8' }}>NVENC Bitrate (kbps)</label>
                   <input
                     type="number"
                     step="500"
                     value={bitrateKbps}
                     onChange={(e) => setBitrateKbps(Number(e.target.value))}
+                    style={{ width: '100%', minWidth: 0, boxSizing: 'border-box' }}
                   />
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                   <label style={{ fontSize: 11.5, color: '#94a3b8' }}>Compute GPU</label>
-                  <select value={gpuId} onChange={(e) => setGpuId(Number(e.target.value))}>
+                  <select
+                    value={gpuId}
+                    onChange={(e) => setGpuId(Number(e.target.value))}
+                    style={{ width: '100%', minWidth: 0, boxSizing: 'border-box' }}
+                  >
                     <option value={0}>GPU 0 (Tesla P40)</option>
                     <option value={1}>GPU 1 (Tesla P40)</option>
                   </select>
@@ -691,21 +702,21 @@ export default function App() {
                 </div>
 
                 {/* Add processor selector */}
-                <div style={{ display: 'flex', gap: 6 }}>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', minWidth: 0 }}>
                   <select
                     value={addPluginKey}
                     onChange={(e) => setAddPluginKey(e.target.value)}
-                    style={{ flex: 1, fontSize: 11.5 }}
+                    style={{ flex: 1, minWidth: 0, width: 0, fontSize: 11.5, textOverflow: 'ellipsis' }}
                   >
                     {plugins.map((p) => (
                       <option key={p.key} value={p.key}>
-                        {p.id}@{p.version} — {p.display_name}
+                        {p.id}@{p.version} ({p.category})
                       </option>
                     ))}
                   </select>
                   <button
                     className="btn"
-                    style={{ padding: '4px 9px', fontSize: 11.5 }}
+                    style={{ padding: '5px 10px', fontSize: 11.5, flexShrink: 0 }}
                     onClick={() => {
                       const info = plugins.find((p) => p.key === addPluginKey);
                       if (!info) return;
@@ -726,7 +737,7 @@ export default function App() {
                     No processors active (passthrough).
                   </div>
                 ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     {pluginChain.map((step, idx) => {
                       const info = plugins.find((p) => p.id === step.id && p.version === step.version);
                       const versions = plugins.filter((p) => p.id === step.id);
@@ -734,22 +745,50 @@ export default function App() {
                         <div
                           key={`${step.id}-${idx}`}
                           style={{
-                            padding: 8,
-                            borderRadius: 6,
-                            background: 'rgba(15,23,42,0.85)',
-                            border: '1px solid rgba(56,189,248,0.2)',
+                            padding: 9,
+                            borderRadius: 7,
+                            background: 'rgba(15,23,42,0.88)',
+                            border: '1px solid rgba(56,189,248,0.22)',
                             display: 'flex',
                             flexDirection: 'column',
                             gap: 6,
+                            minWidth: 0,
                           }}
                         >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <span className="mono" style={{ fontSize: 10.5, color: '#38bdf8' }}>
+                          {/* Row 1: Step index + clean full-width title */}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                            <span
+                              className="mono"
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                color: '#38bdf8',
+                                background: 'rgba(56,189,248,0.14)',
+                                padding: '1px 5px',
+                                borderRadius: 4,
+                                flexShrink: 0,
+                              }}
+                            >
                               #{idx + 1}
                             </span>
-                            <strong style={{ fontSize: 12, color: '#f8fafc', flex: 1 }}>
+                            <strong
+                              style={{
+                                fontSize: 12,
+                                color: '#f8fafc',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                flex: 1,
+                                minWidth: 0,
+                              }}
+                              title={info?.display_name || step.id}
+                            >
                               {info?.display_name || step.id}
                             </strong>
+                          </div>
+
+                          {/* Row 2: Version selector + reorder/remove controls */}
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                             <select
                               value={step.version}
                               onChange={(e) => {
@@ -758,7 +797,7 @@ export default function App() {
                                   prev.map((s, i) => (i === idx ? { ...s, version: ver } : s)),
                                 );
                               }}
-                              style={{ fontSize: 11, padding: '2px 5px' }}
+                              style={{ fontSize: 11, padding: '2px 6px', minWidth: 82 }}
                             >
                               {versions.map((v) => (
                                 <option key={v.version} value={v.version}>
@@ -766,41 +805,46 @@ export default function App() {
                                 </option>
                               ))}
                             </select>
-                            <button
-                              className="btn"
-                              style={{ padding: '2px 5px', fontSize: 10.5 }}
-                              disabled={idx === 0}
-                              onClick={() =>
-                                setPluginChain((prev) => {
-                                  const next = [...prev];
-                                  [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
-                                  return next;
-                                })
-                              }
-                            >
-                              ↑
-                            </button>
-                            <button
-                              className="btn"
-                              style={{ padding: '2px 5px', fontSize: 10.5 }}
-                              disabled={idx === pluginChain.length - 1}
-                              onClick={() =>
-                                setPluginChain((prev) => {
-                                  const next = [...prev];
-                                  [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
-                                  return next;
-                                })
-                              }
-                            >
-                              ↓
-                            </button>
-                            <button
-                              className="btn"
-                              style={{ padding: '2px 6px', fontSize: 10.5, color: '#fca5a5' }}
-                              onClick={() => setPluginChain((prev) => prev.filter((_, i) => i !== idx))}
-                            >
-                              ×
-                            </button>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                              <button
+                                className="btn"
+                                title="Move up"
+                                style={{ padding: '2px 6px', fontSize: 11 }}
+                                disabled={idx === 0}
+                                onClick={() =>
+                                  setPluginChain((prev) => {
+                                    const next = [...prev];
+                                    [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                    return next;
+                                  })
+                                }
+                              >
+                                ↑
+                              </button>
+                              <button
+                                className="btn"
+                                title="Move down"
+                                style={{ padding: '2px 6px', fontSize: 11 }}
+                                disabled={idx === pluginChain.length - 1}
+                                onClick={() =>
+                                  setPluginChain((prev) => {
+                                    const next = [...prev];
+                                    [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+                                    return next;
+                                  })
+                                }
+                              >
+                                ↓
+                              </button>
+                              <button
+                                className="btn"
+                                title="Remove processor"
+                                style={{ padding: '2px 7px', fontSize: 11, color: '#fca5a5' }}
+                                onClick={() => setPluginChain((prev) => prev.filter((_, i) => i !== idx))}
+                              >
+                                ×
+                              </button>
+                            </div>
                           </div>
 
                           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', fontSize: 10.5, color: '#94a3b8' }}>
@@ -816,8 +860,12 @@ export default function App() {
                                 Self-Calibrating (Auto)
                               </span>
                             )}
-                            <span>category: {info?.category || 'general'}</span>
-                            {(info?.lookback_frames || 0) > 0 && <span>lookback: {info?.lookback_frames}f</span>}
+                            <span>{info?.category || 'general'}</span>
+                            {((info?.lookback_frames || 0) > 0 || (info?.lookahead_frames || 0) > 0) && (
+                              <span>
+                                window: -{info?.lookback_frames || 0}f / +{info?.lookahead_frames || 0}f
+                              </span>
+                            )}
                           </div>
 
                           {/* Dynamic GUI controls ONLY if this plugin declares optional user inputs */}
