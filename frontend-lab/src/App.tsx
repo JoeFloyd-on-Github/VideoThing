@@ -15,7 +15,11 @@ import {
   Sparkles,
   Terminal,
 } from 'lucide-react';
-import VideoCompareLab, { type ColorToneStats, type PerFramePoint } from './VideoCompareLab';
+import VideoCompareLab, {
+  type ColorToneStats,
+  type PerFramePoint,
+  type StageHeatmap,
+} from './VideoCompareLab';
 import PluginChainBuilder, { type ChainValidation, type PluginChainStep, type PluginInfo } from './PluginChainBuilder';
 
 type LabTab = 'workbench' | 'miner' | 'regression' | 'inspector';
@@ -100,6 +104,7 @@ interface EvalResult {
   loop_frames?: number;
   aligned_frame_offset?: number;
   video_urls?: { orig: string; proc: string; diff: string; edges?: string };
+  stage_heatmaps?: StageHeatmap[];
   mode: string;
   test_fps: number;
   elapsed_sec: number;
@@ -816,6 +821,7 @@ export default function App() {
                       loopFrames={evalRes.loop_frames || 60}
                       alignedOffset={evalRes.aligned_frame_offset || 0}
                       videoUrls={evalRes.video_urls}
+                      stageHeatmaps={evalRes.stage_heatmaps}
                       colorTone={evalRes.color_tone}
                       perFrame={evalRes.per_frame}
                     />

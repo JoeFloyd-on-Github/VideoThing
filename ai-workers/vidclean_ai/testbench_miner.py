@@ -353,7 +353,7 @@ _EVAL_SESSIONS_DIR = Path(tempfile.gettempdir()) / "vidclean_eval_sessions"
 
 
 def get_eval_session_video(session_id: str, which: str) -> Path | None:
-    if which not in ("orig", "proc", "diff", "edges"):
+    if not re.fullmatch(r"(orig|proc|diff|edges|diff_stage_[1-9]\d*)", which):
         return None
     if not re.fullmatch(r"[a-f0-9]{12,32}", session_id):
         return None
@@ -698,6 +698,74 @@ def evaluate_video_with_params(
     _encode_bgr_loop_mp4(diff_frames, native_fps, sess_dir / "diff.mp4")
     _encode_bgr_loop_mp4(edge_frames, native_fps, sess_dir / "edges.mp4")
 
+    # Per-phase heatmaps: End-of-Chain cumulative + isolated delta for every phase in the plugin chain
+    stage_heatmaps: list[dict[str, Any]] = [
+        {
+            "id": "final",
+            "label": "End of Chain (Final vs Orig)",
+            "url": f"/api/lab/eval-session/{session_id}/diff.mp4",
+            "b64": metrics.get("diff_heatmap_b64", ""),
+            "mean_abs_diff": metrics.get("mean_abs_pixel_diff", 0.0),
+        }
+    ]
+    if not passthrough and len(resolved_chain) == 1:
+        st0 = resolved_chain[0]
+        stage_heatmaps.append({
+            "id": "stage_1",
+            "label": f"Phase 1: {st0['id']}@{st0.get('version', 'latest')}",
+            "url": f"/api/lab/eval-session/{session_id}/diff.mp4",
+            "b64": metrics.get("diff_heatmap_b64", ""),
+            "mean_abs_diff": metrics.get("mean_abs_pixel_diff", 0.0),
+        })
+    elif not passthrough and len(resolved_chain) >= 2:
+        # Evaluate intermediate prefixes in GPU VRAM to isolate each phase's exact contribution
+        prefix_seqs: list[list[np.ndarray]] = [aligned_o]
+        for k in range(1, len(resolved_chain)):
+            rem_k = store.remaster_chain_in_vram(
+                video_path,
+                keep_segments=[(s0, s1)],
+                plugin_chain=resolved_chain[:k],
+                target_bitrate_kbps=int(bitrate_kbps),
+                compute_gpu=int(gpu_id),
+            )
+            hk = int(rem_k["output_handle"])
+            try:
+                raw_k = store.extract_video_bgr24(hk, 0.0, s1 - s0, native_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
+            finally:
+                store.release_handle(hk)
+            if raw_k is not None and len(raw_k) > 0:
+                _, ak, _ = _align_frame_sequences(aligned_o, raw_k)
+                # Ensure exact length `n_frames`
+                if len(ak) >= n_frames:
+                    prefix_seqs.append(ak[:n_frames])
+                elif len(ak) > 0:
+                    prefix_seqs.append(ak + [ak[-1]] * (n_frames - len(ak)))
+                else:
+                    prefix_seqs.append(aligned_o)
+            else:
+                prefix_seqs.append(aligned_o)
+        prefix_seqs.append(aligned_p)
+
+        for k, step in enumerate(resolved_chain, start=1):
+            prev_s = prefix_seqs[k - 1]
+            cur_s = prefix_seqs[k]
+            st_diff_frames: list[np.ndarray] = []
+            st_diffs: list[float] = []
+            for i in range(n_frames):
+                d_k = np.abs(cur_s[i].astype(np.float32) - prev_s[i].astype(np.float32))
+                st_diffs.append(float(np.mean(d_k)))
+                dg = np.clip(np.mean(d_k, axis=2) * 6.0, 0, 255).astype(np.uint8)
+                st_diff_frames.append(cv2.applyColorMap(dg, cv2.COLORMAP_INFERNO))
+            fname = f"diff_stage_{k}.mp4"
+            _encode_bgr_loop_mp4(st_diff_frames, native_fps, sess_dir / fname)
+            stage_heatmaps.append({
+                "id": f"stage_{k}",
+                "label": f"Phase {k}: {step['id']}@{step.get('version', 'latest')}",
+                "url": f"/api/lab/eval-session/{session_id}/{fname}",
+                "b64": _encode_jpg_b64(st_diff_frames[mid_i], quality=90),
+                "mean_abs_diff": round(sum(st_diffs) / max(1, len(st_diffs)), 3),
+            })
+
     bkey = _baseline_key(video_path, s0 + mid_offset)
     existing_base = next((b for b in load_baselines() if b.get("baseline_id") == bkey), None)
     vs_baseline = None
@@ -727,6 +795,7 @@ def evaluate_video_with_params(
             "diff": f"/api/lab/eval-session/{session_id}/diff.mp4",
             "edges": f"/api/lab/eval-session/{session_id}/edges.mp4",
         },
+        "stage_heatmaps": stage_heatmaps,
         "params": {
             "enable_decomb": enable_decomb,
             "enable_deblock": enable_deblock,

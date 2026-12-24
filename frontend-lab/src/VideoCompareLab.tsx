@@ -30,6 +30,14 @@ export interface PerFramePoint {
   block_after: number;
 }
 
+export interface StageHeatmap {
+  id: string;
+  label: string;
+  url: string;
+  b64?: string;
+  mean_abs_diff: number;
+}
+
 interface Props {
   sessionId: string;
   mode: string;
@@ -37,6 +45,7 @@ interface Props {
   loopFrames: number;
   alignedOffset: number;
   videoUrls: { orig: string; proc: string; diff: string; edges?: string };
+  stageHeatmaps?: StageHeatmap[];
   colorTone?: ColorToneStats;
   perFrame?: PerFramePoint[];
 }
@@ -93,6 +102,7 @@ export default function VideoCompareLab({
   loopFrames,
   alignedOffset,
   videoUrls,
+  stageHeatmaps,
   colorTone,
   perFrame,
 }: Props) {
@@ -101,6 +111,12 @@ export default function VideoCompareLab({
   const [playing, setPlaying] = useState<boolean>(true);
   const [curTime, setCurTime] = useState<number>(0);
   const [histChannel, setHistChannel] = useState<'luma' | 'rgb'>('luma');
+  const [heatmapStageId, setHeatmapStageId] = useState<string>('final');
+
+  const activeHeatmap =
+    stageHeatmaps && stageHeatmaps.length > 0
+      ? stageHeatmaps.find((h) => h.id === heatmapStageId) || stageHeatmaps[0]
+      : { id: 'final', label: 'End of Chain (Final vs Orig)', url: videoUrls.diff, mean_abs_diff: 0 };
 
   const origRef = useRef<HTMLVideoElement | null>(null);
   const procRef = useRef<HTMLVideoElement | null>(null);
@@ -109,6 +125,7 @@ export default function VideoCompareLab({
 
   // Keep all 4 videos frame-locked to origRef's clock at native FPS
   useEffect(() => {
+    setHeatmapStageId('final');
     setPlaying(true);
     setCurTime(0);
     const videos = [origRef.current, procRef.current, diffRef.current, edgesRef.current];
@@ -119,6 +136,20 @@ export default function VideoCompareLab({
       }
     });
   }, [sessionId]);
+
+  // Re-sync diffRef immediately when switching heatmap phase
+  useEffect(() => {
+    const dv = diffRef.current;
+    const ov = origRef.current;
+    if (!dv || !ov) return;
+    const onLoaded = () => {
+      dv.currentTime = ov.currentTime;
+      if (playing) dv.play().catch(() => {});
+    };
+    dv.addEventListener('loadeddata', onLoaded, { once: true });
+    dv.load();
+    return () => dv.removeEventListener('loadeddata', onLoaded);
+  }, [activeHeatmap.url]);
 
   useEffect(() => {
     let raf = 0;
@@ -302,29 +333,61 @@ export default function VideoCompareLab({
             </div>
           </div>
 
-          {/* Live 6x Pixel Difference Heatmap Video (always mounted so ref stays synced) */}
+          {/* Live 6x Pixel Difference Heatmap Video (supports per-phase & end-of-chain selection!) */}
           <div
             style={{
-              display: viewMode === 'slider' || viewMode === 'edges' ? 'none' : 'block',
-              position: 'relative',
-              width: '100%',
-              aspectRatio: '16 / 9',
-              overflow: 'hidden',
-              borderRadius: 8,
-              background: '#020617',
-              border: '1px solid rgba(245,158,11,0.35)',
+              display: viewMode === 'slider' || viewMode === 'edges' ? 'none' : 'flex',
+              flexDirection: 'column',
+              gap: 6,
             }}
           >
-            <video
-              ref={diffRef}
-              src={videoUrls.diff}
-              muted
-              loop
-              playsInline
-              style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-            />
-            <div className="mono" style={{ position: 'absolute', top: 8, left: 10, fontSize: 10.5, padding: '2px 7px', borderRadius: 4, background: 'rgba(2,6,23,0.82)', color: '#fbbf24' }}>
-              LIVE 6× PIXEL DIFF HEATMAP (|Proc − Orig| × 6)
+            {stageHeatmaps && stageHeatmaps.length > 1 && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, alignItems: 'center' }}>
+                <span style={{ fontSize: 11, color: '#94a3b8', fontWeight: 600 }}>Heatmap Phase:</span>
+                {stageHeatmaps.map((sh) => {
+                  const active = sh.id === activeHeatmap.id;
+                  return (
+                    <button
+                      key={sh.id}
+                      type="button"
+                      className="btn"
+                      onClick={() => setHeatmapStageId(sh.id)}
+                      style={{
+                        padding: '3px 8px',
+                        fontSize: 11,
+                        background: active ? 'rgba(245,158,11,0.22)' : 'rgba(15,23,42,0.75)',
+                        borderColor: active ? '#f59e0b' : 'rgba(148,163,184,0.2)',
+                        color: active ? '#fde68a' : '#cbd5e1',
+                      }}
+                    >
+                      {sh.label} <span className="mono" style={{ opacity: 0.8 }}>(Δ {sh.mean_abs_diff})</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <div
+              style={{
+                position: 'relative',
+                width: '100%',
+                aspectRatio: '16 / 9',
+                overflow: 'hidden',
+                borderRadius: 8,
+                background: '#020617',
+                border: '1px solid rgba(245,158,11,0.35)',
+              }}
+            >
+              <video
+                ref={diffRef}
+                src={activeHeatmap.url}
+                muted
+                loop
+                playsInline
+                style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+              />
+              <div className="mono" style={{ position: 'absolute', top: 8, left: 10, fontSize: 10.5, padding: '2px 7px', borderRadius: 4, background: 'rgba(2,6,23,0.82)', color: '#fbbf24' }}>
+                LIVE 6× HEATMAP · {activeHeatmap.label.toUpperCase()}
+              </div>
             </div>
           </div>
 

@@ -25,6 +25,11 @@ struct ColorContrastV1State {
     FrameColorStats* d_stats = nullptr;
     unsigned long long* d_mod_count = nullptr;
 
+    // Optional user-adjustable aggressiveness multipliers (reasonable defaults = 1.0)
+    float contrast_strength = 1.0f; // 0.0 (off) .. 2.0 (aggressive)
+    float color_strength = 1.0f;    // 0.0 (off) .. 2.0 (vivid)
+    float wb_strength = 1.0f;       // 0.0 (off) .. 2.0 (stronger neutralizer)
+
     // Temporal smoothed scene parameters (eliminates brightness pumping / flicker!)
     bool has_temporal = false;
     float ema_p02 = 16.0f;
@@ -35,6 +40,22 @@ struct ColorContrastV1State {
     float ema_sat_mean = 20.0f;
     float prev_hist_norm[32] = {0.0f}; // coarse 32-bin histogram for scene-cut detection
 };
+
+// Lightweight JSON float extractor for optional plugin parameters
+float parse_json_float(const char* json_str, const char* key, float fallback) {
+    if (!json_str || !key) return fallback;
+    char pat[96];
+    std::snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* p = std::strstr(json_str, pat);
+    if (!p) return fallback;
+    p = std::strchr(p + std::strlen(pat), ':');
+    if (!p) return fallback;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    char* endp = nullptr;
+    float val = std::strtof(p, &endp);
+    return (endp && endp != p && std::isfinite(val)) ? val : fallback;
+}
 
 // Pass 1: Collect exact 256-bin Y histogram + UV neutral/saturation statistics purely in GPU VRAM.
 __global__ void collect_color_stats_kernel(
@@ -211,7 +232,7 @@ const VcPluginDescriptor kDesc = {
     0,
     0,
     1,
-    "[]",
+    R"([{"name":"contrast_strength","label":"Contrast Aggressiveness","type":"number","default":1.0,"min":0.0,"max":2.0,"step":0.1,"description":"0.0 = off, 1.0 = natural auto, 2.0 = punchy"},{"name":"color_strength","label":"Color Vibrance","type":"number","default":1.0,"min":0.0,"max":2.0,"step":0.1,"description":"0.0 = off, 1.0 = natural skin-safe vibrance, 2.0 = vivid"},{"name":"wb_strength","label":"White Balance Strength","type":"number","default":1.0,"min":0.0,"max":2.0,"step":0.1,"description":"0.0 = preserve original tint, 1.0 = gentle neutralizer, 2.0 = stronger"}])",
     R"({"exclusive_category":true,"conflicts_with":[],"must_precede_categories":["sharpen"],"must_follow_categories":["deinterlace","deblock"],"formats":["NV12_GPU"]})"
 };
 
@@ -234,9 +255,12 @@ const VcPluginDescriptor* vidclean_plugin_describe(void) {
     return &kDesc;
 }
 
-void* vidclean_plugin_create(int device_id, const char* /*params_json*/) {
+void* vidclean_plugin_create(int device_id, const char* params_json) {
     auto* st = new ColorContrastV1State();
     st->device_id = device_id;
+    st->contrast_strength = std::clamp(parse_json_float(params_json, "contrast_strength", 1.0f), 0.0f, 2.0f);
+    st->color_strength    = std::clamp(parse_json_float(params_json, "color_strength", 1.0f), 0.0f, 2.0f);
+    st->wb_strength       = std::clamp(parse_json_float(params_json, "wb_strength", 1.0f), 0.0f, 2.0f);
     cudaSetDevice(device_id);
     cudaMalloc(&st->d_stats, sizeof(FrameColorStats));
     cudaMalloc(&st->d_mod_count, sizeof(unsigned long long));
@@ -343,56 +367,59 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
         return 0;
     }
 
-    // Measure "washed-out" factor:
-    //   - Full-contrast broadcast has p02 ~ 18, p98 ~ 226 (span ~ 208).
-    //   - Washed-out broadcast has elevated blacks (p02 = 28..55) and/or compressed highlights (p98 = 160..205).
-    //   - Cap effective stretch gain to <= 1.38x so dark night scenes stay dark and never amplify sensor noise!
+    // Measure "washed-out" factor scaled by user's optional aggressiveness sliders (defaults = 1.0):
+    const float cs = st->contrast_strength;
+    const float ks = st->color_strength;
+    const float ws = st->wb_strength;
+
     float desired_black = std::clamp(st->ema_p02, 16.0f, 64.0f);
     float desired_white = std::clamp(st->ema_p98, 120.0f, 235.0f);
 
-    // Pull blacks smoothly 65% of the way toward legal 17 (prevents harsh crushing while removing milky haze!)
-    float black_in  = 16.0f + (desired_black - 16.0f) * 0.65f;
-    // Pull highlights smoothly 55% of the way toward legal 232 (prevents clipping bright windows/snow!)
-    float white_in  = 235.0f - (235.0f - desired_white) * 0.55f;
+    // Pull blacks & highlights proportionally to contrast_strength (0.0 -> no stretch, 1.0 -> 65%/55%, 2.0 -> 95%/90%)
+    float black_pull = std::clamp(0.65f * cs, 0.0f, 0.96f);
+    float white_pull = std::clamp(0.55f * cs, 0.0f, 0.92f);
+    float black_in  = 16.0f + (desired_black - 16.0f) * black_pull;
+    float white_in  = 235.0f - (235.0f - desired_white) * white_pull;
 
-    // Enforce maximum gain <= 1.38x around scene midpoint so low-key night scenes remain moody & noise-free
+    // Cap maximum gain safely (1.0x when cs=0, up to 1.38x at cs=1.0, up to 1.72x at cs=2.0)
     const float out_span = 235.0f - 16.0f; // 219.0
+    float max_gain = 1.0f + 0.38f * cs;
     float cur_span = fmaxf(32.0f, white_in - black_in);
-    if (out_span / cur_span > 1.38f) {
-        float target_span = out_span / 1.38f;
+    if (out_span / cur_span > max_gain) {
+        float target_span = out_span / fmaxf(1.0f, max_gain);
         float mid = 0.5f * (black_in + white_in);
         black_in = fmaxf(16.0f, mid - 0.5f * target_span);
         white_in = fminf(235.0f, mid + 0.5f * target_span);
     }
 
-    // Gentle S-curve proportional to how flat the scene is (0.0 on full-contrast, up to 0.10 on washed-out scenes)
+    // Gentle S-curve proportional to flatness * contrast_strength
     float flatness = std::clamp((195.0f - span) / 110.0f, 0.0f, 1.0f);
-    float s_curve_amt = 0.02f + 0.09f * flatness;
+    float s_curve_amt = std::clamp((0.02f + 0.09f * flatness) * cs, 0.0f, 0.22f);
 
-    // Gentle midtone gamma: if washed-out with high p50 (milky), nudge gamma slightly >1.0 (deepen mids);
-    // if very dark/murky, nudge slightly <1.0. Strictly bounded [0.94 .. 1.08].
+    // Gentle midtone gamma pivot scaled by contrast_strength
     float norm_mid = (st->ema_p50 - black_in) / fmaxf(32.0f, white_in - black_in);
     float gamma_mid = 1.0f;
     if (norm_mid > 0.55f && desired_black > 26.0f) {
-        gamma_mid = std::clamp(1.0f + (norm_mid - 0.55f) * 0.25f, 1.0f, 1.08f);
+        gamma_mid = std::clamp(1.0f + (norm_mid - 0.55f) * 0.25f * cs, 1.0f, 1.14f);
     } else if (norm_mid < 0.30f && desired_white < 185.0f) {
-        gamma_mid = std::clamp(1.0f - (0.30f - norm_mid) * 0.22f, 0.94f, 1.0f);
+        gamma_mid = std::clamp(1.0f - (0.30f - norm_mid) * 0.22f * cs, 0.88f, 1.0f);
     }
 
-    // Gentle bounded white-balance correction (at most 35% of measured neutral bias, capped at +/-3.5 UV units)
-    float u_shift = std::clamp(st->ema_u_bias * 0.35f, -3.5f, 3.5f);
-    float v_shift = std::clamp(st->ema_v_bias * 0.35f, -3.5f, 3.5f);
-    if (fabsf(u_shift) < 0.6f) u_shift = 0.0f;
-    if (fabsf(v_shift) < 0.6f) v_shift = 0.0f;
+    // Gentle bounded white-balance correction scaled by wb_strength
+    float wb_cap = 3.5f * std::max(0.5f, ws);
+    float u_shift = std::clamp(st->ema_u_bias * 0.35f * ws, -wb_cap, wb_cap);
+    float v_shift = std::clamp(st->ema_v_bias * 0.35f * ws, -wb_cap, wb_cap);
+    if (fabsf(u_shift) < 0.5f || ws < 0.01f) u_shift = 0.0f;
+    if (fabsf(v_shift) < 0.5f || ws < 0.01f) v_shift = 0.0f;
 
-    // Skin-protected vibrance: boost muted/washed-out scenes up to 1.18x, taper to 1.00x when already vivid!
+    // Skin-protected vibrance scaled by color_strength
     float sat_deficit = std::clamp((24.0f - st->ema_sat_mean) / 16.0f, 0.0f, 1.0f);
-    float vibrance_gain = 1.0f + 0.18f * sat_deficit + 0.05f * flatness;
-    vibrance_gain = std::clamp(vibrance_gain, 1.0f, 1.22f);
+    float vibrance_gain = 1.0f + (0.18f * sat_deficit + 0.05f * flatness) * ks;
+    vibrance_gain = std::clamp(vibrance_gain, 1.0f, 1.48f);
 
-    // Zero-harm bypass if scene already has full natural contrast & color!
-    bool near_identity = (black_in <= 18.0f && white_in >= 232.0f && flatness < 0.05f &&
-                          fabsf(u_shift) < 0.5f && fabsf(v_shift) < 0.5f && vibrance_gain <= 1.02f);
+    // Zero-harm bypass if all strengths are 0 or scene is already full natural contrast & color!
+    bool near_identity = (black_in <= 18.0f && white_in >= 232.0f && s_curve_amt < 0.005f &&
+                          fabsf(u_shift) < 0.5f && fabsf(v_shift) < 0.5f && vibrance_gain <= 1.01f);
     if (near_identity) {
         cudaMemcpy2DAsync(req->output.d_y, req->output.y_stride, cur.d_y, cur.y_stride, cur.width, cur.height, cudaMemcpyDeviceToDevice, stream);
         if (cur.d_uv && req->output.d_uv) {
