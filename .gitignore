@@ -11,3 +11,7 @@ samples/**/*.f32
 __pycache__/
 *.pyc
 .pytest_cache/
+
+frontend-lab/node_modules/
+frontend-lab/dist/
+research/testbench/clips/

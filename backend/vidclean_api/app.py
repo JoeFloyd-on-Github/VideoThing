@@ -1245,6 +1245,128 @@ def create_batch_jobs(body: dict[str, Any]):
     return {"batch_mode": mode, "group_ids": created_ids, "count": len(created_ids)}
 
 
+# === Engineering Lab & Challenge-Clip Test Bench APIs ===
+@app.get("/api/lab/testbench")
+def get_lab_testbench() -> dict[str, Any]:
+    """Return mined challenge clips, commercial regression truth fixtures, and live GPU telemetry."""
+    from vidclean_ai.testbench_miner import load_manifest
+    from vidclean_ai.regression_capture import default_truth_dir
+
+    manifest = load_manifest()
+    truth_dir = default_truth_dir()
+    truths: list[dict[str, Any]] = []
+    if truth_dir.exists():
+        for tp in sorted(truth_dir.glob("*.truth.json")):
+            try:
+                t = json.loads(tp.read_text(encoding="utf-8"))
+                feat_name = t.get("features_file")
+                feat_bytes = (truth_dir / feat_name).stat().st_size if (feat_name and (truth_dir / feat_name).exists()) else 0
+                truths.append({
+                    "slug": t.get("slug", tp.stem),
+                    "source_name": t.get("source_name", ""),
+                    "duration_sec": t.get("duration_sec", 0.0),
+                    "expected_break_count": t.get("expected_break_count", len(t.get("breaks") or [])),
+                    "verified_by": t.get("verified_by", ""),
+                    "notes": t.get("notes", ""),
+                    "features_file": feat_name,
+                    "features_kb": round(feat_bytes / 1024.0, 1),
+                    "breaks": t.get("breaks") or [],
+                })
+            except Exception:
+                continue
+
+    gpus: list[dict[str, Any]] = []
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=3,
+        )
+        for line in out.strip().splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) >= 6:
+                gpus.append({
+                    "index": int(parts[0]),
+                    "name": parts[1],
+                    "util_pct": int(parts[2]),
+                    "mem_used_mb": int(parts[3]),
+                    "mem_total_mb": int(parts[4]),
+                    "temp_c": int(parts[5]),
+                })
+    except Exception:
+        pass
+
+    return {
+        "clips": manifest.get("clips", []),
+        "truth_fixtures": truths,
+        "gpus": gpus,
+        "plan_path": str(ROOT_DIR / "PLAN_ADVANCED_RESTORATION_LAB.md"),
+    }
+
+
+@app.post("/api/lab/mine-clips")
+def lab_mine_challenge_clips(body: dict[str, Any]) -> dict[str, Any]:
+    """Mine difficult challenge clips (combing, blocking, progressive traps, BUGs) from 1+ video files."""
+    from vidclean_ai.testbench_miner import mine_challenge_clips
+
+    paths = [str(p) for p in (body.get("video_paths") or []) if str(p).strip()]
+    if not paths:
+        raise HTTPException(status_code=400, detail="Provide at least one video path in video_paths")
+    return mine_challenge_clips(
+        video_paths=paths,
+        clips_per_category=int(body.get("clips_per_category", 2)),
+        clip_duration_sec=float(body.get("clip_duration_sec", 5.0)),
+        sample_step_sec=float(body.get("sample_step_sec", 30.0)),
+    )
+
+
+@app.post("/api/lab/evaluate")
+def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate explicit CUDA processing parameters on a group source or mined testbench clip."""
+    from vidclean_ai.testbench_miner import evaluate_video_with_params
+
+    video_path = str(body.get("video_path") or "").strip()
+    group_id = str(body.get("group_id") or "").strip()
+    if not video_path and group_id:
+        g = db.load_full_group_state(group_id)
+        if not g or not (g.get("versions") or []):
+            raise HTTPException(status_code=404, detail="Group or source video not found")
+        video_path = g["versions"][0]["path"]
+    if not video_path or not Path(video_path).exists():
+        raise HTTPException(status_code=400, detail=f"Video file not found: {video_path}")
+
+    return evaluate_video_with_params(
+        video_path=video_path,
+        sample_sec=float(body.get("sample_sec", 120.0)),
+        clip_duration_sec=float(body.get("clip_duration_sec", 3.5)),
+        enable_decomb=bool(body.get("enable_decomb", True)),
+        enable_deblock=bool(body.get("enable_deblock", True)),
+        bitrate_kbps=int(body.get("bitrate_kbps", 14000)),
+        gpu_id=int(body.get("gpu_id", 0)),
+        passthrough=bool(body.get("passthrough", False)),
+    )
+
+
+@app.post("/api/lab/run-regression")
+def lab_run_comdetect_regression() -> dict[str, Any]:
+    """Execute pytest tests/test_comdetect_regression.py and return pass/fail output."""
+    py_bin = ROOT_DIR / ".venv" / "bin" / "pytest"
+    cmd = [str(py_bin) if py_bin.exists() else "pytest", "-v", str(ROOT_DIR / "tests" / "test_comdetect_regression.py")]
+    t0 = time.perf_counter()
+    res = subprocess.run(cmd, cwd=str(ROOT_DIR), capture_output=True, text=True, check=False, timeout=120)
+    return {
+        "passed": res.returncode == 0,
+        "returncode": res.returncode,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "stdout": res.stdout,
+        "stderr": res.stderr,
+    }
+
+
+FRONTEND_LAB_DIST = ROOT_DIR / "frontend-lab" / "dist"
+if FRONTEND_LAB_DIST.exists():
+    app.mount("/lab", StaticFiles(directory=str(FRONTEND_LAB_DIST), html=True), name="frontend_lab")
+
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
 if FRONTEND_DIST.exists():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")
