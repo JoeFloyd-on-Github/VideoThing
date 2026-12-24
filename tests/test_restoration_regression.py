@@ -75,11 +75,55 @@ def _write_synthetic_clip(out_path: Path, baked_combing: bool, n_frames: int = 6
     proc.wait(timeout=30)
 
 
+def test_plugin_discovery_and_compatibility():
+    """
+    Verify standalone versioned GPU `.so` plugins are discovered dynamically and
+    chain compatibility rules (exclusive categories & stage ordering) are enforced.
+    """
+    from vidclean_ai.gpu_store import GpuVideoStore
+
+    store = GpuVideoStore.instance()
+    assert store.available, "libvidclean_core.so must be available"
+
+    plugins = store.list_plugins()
+    keys = {p["key"] for p in plugins}
+    assert "deinterlace@1.0.0" in keys, f"Missing deinterlace@1.0.0 plugin: {keys}"
+    assert "deinterlace@2.0.0" in keys, f"Missing deinterlace@2.0.0 plugin: {keys}"
+    assert "deblock@1.0.0" in keys, f"Missing deblock@1.0.0 plugin: {keys}"
+
+    # All built-in plugins should self-calibrate without mandatory user params
+    for p in plugins:
+        if p["key"] in ("deinterlace@1.0.0", "deinterlace@2.0.0", "deblock@1.0.0"):
+            assert p["self_calibrating"] is True
+
+    # Incompatible: stacking two deinterlacers (exclusive category)
+    dup = store.validate_plugin_chain([
+        {"id": "deinterlace", "version": "1.0.0", "params": {}},
+        {"id": "deinterlace", "version": "2.0.0", "params": {}},
+    ])
+    assert dup["valid"] is False and len(dup["errors"]) >= 1
+
+    # Incompatible order: deblock BEFORE deinterlace
+    bad_order = store.validate_plugin_chain([
+        {"id": "deblock", "version": "1.0.0", "params": {}},
+        {"id": "deinterlace", "version": "2.0.0", "params": {}},
+    ])
+    assert bad_order["valid"] is False and len(bad_order["errors"]) >= 1
+    assert [s["id"] for s in bad_order["suggested_order"]] == ["deinterlace", "deblock"]
+
+    # Valid canonical chain: deinterlace@2.0.0 -> deblock@1.0.0
+    good = store.validate_plugin_chain([
+        {"id": "deinterlace", "version": "2.0.0", "params": {}},
+        {"id": "deblock", "version": "1.0.0", "params": {}},
+    ])
+    assert good["valid"] is True and len(good["errors"]) == 0
+
+
 def test_deinterlace_zero_harm_on_progressive():
     """
-    Regression Gate: Running deinterlacing ONLY on a true progressive source
-    (including static fine horizontal lines & moving objects) must leave the
-    output nearly identical to the original (no softening, no artificial combing).
+    Strict Regression Gate: Running deinterlace@2.0.0 ONLY on a true progressive source
+    (including static fine horizontal lines & moving objects) must modify ZERO pixels
+    in the CUDA kernel and leave lossless output bit-exact (SSIM >= 0.999, sharpness >= 99.5%).
     """
     with tempfile.TemporaryDirectory() as td:
         clip_p = Path(td) / "true_progressive.mp4"
@@ -88,15 +132,17 @@ def test_deinterlace_zero_harm_on_progressive():
             video_path=str(clip_p),
             sample_sec=0.0,
             clip_duration_sec=2.0,
-            enable_decomb=True,
-            enable_deblock=False,
-            bitrate_kbps=16000,
+            plugin_chain=[{"id": "deinterlace", "version": "2.0.0", "params": {}}],
+            bitrate_kbps=-1,  # Lossless NVENC (qp=0) to isolate true processor fidelity
             gpu_id=0,
         )
         m = res["metrics"]
-        assert m["sharpness_retention_pct"] >= 96.0, f"Deinterlacer softened true progressive video: {m['sharpness_retention_pct']}%"
-        assert m["ssim"] >= 0.975, f"Deinterlacer altered true progressive video: SSIM={m['ssim']}"
-        assert m.get("bad_edge_after_pct", 0.0) <= m.get("bad_edge_before_pct", 0.0) + 0.15, (
+        assert res.get("total_pixels_modified", -1) == 0, (
+            f"deinterlace@2.0.0 altered {res.get('total_pixels_modified')} pixels on true progressive video!"
+        )
+        assert m["sharpness_retention_pct"] >= 99.5, f"Deinterlacer softened true progressive video: {m['sharpness_retention_pct']}%"
+        assert m["ssim"] >= 0.999, f"Deinterlacer altered true progressive video: SSIM={m['ssim']}"
+        assert m.get("bad_edge_after_pct", 0.0) <= m.get("bad_edge_before_pct", 0.0) + 0.05, (
             f"Deinterlacer introduced artificial bad edges: {m.get('bad_edge_before_pct')}% -> {m.get('bad_edge_after_pct')}%"
         )
 

@@ -20,9 +20,10 @@ using ProgressCallbackFn = std::function<void(
 )>;
 
 struct RemasterOptions {
-    bool enable_decomb = true;      // Motion-adaptive ELA decombing in GPU VRAM
-    bool enable_deblock = true;     // Adaptive 8x8 block-boundary deblocking in GPU VRAM
-    int target_bitrate_kbps = 0;    // 0 = auto-match source video bitrate
+    bool enable_decomb = true;      // Legacy toggle -> maps to deinterlace@latest plugin when plugin_chain_json is empty
+    bool enable_deblock = true;     // Legacy toggle -> maps to deblock@latest plugin when plugin_chain_json is empty
+    std::string plugin_chain_json;  // Optional ordered JSON array of {"id","version","params"} versioned plugins
+    int target_bitrate_kbps = 0;    // 0 = auto-match source bitrate, <0 = lossless NVENC (qp=0) for exact eval
     int compute_gpu = 0;            // GPU for NVDEC + CUDA repair + NVENC
     int prefer_storage_gpu = -1;    // GPU for output TieredMemoryBuffer (-1 = auto)
     std::string output_label = "remastered.mp4";
@@ -38,7 +39,9 @@ struct RemasterResult {
     double output_duration_sec = 0.0;
     double elapsed_sec = 0.0;
     double fps = 0.0;
-    std::string backend = "nvdec_cuda_repair_nvenc_vram";
+    std::string backend = "nvdec_cuda_plugin_nvenc_vram";
+    uint64_t total_pixels_modified = 0;
+    std::string plugin_telemetry_json = "[]";
 };
 
 // CUDA NV12 surface artifact-repair wrapper (operates directly on GPU VRAM NV12 planes!)

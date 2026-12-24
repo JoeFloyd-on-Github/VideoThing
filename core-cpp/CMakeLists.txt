@@ -40,6 +40,7 @@ if(VIDCLEAN_ENABLE_CUDA)
         cuda/remaster_kernels.cu
         src/comdetect.cpp
         src/gpu_remaster.cpp
+        src/plugin_manager.cpp
     )
     list(APPEND CORE_SOURCES ${CUDA_CORE_SOURCES})
 
@@ -50,6 +51,7 @@ if(VIDCLEAN_ENABLE_CUDA)
     )
     target_include_directories(vidclean_core PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
     )
     target_link_libraries(vidclean_core PRIVATE
         PkgConfig::AVFORMAT
@@ -59,18 +61,36 @@ if(VIDCLEAN_ENABLE_CUDA)
         PkgConfig::SWRESAMPLE
         nlohmann_json::nlohmann_json
         Threads::Threads
+        ${CMAKE_DL_LIBS}
     )
     target_compile_definitions(vidclean_core PRIVATE VIDCLEAN_HAS_CUDA=1)
     target_compile_options(vidclean_core PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -O3>
         $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wno-unused-parameter>
     )
+
+    # Helper to build standalone versioned GPU processor plugins into `build/plugins/*.so`
+    function(add_vidclean_cuda_plugin TARGET_NAME SOURCE_FILE)
+        add_library(${TARGET_NAME} SHARED ${SOURCE_FILE})
+        target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        set_target_properties(${TARGET_NAME} PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins"
+        )
+        target_compile_options(${TARGET_NAME} PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -O3>
+        )
+    endfunction()
+
+    add_vidclean_cuda_plugin(vc_deinterlace_v1 plugins/deinterlace_v1.cu)
+    add_vidclean_cuda_plugin(vc_deinterlace_v2 plugins/deinterlace_v2.cu)
+    add_vidclean_cuda_plugin(vc_deblock_v1 plugins/deblock_v1.cu)
 endif()
 
 add_executable(vidclean-core ${CORE_SOURCES})
 
 target_include_directories(vidclean-core PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
 )
 
 target_link_libraries(vidclean-core PRIVATE
@@ -81,6 +101,7 @@ target_link_libraries(vidclean-core PRIVATE
     PkgConfig::SWRESAMPLE
     nlohmann_json::nlohmann_json
     Threads::Threads
+    ${CMAKE_DL_LIBS}
 )
 
 if(VIDCLEAN_ENABLE_CUDA)

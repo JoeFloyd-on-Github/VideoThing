@@ -81,6 +81,62 @@ interface RestorationBaseline {
   };
 }
 
+interface PluginParamSchema {
+  name: string;
+  label?: string;
+  type: 'number' | 'boolean' | 'select' | 'string';
+  default: unknown;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: string[];
+  description?: string;
+}
+
+interface PluginInfo {
+  id: string;
+  version: string;
+  key: string;
+  display_name: string;
+  category: string;
+  stage_order: number;
+  description: string;
+  lookback_frames: number;
+  lookahead_frames: number;
+  self_calibrating: boolean;
+  params_schema: PluginParamSchema[];
+  compatibility: {
+    exclusive_category?: boolean;
+    conflicts_with?: string[];
+    must_precede_categories?: string[];
+    must_follow_categories?: string[];
+    formats?: string[];
+  };
+}
+
+interface PluginChainStep {
+  id: string;
+  version: string;
+  params: Record<string, unknown>;
+}
+
+interface ChainValidation {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  resolved_chain?: PluginChainStep[];
+  suggested_order?: PluginChainStep[];
+}
+
+interface PluginTelemetry {
+  id: string;
+  version: string;
+  total_pixels_modified: number;
+  frames_processed: number;
+  mean_primary_metric: number;
+  notes: string;
+}
+
 interface EvalResult {
   session_id?: string;
   video_path: string;
@@ -89,10 +145,13 @@ interface EvalResult {
   loop_fps?: number;
   loop_frames?: number;
   aligned_frame_offset?: number;
-  video_urls?: { orig: string; proc: string; diff: string };
+  video_urls?: { orig: string; proc: string; diff: string; edges?: string };
   mode: string;
   test_fps: number;
   elapsed_sec: number;
+  plugin_chain?: PluginChainStep[];
+  plugin_telemetry?: PluginTelemetry[];
+  total_pixels_modified?: number;
   params: {
     enable_decomb: boolean;
     enable_deblock: boolean;
@@ -162,13 +221,25 @@ export default function App() {
   const [manualPath, setManualPath] = useState<string>('');
   const [sampleSec, setSampleSec] = useState<number>(120);
   const [clipDurSec, setClipDurSec] = useState<number>(3.5);
-  const [enableDecomb, setEnableDecomb] = useState<boolean>(true);
-  const [enableDeblock, setEnableDeblock] = useState<boolean>(true);
+  const [enableDecomb] = useState<boolean>(true);
+  const [enableDeblock] = useState<boolean>(false);
   const [passthrough, setPassthrough] = useState<boolean>(false);
   const [bitrateKbps, setBitrateKbps] = useState<number>(14000);
   const [gpuId, setGpuId] = useState<number>(0);
   const [evalLoading, setEvalLoading] = useState<boolean>(false);
   const [evalRes, setEvalRes] = useState<EvalResult | null>(null);
+
+  // Versioned GPU Processor Plugin Chain state
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  const [pluginChain, setPluginChain] = useState<PluginChainStep[]>([
+    { id: 'deinterlace', version: '2.0.0', params: {} },
+  ]);
+  const [addPluginKey, setAddPluginKey] = useState<string>('');
+  const [chainValidation, setChainValidation] = useState<ChainValidation>({
+    valid: true,
+    errors: [],
+    warnings: [],
+  });
 
   // Challenge-Clip Miner state
   const [browseDir, setBrowseDir] = useState<string>('/home/jfloyd/Desktop');
@@ -194,7 +265,11 @@ export default function App() {
 
   const refreshAll = async () => {
     try {
-      const [rg, rl] = await Promise.all([fetch('/api/groups'), fetch('/api/lab/testbench')]);
+      const [rg, rl, rp] = await Promise.all([
+        fetch('/api/groups'),
+        fetch('/api/lab/testbench'),
+        fetch('/api/lab/plugins'),
+      ]);
       if (rg.ok) {
         const list: GroupSummary[] = await rg.json();
         setGroups(list);
@@ -207,10 +282,29 @@ export default function App() {
         setBaselines(tb.restoration_baselines || []);
         setGpus(tb.gpus || []);
       }
+      if (rp.ok) {
+        const pd = await rp.json();
+        const plist: PluginInfo[] = pd.plugins || [];
+        setPlugins(plist);
+        setAddPluginKey((prev) => prev || (plist[0]?.key ?? ''));
+      }
     } catch {
       /* ignore transient poll error */
     }
   };
+
+  useEffect(() => {
+    fetch('/api/lab/plugins/validate-chain', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plugin_chain: pluginChain }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setChainValidation(d);
+      })
+      .catch(() => {});
+  }, [pluginChain, plugins]);
 
   const browseFs = async (dir: string) => {
     try {
@@ -249,6 +343,7 @@ export default function App() {
         clip_duration_sec: clipDurSec,
         enable_decomb: enableDecomb,
         enable_deblock: enableDeblock,
+        plugin_chain: passthrough ? [] : pluginChain,
         passthrough,
         bitrate_kbps: bitrateKbps,
         gpu_id: gpuId,
@@ -564,35 +659,286 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Versioned GPU Processor Plugin Chain */}
               <div
                 style={{
                   padding: 10,
                   borderRadius: 8,
                   background: 'rgba(2,6,23,0.55)',
-                  border: '1px solid rgba(148,163,184,0.14)',
+                  border: '1px solid rgba(148,163,184,0.16)',
                   display: 'flex',
                   flexDirection: 'column',
                   gap: 8,
-                  fontSize: 12.5,
+                  fontSize: 12,
                 }}
               >
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                  <input type="checkbox" checked={enableDecomb} onChange={(e) => setEnableDecomb(e.target.checked)} />
-                  Enable CUDA ELA Decomb Kernel
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                  <input type="checkbox" checked={enableDeblock} onChange={(e) => setEnableDeblock(e.target.checked)} />
-                  Enable CUDA 8×8 Deblocking Kernel
-                </label>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontWeight: 700, color: '#e2e8f0' }}>
+                    Versioned GPU Processor Chain ({pluginChain.length})
+                  </span>
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 10.5,
+                      padding: '2px 6px',
+                      borderRadius: 99,
+                      background: chainValidation.valid ? 'rgba(16,185,129,0.18)' : 'rgba(239,68,68,0.2)',
+                      color: chainValidation.valid ? '#6ee7b7' : '#fca5a5',
+                    }}
+                  >
+                    {chainValidation.valid ? 'Compatible' : 'Incompatible'}
+                  </span>
+                </div>
+
+                {/* Add processor selector */}
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <select
+                    value={addPluginKey}
+                    onChange={(e) => setAddPluginKey(e.target.value)}
+                    style={{ flex: 1, fontSize: 11.5 }}
+                  >
+                    {plugins.map((p) => (
+                      <option key={p.key} value={p.key}>
+                        {p.id}@{p.version} — {p.display_name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    className="btn"
+                    style={{ padding: '4px 9px', fontSize: 11.5 }}
+                    onClick={() => {
+                      const info = plugins.find((p) => p.key === addPluginKey);
+                      if (!info) return;
+                      const defaults: Record<string, unknown> = {};
+                      for (const sc of info.params_schema || []) {
+                        defaults[sc.name] = sc.default;
+                      }
+                      setPluginChain((prev) => [...prev, { id: info.id, version: info.version, params: defaults }]);
+                    }}
+                  >
+                    + Add
+                  </button>
+                </div>
+
+                {/* Ordered plugin steps */}
+                {pluginChain.length === 0 ? (
+                  <div style={{ fontSize: 11.5, color: '#64748b', fontStyle: 'italic' }}>
+                    No processors active (passthrough).
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {pluginChain.map((step, idx) => {
+                      const info = plugins.find((p) => p.id === step.id && p.version === step.version);
+                      const versions = plugins.filter((p) => p.id === step.id);
+                      return (
+                        <div
+                          key={`${step.id}-${idx}`}
+                          style={{
+                            padding: 8,
+                            borderRadius: 6,
+                            background: 'rgba(15,23,42,0.85)',
+                            border: '1px solid rgba(56,189,248,0.2)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span className="mono" style={{ fontSize: 10.5, color: '#38bdf8' }}>
+                              #{idx + 1}
+                            </span>
+                            <strong style={{ fontSize: 12, color: '#f8fafc', flex: 1 }}>
+                              {info?.display_name || step.id}
+                            </strong>
+                            <select
+                              value={step.version}
+                              onChange={(e) => {
+                                const ver = e.target.value;
+                                setPluginChain((prev) =>
+                                  prev.map((s, i) => (i === idx ? { ...s, version: ver } : s)),
+                                );
+                              }}
+                              style={{ fontSize: 11, padding: '2px 5px' }}
+                            >
+                              {versions.map((v) => (
+                                <option key={v.version} value={v.version}>
+                                  v{v.version}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              className="btn"
+                              style={{ padding: '2px 5px', fontSize: 10.5 }}
+                              disabled={idx === 0}
+                              onClick={() =>
+                                setPluginChain((prev) => {
+                                  const next = [...prev];
+                                  [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                  return next;
+                                })
+                              }
+                            >
+                              ↑
+                            </button>
+                            <button
+                              className="btn"
+                              style={{ padding: '2px 5px', fontSize: 10.5 }}
+                              disabled={idx === pluginChain.length - 1}
+                              onClick={() =>
+                                setPluginChain((prev) => {
+                                  const next = [...prev];
+                                  [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+                                  return next;
+                                })
+                              }
+                            >
+                              ↓
+                            </button>
+                            <button
+                              className="btn"
+                              style={{ padding: '2px 6px', fontSize: 10.5, color: '#fca5a5' }}
+                              onClick={() => setPluginChain((prev) => prev.filter((_, i) => i !== idx))}
+                            >
+                              ×
+                            </button>
+                          </div>
+
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', fontSize: 10.5, color: '#94a3b8' }}>
+                            {info?.self_calibrating && (
+                              <span
+                                style={{
+                                  padding: '1px 6px',
+                                  borderRadius: 4,
+                                  background: 'rgba(16,185,129,0.14)',
+                                  color: '#6ee7b7',
+                                }}
+                              >
+                                Self-Calibrating (Auto)
+                              </span>
+                            )}
+                            <span>category: {info?.category || 'general'}</span>
+                            {(info?.lookback_frames || 0) > 0 && <span>lookback: {info?.lookback_frames}f</span>}
+                          </div>
+
+                          {/* Dynamic GUI controls ONLY if this plugin declares optional user inputs */}
+                          {info && info.params_schema && info.params_schema.length > 0 && (
+                            <div
+                              style={{
+                                marginTop: 4,
+                                paddingTop: 6,
+                                borderTop: '1px solid rgba(148,163,184,0.14)',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 6,
+                              }}
+                            >
+                              {info.params_schema.map((sc) => {
+                                const val = step.params?.[sc.name] ?? sc.default;
+                                const updateParam = (newVal: unknown) =>
+                                  setPluginChain((prev) =>
+                                    prev.map((s, i) =>
+                                      i === idx ? { ...s, params: { ...s.params, [sc.name]: newVal } } : s,
+                                    ),
+                                  );
+                                return (
+                                  <div key={sc.name} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                    <label style={{ fontSize: 11, color: '#cbd5e1', display: 'flex', justifyContent: 'space-between' }}>
+                                      <span>{sc.label || sc.name}</span>
+                                      <span className="mono">{String(val)}</span>
+                                    </label>
+                                    {sc.type === 'number' && (
+                                      <input
+                                        type="range"
+                                        min={sc.min ?? 0}
+                                        max={sc.max ?? 100}
+                                        step={sc.step ?? 1}
+                                        value={Number(val)}
+                                        onChange={(e) => updateParam(Number(e.target.value))}
+                                      />
+                                    )}
+                                    {sc.type === 'boolean' && (
+                                      <input
+                                        type="checkbox"
+                                        checked={Boolean(val)}
+                                        onChange={(e) => updateParam(e.target.checked)}
+                                      />
+                                    )}
+                                    {sc.type === 'select' && (
+                                      <select value={String(val)} onChange={(e) => updateParam(e.target.value)}>
+                                        {(sc.options || []).map((opt) => (
+                                          <option key={opt} value={opt}>
+                                            {opt}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Compatibility Errors / Ordering Warnings */}
+                {chainValidation.errors.length > 0 && (
+                  <div
+                    style={{
+                      padding: 8,
+                      borderRadius: 6,
+                      background: 'rgba(239,68,68,0.15)',
+                      border: '1px solid rgba(239,68,68,0.35)',
+                      color: '#fca5a5',
+                      fontSize: 11.5,
+                    }}
+                  >
+                    {chainValidation.errors.map((err, i) => (
+                      <div key={i}>• {err}</div>
+                    ))}
+                    {chainValidation.suggested_order && chainValidation.suggested_order.length > 0 && (
+                      <button
+                        className="btn"
+                        style={{ marginTop: 6, fontSize: 11, padding: '3px 8px' }}
+                        onClick={() => setPluginChain(chainValidation.suggested_order!)}
+                      >
+                        Auto-Order Chain
+                      </button>
+                    )}
+                  </div>
+                )}
+                {chainValidation.warnings.length > 0 && (
+                  <div
+                    style={{
+                      padding: 6,
+                      borderRadius: 6,
+                      background: 'rgba(245,158,11,0.12)',
+                      color: '#fcd34d',
+                      fontSize: 11,
+                    }}
+                  >
+                    {chainValidation.warnings.map((w, i) => (
+                      <div key={i}>• {w}</div>
+                    ))}
+                  </div>
+                )}
+
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', color: '#94a3b8' }}>
                   <input type="checkbox" checked={passthrough} onChange={(e) => setPassthrough(e.target.checked)} />
                   Passthrough Baseline (zero filtering)
                 </label>
               </div>
 
-              <button className="btn btn-primary" onClick={runEvaluation} disabled={evalLoading} style={{ justifyContent: 'center', padding: '10px 14px' }}>
+              <button
+                className="btn btn-primary"
+                onClick={runEvaluation}
+                disabled={evalLoading || (!passthrough && !chainValidation.valid)}
+                style={{ justifyContent: 'center', padding: '10px 14px' }}
+              >
                 {evalLoading ? <Loader2 size={15} className="spin" /> : <Play size={15} />}
-                {evalLoading ? 'Running GPU Evaluation...' : 'Evaluate CUDA Pipeline on GPU'}
+                {evalLoading ? 'Running GPU Evaluation...' : 'Evaluate Plugin Chain on GPU'}
               </button>
             </div>
 
@@ -656,6 +1002,39 @@ export default function App() {
                       </button>
                     </div>
                   </div>
+
+                  {/* Per-Plugin Self-Calibration & GPU Telemetry Strip */}
+                  {evalRes.plugin_telemetry && evalRes.plugin_telemetry.length > 0 && (
+                    <div
+                      className="card"
+                      style={{
+                        padding: '8px 14px',
+                        display: 'flex',
+                        gap: 10,
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <span style={{ color: '#94a3b8', fontWeight: 600 }}>Plugin GPU Telemetry:</span>
+                      {evalRes.plugin_telemetry.map((pt, i) => (
+                        <span
+                          key={`${pt.id}-${pt.version}-${i}`}
+                          className="mono"
+                          style={{
+                            padding: '2px 8px',
+                            borderRadius: 6,
+                            background: 'rgba(56,189,248,0.12)',
+                            border: '1px solid rgba(56,189,248,0.28)',
+                            color: '#bae6fd',
+                          }}
+                        >
+                          {pt.id}@{pt.version}: {pt.total_pixels_modified.toLocaleString()} px modified
+                          {pt.notes ? ` (${pt.notes})` : ''}
+                        </span>
+                      ))}
+                    </div>
+                  )}
 
                   {/* Scorecard */}
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 10 }}>

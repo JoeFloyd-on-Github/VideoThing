@@ -66,6 +66,25 @@ char* vidclean_remaster_handle_ex(
     void* user_data
 );
 
+// Versioned GPU Processor Plugin Registry & Chain API:
+// Discover and list installed `.so` processor plugins (pass nullptr or "" for default plugin dir).
+char* vidclean_list_plugins(const char* plugin_dir);
+
+// Validate compatibility and ordering of an ordered JSON processor chain.
+char* vidclean_validate_plugin_chain(const char* chain_json);
+
+// Remaster using an explicit ordered chain of versioned GPU plugins (JSON array of {"id","version","params"}).
+char* vidclean_remaster_handle_chain(
+    int64_t src_handle,
+    const char* segments_json,
+    const char* plugin_chain_json,
+    int target_bitrate_kbps,
+    int compute_gpu,
+    int prefer_storage_gpu,
+    VidcleanProgressCb progress_cb,
+    void* user_data
+);
+
 // Flush a resident TieredMemoryBuffer to disk ONCE, optionally shifting audio timestamps losslessly
 // by `audio_offset_ms` in memory (if |audio_offset_ms| >= 15 ms). Returns 1 on success, 0 on failure.
 int vidclean_flush_buffer_to_file(int64_t handle, const char* out_path, double audio_offset_ms);

@@ -1,5 +1,7 @@
 #include "vidclean/gpu_remaster.hpp"
+#include "vidclean/plugin_manager.hpp"
 #include "vidclean/tiered_memory.hpp"
+#include <nlohmann/json.hpp>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -191,17 +193,24 @@ RemasterResult remaster_tiered_segments(
     venc->max_b_frames = 2;
     venc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
-    // Source-matched bitrate control (prevents file-size bloat!)
+    // Source-matched bitrate control (prevents file-size bloat while avoiding coarse CQ blocking!)
     int64_t src_bps = (in_vst->codecpar->bit_rate > 0) ? in_vst->codecpar->bit_rate : (ifmt->bit_rate > 0 ? ifmt->bit_rate : 5500000);
-    int64_t tgt_bps = (opts.target_bitrate_kbps > 0) ? ((int64_t)opts.target_bitrate_kbps * 1000LL) : std::clamp<int64_t>(src_bps, 2000000LL, 12000000LL);
-    venc->bit_rate = tgt_bps;
-    venc->rc_max_rate = (int64_t)(tgt_bps * 1.25);
-    venc->rc_buffer_size = (int64_t)(tgt_bps * 2.0);
-
     av_opt_set(venc->priv_data, "preset", "p4", 0);
-    av_opt_set(venc->priv_data, "rc", "vbr", 0);
-    av_opt_set(venc->priv_data, "cq", "22", 0);
-    av_opt_set(venc->priv_data, "spatial-aq", "1", 0);
+    if (opts.target_bitrate_kbps < 0) {
+        // Exact lossless NVENC mode for Engineering Lab / zero-harm regression verification
+        av_opt_set(venc->priv_data, "tune", "lossless", 0);
+        av_opt_set(venc->priv_data, "rc", "constqp", 0);
+        av_opt_set(venc->priv_data, "qp", "0", 0);
+    } else {
+        int64_t tgt_bps = (opts.target_bitrate_kbps > 0) ? ((int64_t)opts.target_bitrate_kbps * 1000LL) : std::clamp<int64_t>(src_bps, 2000000LL, 12000000LL);
+        venc->bit_rate = tgt_bps;
+        venc->rc_max_rate = (int64_t)(tgt_bps * 1.35);
+        venc->rc_buffer_size = (int64_t)(tgt_bps * 2.0);
+        av_opt_set(venc->priv_data, "rc", "vbr", 0);
+        const char* cq_str = (tgt_bps >= 20000000LL) ? "12" : (tgt_bps >= 14000000LL ? "15" : "18");
+        av_opt_set(venc->priv_data, "cq", cq_str, 0);
+        av_opt_set(venc->priv_data, "spatial-aq", "1", 0);
+    }
 
     if (avcodec_open2(venc, venc_codec, nullptr) < 0) {
         avcodec_free_context(&venc);
@@ -268,8 +277,31 @@ RemasterResult remaster_tiered_segments(
     }
     av_dict_free(&mux_opts);
 
-    // 7. Fused NVDEC -> Custom CUDA NV12 Artifact Repair -> NVENC loop across all kept show segments
-    CudaNv12RepairEngine repair_engine(opts.compute_gpu);
+    // 7. Build versioned GPU processor plugin chain (runs purely in GPU VRAM!)
+    std::vector<PluginChainStep> chain_steps;
+    if (!opts.plugin_chain_json.empty()) {
+        chain_steps = PluginManager::parse_chain_json(opts.plugin_chain_json);
+    } else {
+        if (opts.enable_decomb) {
+            chain_steps.push_back(PluginChainStep{"deinterlace", "latest", "{}"});
+        }
+        if (opts.enable_deblock) {
+            chain_steps.push_back(PluginChainStep{"deblock", "latest", "{}"});
+        }
+    }
+    PluginChainRunner plugin_runner(opts.compute_gpu, chain_steps);
+    if (!plugin_runner.ok()) {
+        if (out_avio->buffer) av_freep(&out_avio->buffer);
+        avio_context_free(&out_avio);
+        ofmt->pb = nullptr;
+        avformat_free_context(ofmt);
+        avcodec_free_context(&venc);
+        av_buffer_unref(&enc_frames_ref);
+        avcodec_free_context(&vdec);
+        av_buffer_unref(&hw_dev_ctx);
+        throw std::runtime_error("Plugin chain error: " + plugin_runner.error());
+    }
+
     AVPacket* pkt = av_packet_alloc();
     AVPacket* enc_pkt = av_packet_alloc();
     AVFrame* dec_fr = av_frame_alloc();
@@ -292,7 +324,7 @@ RemasterResult remaster_tiered_segments(
         int64_t seek_ts = (int64_t)(std::max(0.0, seg_s - 0.5) / av_q2d(in_vst->time_base));
         av_seek_frame(ifmt, vst_idx, seek_ts, AVSEEK_FLAG_BACKWARD);
         avcodec_flush_buffers(vdec);
-        repair_engine.reset_temporal();
+        plugin_runner.reset_temporal();
 
         bool v_done = false;
         bool a_done = (in_ast == nullptr);
@@ -313,15 +345,15 @@ RemasterResult remaster_tiered_segments(
                         av_frame_unref(out_fr);
                         if (av_hwframe_get_buffer(enc_frames_ref, out_fr, 0) < 0) continue;
 
-                        // Pure GPU VRAM -> VRAM custom artifact repair (decomb + deblock)
-                        repair_engine.process_nv12_vram(
+                        // Pure GPU VRAM -> VRAM versioned processor plugin chain
+                        plugin_runner.process_nv12_vram(
                             dec_fr->data[0], dec_fr->linesize[0],
                             dec_fr->data[1], dec_fr->linesize[1],
                             out_fr->data[0], out_fr->linesize[0],
                             out_fr->data[1], out_fr->linesize[1],
                             width, height,
-                            opts.enable_decomb,
-                            opts.enable_deblock
+                            t,
+                            frames_encoded
                         );
 
                         double out_t = timeline_offset + (t - seg_s);
@@ -423,6 +455,19 @@ RemasterResult remaster_tiered_segments(
     res.output_duration_sec = timeline_offset;
     res.elapsed_sec = elapsed;
     res.fps = (elapsed > 1e-3) ? ((double)frames_encoded / elapsed) : 0.0;
+    res.total_pixels_modified = plugin_runner.total_pixels_modified();
+    nlohmann::json pt = nlohmann::json::array();
+    for (const auto& t : plugin_runner.telemetry()) {
+        pt.push_back({
+            {"id", t.id},
+            {"version", t.version},
+            {"total_pixels_modified", t.total_pixels_modified},
+            {"frames_processed", t.frames_processed},
+            {"mean_primary_metric", t.mean_primary_metric},
+            {"notes", t.last_notes},
+        });
+    }
+    res.plugin_telemetry_json = pt.dump();
     return res;
 }
 

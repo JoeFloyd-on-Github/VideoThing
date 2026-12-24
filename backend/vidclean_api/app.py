@@ -1322,9 +1322,30 @@ def lab_mine_challenge_clips(body: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+@app.get("/api/lab/plugins")
+def lab_list_plugins() -> dict[str, Any]:
+    """List all discovered versioned GPU processor `.so` plugins, their compatibility rules, and optional param schemas."""
+    from vidclean_ai.gpu_store import GpuVideoStore
+
+    store = GpuVideoStore.instance()
+    return {"plugins": store.list_plugins()}
+
+
+@app.post("/api/lab/plugins/validate-chain")
+def lab_validate_plugin_chain(body: dict[str, Any]) -> dict[str, Any]:
+    """Validate an ordered processor plugin chain for category/version/ordering compatibility."""
+    from vidclean_ai.gpu_store import GpuVideoStore
+
+    chain = body.get("plugin_chain")
+    if not isinstance(chain, list):
+        raise HTTPException(status_code=400, detail="plugin_chain must be a list")
+    store = GpuVideoStore.instance()
+    return store.validate_plugin_chain(chain)
+
+
 @app.post("/api/lab/evaluate")
 def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate explicit CUDA processing parameters on a group source or mined testbench clip."""
+    """Evaluate explicit CUDA processing parameters or a versioned plugin chain on a group source or mined testbench clip."""
     from vidclean_ai.testbench_miner import evaluate_video_with_params
 
     video_path = str(body.get("video_path") or "").strip()
@@ -1337,16 +1358,24 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
     if not video_path or not Path(video_path).exists():
         raise HTTPException(status_code=400, detail=f"Video file not found: {video_path}")
 
-    return evaluate_video_with_params(
-        video_path=video_path,
-        sample_sec=float(body.get("sample_sec", 120.0)),
-        clip_duration_sec=float(body.get("clip_duration_sec", 3.5)),
-        enable_decomb=bool(body.get("enable_decomb", True)),
-        enable_deblock=bool(body.get("enable_deblock", True)),
-        bitrate_kbps=int(body.get("bitrate_kbps", 14000)),
-        gpu_id=int(body.get("gpu_id", 0)),
-        passthrough=bool(body.get("passthrough", False)),
-    )
+    plugin_chain = body.get("plugin_chain")
+    if plugin_chain is not None and not isinstance(plugin_chain, list):
+        raise HTTPException(status_code=400, detail="plugin_chain must be a list")
+
+    try:
+        return evaluate_video_with_params(
+            video_path=video_path,
+            sample_sec=float(body.get("sample_sec", 120.0)),
+            clip_duration_sec=float(body.get("clip_duration_sec", 3.5)),
+            enable_decomb=bool(body.get("enable_decomb", True)),
+            enable_deblock=bool(body.get("enable_deblock", True)),
+            bitrate_kbps=int(body.get("bitrate_kbps", 14000)),
+            gpu_id=int(body.get("gpu_id", 0)),
+            passthrough=bool(body.get("passthrough", False)),
+            plugin_chain=plugin_chain,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get("/api/lab/eval-session/{session_id}/{which}.mp4")

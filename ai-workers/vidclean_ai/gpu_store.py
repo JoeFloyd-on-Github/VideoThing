@@ -101,6 +101,24 @@ class GpuVideoStore:
             ]
             lib.vidclean_remaster_handle_ex.restype = ctypes.c_void_p
 
+            lib.vidclean_list_plugins.argtypes = [ctypes.c_char_p]
+            lib.vidclean_list_plugins.restype = ctypes.c_void_p
+
+            lib.vidclean_validate_plugin_chain.argtypes = [ctypes.c_char_p]
+            lib.vidclean_validate_plugin_chain.restype = ctypes.c_void_p
+
+            lib.vidclean_remaster_handle_chain.argtypes = [
+                ctypes.c_int64,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                VIDCLEAN_PROGRESS_CB,
+                ctypes.c_void_p,
+            ]
+            lib.vidclean_remaster_handle_chain.restype = ctypes.c_void_p
+
             lib.vidclean_flush_buffer_to_file.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_double]
             lib.vidclean_flush_buffer_to_file.restype = ctypes.c_int
 
@@ -233,6 +251,60 @@ class GpuVideoStore:
         res = self._take_json_ptr(ptr)
         if "error" in res:
             raise RuntimeError(f"GPU remaster failed: {res['error']}")
+        return res
+
+    def list_plugins(self, plugin_dir: str | None = None) -> list[dict[str, Any]]:
+        """Discover all versioned GPU processor `.so` plugins."""
+        if not self._lib:
+            return []
+        d_b = plugin_dir.encode("utf-8") if plugin_dir else None
+        res = self._take_json_ptr(self._lib.vidclean_list_plugins(d_b))
+        return res if isinstance(res, list) else []
+
+    def validate_plugin_chain(self, plugin_chain: list[dict[str, Any]]) -> dict[str, Any]:
+        """Validate compatibility and ordering of an ordered processor plugin chain."""
+        if not self._lib:
+            return {"valid": False, "errors": ["libvidclean_core.so unavailable"], "warnings": []}
+        c_b = json.dumps(plugin_chain).encode("utf-8")
+        res = self._take_json_ptr(self._lib.vidclean_validate_plugin_chain(c_b))
+        return res if isinstance(res, dict) else {"valid": False, "errors": ["invalid_response"]}
+
+    def remaster_chain_in_vram(
+        self,
+        video_path: str,
+        keep_segments: list[tuple[float, float]],
+        plugin_chain: list[dict[str, Any]],
+        target_bitrate_kbps: int = 0,
+        compute_gpu: int = 0,
+        prefer_storage_gpu: int = -1,
+        progress_cb: Callable[[int, int, float, float, float, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Execute an ordered chain of versioned GPU processor `.so` plugins purely in GPU VRAM."""
+        info = self.ingest_file(video_path, prefer_storage_gpu=prefer_storage_gpu)
+        src_handle = int(info["handle"])
+        seg_json = json.dumps([[float(s), float(e)] for s, e in keep_segments]).encode("utf-8")
+        chain_json = json.dumps(plugin_chain).encode("utf-8")
+        if progress_cb is not None:
+            def _cb(f: int, tot: int, fps: float, pts: float, dur: float, lbl: bytes, _ud: Any) -> None:
+                try:
+                    progress_cb(int(f), int(tot), float(fps), float(pts), float(dur), lbl.decode("utf-8", errors="ignore") if lbl else "")
+                except Exception:
+                    pass
+            c_cb = VIDCLEAN_PROGRESS_CB(_cb)
+            ptr = self._lib.vidclean_remaster_handle_chain(
+                src_handle, seg_json, chain_json,
+                int(target_bitrate_kbps), int(compute_gpu), int(prefer_storage_gpu),
+                c_cb, None,
+            )
+        else:
+            ptr = self._lib.vidclean_remaster_handle_chain(
+                src_handle, seg_json, chain_json,
+                int(target_bitrate_kbps), int(compute_gpu), int(prefer_storage_gpu),
+                VIDCLEAN_PROGRESS_CB(), None,
+            )
+        res = self._take_json_ptr(ptr)
+        if "error" in res:
+            raise RuntimeError(f"GPU plugin chain remaster failed: {res['error']}")
         return res
 
     def extract_frame_jpeg(

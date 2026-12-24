@@ -1,6 +1,7 @@
 #include "vidclean/c_api.h"
 #include "vidclean/commercial_kernels.hpp"
 #include "vidclean/gpu_remaster.hpp"
+#include "vidclean/plugin_manager.hpp"
 #include "vidclean/tiered_memory.hpp"
 
 #include <nlohmann/json.hpp>
@@ -174,6 +175,8 @@ char* vidclean_remaster_handle_ex(
         }
 
         auto r = vidclean::remaster_tiered_segments(*src, segs, opts);
+        json p_tel = json::array();
+        try { p_tel = json::parse(r.plugin_telemetry_json); } catch (...) {}
         json j = {
             {"output_handle", r.output_handle},
             {"output_tier", r.output_tier},
@@ -184,6 +187,88 @@ char* vidclean_remaster_handle_ex(
             {"elapsed_sec", r.elapsed_sec},
             {"fps", r.fps},
             {"backend", r.backend},
+            {"total_pixels_modified", r.total_pixels_modified},
+            {"plugin_telemetry", p_tel},
+        };
+        return dup_cstr(j.dump());
+    } catch (const std::exception& e) {
+        return dup_cstr(json({{"error", e.what()}}).dump());
+    }
+}
+
+char* vidclean_list_plugins(const char* plugin_dir) {
+    try {
+        auto& mgr = vidclean::PluginManager::instance();
+        mgr.discover_plugins(plugin_dir ? std::string(plugin_dir) : std::string());
+        return dup_cstr(mgr.list_plugins_json());
+    } catch (const std::exception& e) {
+        return dup_cstr(json({{"error", e.what()}}).dump());
+    }
+}
+
+char* vidclean_validate_plugin_chain(const char* chain_json) {
+    try {
+        auto& mgr = vidclean::PluginManager::instance();
+        mgr.discover_plugins();
+        return dup_cstr(mgr.validate_chain_json(chain_json ? std::string(chain_json) : std::string("[]")));
+    } catch (const std::exception& e) {
+        return dup_cstr(json({{"valid", false}, {"errors", {e.what()}}}).dump());
+    }
+}
+
+char* vidclean_remaster_handle_chain(
+    int64_t src_handle,
+    const char* segments_json,
+    const char* plugin_chain_json,
+    int target_bitrate_kbps,
+    int compute_gpu,
+    int prefer_storage_gpu,
+    VidcleanProgressCb progress_cb,
+    void* user_data
+) {
+    auto src = vidclean::TieredVideoStore::instance().get(src_handle);
+    if (!src) {
+        return dup_cstr(json({{"error", "invalid_src_handle"}}).dump());
+    }
+    try {
+        std::vector<std::pair<double, double>> segs;
+        if (segments_json && segments_json[0]) {
+            auto arr = json::parse(segments_json);
+            for (const auto& item : arr) {
+                if (item.is_array() && item.size() >= 2) {
+                    segs.emplace_back(item[0].get<double>(), item[1].get<double>());
+                }
+            }
+        }
+        vidclean::RemasterOptions opts;
+        opts.enable_decomb = false;
+        opts.enable_deblock = false;
+        opts.plugin_chain_json = plugin_chain_json ? std::string(plugin_chain_json) : std::string("[]");
+        opts.target_bitrate_kbps = target_bitrate_kbps;
+        opts.compute_gpu = compute_gpu;
+        opts.prefer_storage_gpu = prefer_storage_gpu;
+        opts.output_label = src->source_path() + "#remastered_chain.mp4";
+        if (progress_cb) {
+            opts.progress_cb = [progress_cb, user_data](int64_t f, int64_t tot, double fps, double pts, double dur, const char* lbl) {
+                progress_cb(f, tot, fps, pts, dur, lbl, user_data);
+            };
+        }
+
+        auto r = vidclean::remaster_tiered_segments(*src, segs, opts);
+        json p_tel = json::array();
+        try { p_tel = json::parse(r.plugin_telemetry_json); } catch (...) {}
+        json j = {
+            {"output_handle", r.output_handle},
+            {"output_tier", r.output_tier},
+            {"output_gpu", r.output_gpu},
+            {"output_bytes", r.output_bytes},
+            {"frames_encoded", r.frames_encoded},
+            {"output_duration_sec", r.output_duration_sec},
+            {"elapsed_sec", r.elapsed_sec},
+            {"fps", r.fps},
+            {"backend", r.backend},
+            {"total_pixels_modified", r.total_pixels_modified},
+            {"plugin_telemetry", p_tel},
         };
         return dup_cstr(j.dump());
     } catch (const std::exception& e) {

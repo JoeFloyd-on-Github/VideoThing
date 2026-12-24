@@ -510,6 +510,7 @@ def evaluate_video_with_params(
     bitrate_kbps: int = 14000,
     gpu_id: int = 0,
     passthrough: bool = False,
+    plugin_chain: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Run GPU VRAM remastering on a short clip with explicit engineering parameters,
@@ -544,7 +545,19 @@ def evaluate_video_with_params(
         raise RuntimeError(f"Failed to decode original video sequence at {s0:.2f}s")
 
     test_fps = 0.0
-    if passthrough or (not enable_decomb and not enable_deblock):
+    plugin_telemetry: list[dict[str, Any]] = []
+    total_pixels_modified = 0
+    resolved_chain: list[dict[str, Any]] = []
+    if plugin_chain is not None:
+        effective_chain = list(plugin_chain)
+    else:
+        effective_chain = []
+        if enable_decomb:
+            effective_chain.append({"id": "deinterlace", "version": "latest", "params": {}})
+        if enable_deblock:
+            effective_chain.append({"id": "deblock", "version": "latest", "params": {}})
+
+    if passthrough or not effective_chain:
         # Trim the +/-0.6s margin so passthrough loop matches requested window
         pad_n = int(round((s0 - o_start) * native_fps))
         end_n = min(len(orig_seq), pad_n + int(round((s1 - s0) * native_fps)))
@@ -553,16 +566,22 @@ def evaluate_video_with_params(
         frame_offset = 0
         mode_name = "passthrough"
     else:
-        rem = store.remaster_in_vram(
+        val = store.validate_plugin_chain(effective_chain)
+        if not val.get("valid", False):
+            errs = "; ".join(val.get("errors") or ["Incompatible processor plugin chain"])
+            raise ValueError(f"Plugin chain validation failed: {errs}")
+        resolved_chain = val.get("resolved_chain") or effective_chain
+        rem = store.remaster_chain_in_vram(
             video_path,
             keep_segments=[(s0, s1)],
-            enable_decomb=enable_decomb,
-            enable_deblock=enable_deblock,
+            plugin_chain=resolved_chain,
             target_bitrate_kbps=int(bitrate_kbps),
             compute_gpu=int(gpu_id),
         )
         out_handle = int(rem["output_handle"])
         test_fps = round(float(rem.get("fps", 0.0)), 1)
+        plugin_telemetry = rem.get("plugin_telemetry") or []
+        total_pixels_modified = int(rem.get("total_pixels_modified", 0))
         try:
             proc_seq = store.extract_video_bgr24(out_handle, 0.0, s1 - s0, native_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
         finally:
@@ -572,7 +591,8 @@ def evaluate_video_with_params(
         aligned_o, aligned_p, frame_offset = _align_frame_sequences(orig_seq, proc_seq)
         if not aligned_o:
             raise RuntimeError("Failed to temporally align original and processed sequences")
-        mode_name = f"cuda(decomb={int(enable_decomb)},deblock={int(enable_deblock)},br={bitrate_kbps}k)"
+        chain_desc = " -> ".join(f"{c['id']}@{c.get('version','latest')}" for c in resolved_chain)
+        mode_name = f"plugins({chain_desc}, br={bitrate_kbps}k)"
 
     # Cap loop length to <= 90 frames (~3s at 30fps) for fast responsive encoding & playback
     n_frames = min(len(aligned_o), len(aligned_p), 90)
@@ -694,6 +714,9 @@ def evaluate_video_with_params(
         "color_tone": color_tone,
         "per_frame": per_frame,
         "vs_baseline": vs_baseline,
+        "plugin_chain": resolved_chain,
+        "plugin_telemetry": plugin_telemetry,
+        "total_pixels_modified": total_pixels_modified,
     }
 
 
