@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import {
-  Activity,
   AlertTriangle,
   CheckCircle2,
   Cpu,
@@ -9,7 +8,6 @@ import {
   FileSearch,
   FlaskConical,
   FolderOpen,
-  Layers,
   Loader2,
   Play,
   RefreshCw,
@@ -17,6 +15,7 @@ import {
   Sparkles,
   Terminal,
 } from 'lucide-react';
+import VideoCompareLab, { type ColorToneStats, type PerFramePoint } from './VideoCompareLab';
 
 type LabTab = 'workbench' | 'miner' | 'regression' | 'inspector';
 
@@ -83,9 +82,14 @@ interface RestorationBaseline {
 }
 
 interface EvalResult {
+  session_id?: string;
   video_path: string;
   sample_sec: number;
   clip_window: [number, number];
+  loop_fps?: number;
+  loop_frames?: number;
+  aligned_frame_offset?: number;
+  video_urls?: { orig: string; proc: string; diff: string };
   mode: string;
   test_fps: number;
   elapsed_sec: number;
@@ -114,6 +118,8 @@ interface EvalResult {
     after_b64: string;
     diff_heatmap_b64: string;
   };
+  color_tone?: ColorToneStats;
+  per_frame?: PerFramePoint[];
   vs_baseline?: {
     baseline_id: string;
     baseline_mode: string;
@@ -160,8 +166,6 @@ export default function App() {
   const [gpuId, setGpuId] = useState<number>(0);
   const [evalLoading, setEvalLoading] = useState<boolean>(false);
   const [evalRes, setEvalRes] = useState<EvalResult | null>(null);
-  const [viewMode, setViewMode] = useState<'slider' | 'diff'>('slider');
-  const [sliderPct, setSliderPct] = useState<number>(50);
 
   // Challenge-Clip Miner state
   const [browseDir, setBrowseDir] = useState<string>('/home/jfloyd/Desktop');
@@ -723,89 +727,19 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Interactive Same-Frame A/B Slider OR 6x Amplified Pixel Diff Heatmap */}
-                  <div className="card" style={{ padding: 14 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 12, flexWrap: 'wrap' }}>
-                      <div style={{ display: 'flex', gap: 8 }}>
-                        <button
-                          className={`btn ${viewMode === 'slider' ? 'btn-primary' : ''}`}
-                          onClick={() => setViewMode('slider')}
-                        >
-                          <Layers size={13} /> Same-Frame A/B Slider
-                        </button>
-                        <button
-                          className={`btn ${viewMode === 'diff' ? 'btn-primary' : ''}`}
-                          onClick={() => setViewMode('diff')}
-                        >
-                          <Activity size={13} /> 6× Pixel Difference Heatmap
-                        </button>
-                      </div>
-                      {viewMode === 'slider' && (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                          <span className="mono" style={{ fontSize: 11.5, color: '#94a3b8' }}>
-                            Left: Original · Right: {evalRes.mode} ({sliderPct}%)
-                          </span>
-                          <input
-                            type="range"
-                            min={0}
-                            max={100}
-                            value={sliderPct}
-                            onChange={(e) => setSliderPct(Number(e.target.value))}
-                            style={{ width: 220 }}
-                          />
-                        </div>
-                      )}
-                    </div>
-
-                    {viewMode === 'slider' ? (
-                      <div
-                        style={{
-                          position: 'relative',
-                          width: '100%',
-                          aspectRatio: '16 / 9',
-                          overflow: 'hidden',
-                          borderRadius: 8,
-                          background: '#020617',
-                          border: '1px solid rgba(148,163,184,0.22)',
-                        }}
-                      >
-                        <img
-                          src={evalRes.metrics.after_b64}
-                          alt="Processed"
-                          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
-                        />
-                        <div style={{ position: 'absolute', inset: 0, clipPath: `inset(0 ${100 - sliderPct}% 0 0)` }}>
-                          <img
-                            src={evalRes.metrics.before_b64}
-                            alt="Original"
-                            style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-                          />
-                        </div>
-                        <div
-                          style={{
-                            position: 'absolute',
-                            top: 0,
-                            bottom: 0,
-                            left: `${sliderPct}%`,
-                            width: 2,
-                            background: '#38bdf8',
-                            boxShadow: '0 0 8px #38bdf8',
-                          }}
-                        />
-                      </div>
-                    ) : (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                        <div style={{ fontSize: 12, color: '#94a3b8' }}>
-                          Brighter areas indicate larger pixel changes (<span className="mono">|Processed − Original| × 6</span>). On progressive scenes, clean textures should stay dark — bright edges indicate unintended softening or artificial combing.
-                        </div>
-                        <img
-                          src={evalRes.metrics.diff_heatmap_b64}
-                          alt="6x Amplified Pixel Difference Heatmap"
-                          style={{ width: '100%', borderRadius: 8, border: '1px solid rgba(148,163,184,0.22)' }}
-                        />
-                      </div>
-                    )}
-                  </div>
+                  {/* Synchronized Native-FPS Looped A/B Video + Live Heatmap + Color/Tone/Perceptual Graphs */}
+                  {evalRes.video_urls && evalRes.session_id ? (
+                    <VideoCompareLab
+                      sessionId={evalRes.session_id}
+                      mode={evalRes.mode}
+                      loopFps={evalRes.loop_fps || 29.97}
+                      loopFrames={evalRes.loop_frames || 60}
+                      alignedOffset={evalRes.aligned_frame_offset || 0}
+                      videoUrls={evalRes.video_urls}
+                      colorTone={evalRes.color_tone}
+                      perFrame={evalRes.per_frame}
+                    />
+                  ) : null}
                 </>
               ) : (
                 <div className="card" style={{ padding: 48, textAlign: 'center', color: '#94a3b8' }}>

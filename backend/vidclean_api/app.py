@@ -1349,6 +1349,17 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+@app.get("/api/lab/eval-session/{session_id}/{which}.mp4")
+def lab_get_eval_video(session_id: str, which: str):
+    """Stream a frame-exact synchronized evaluation loop video (orig.mp4, proc.mp4, or diff.mp4)."""
+    from vidclean_ai.testbench_miner import get_eval_session_video
+
+    p = get_eval_session_video(session_id, which)
+    if not p:
+        raise HTTPException(status_code=404, detail="Evaluation video session not found")
+    return FileResponse(p, media_type="video/mp4")
+
+
 @app.post("/api/lab/accept-baseline")
 def lab_accept_restoration_baseline(body: dict[str, Any]) -> dict[str, Any]:
     """Promote an evaluated CUDA restoration result to the accepted regression baseline."""

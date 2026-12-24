@@ -17,8 +17,11 @@ import base64
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -239,15 +242,185 @@ def compute_perceptual_metrics(orig_bgr: np.ndarray, proc_bgr: np.ndarray) -> di
     }
 
 
-def _probe_duration(video_path: str) -> float:
+def _probe_stream_info(video_path: str) -> tuple[float, float]:
     out = subprocess.check_output(
         [
-            "ffprobe", "-v", "error", "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1", video_path,
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "format=duration:stream=r_frame_rate,avg_frame_rate",
+            "-of", "json", video_path,
         ],
         text=True,
-    ).strip()
-    return float(out) if out else 0.0
+    )
+    d = json.loads(out)
+    dur = float((d.get("format") or {}).get("duration") or 0.0)
+    fps = 29.97
+    streams = d.get("streams") or []
+    if streams:
+        fr = str(streams[0].get("avg_frame_rate") or streams[0].get("r_frame_rate") or "30000/1001")
+        if "/" in fr:
+            n, den = fr.split("/", 1)
+            if float(den) > 0 and float(n) > 0:
+                fps = float(n) / float(den)
+        elif float(fr) > 0:
+            fps = float(fr)
+    fps = max(12.0, min(60.0, fps))
+    return dur, fps
+
+
+def _probe_duration(video_path: str) -> float:
+    dur, _ = _probe_stream_info(video_path)
+    return dur
+
+
+_EVAL_SESSIONS_DIR = Path(tempfile.gettempdir()) / "vidclean_eval_sessions"
+
+
+def get_eval_session_video(session_id: str, which: str) -> Path | None:
+    if which not in ("orig", "proc", "diff"):
+        return None
+    if not re.fullmatch(r"[a-f0-9]{12,32}", session_id):
+        return None
+    p = _EVAL_SESSIONS_DIR / session_id / f"{which}.mp4"
+    return p if p.exists() else None
+
+
+def _cleanup_old_eval_sessions(keep: int = 8) -> None:
+    if not _EVAL_SESSIONS_DIR.exists():
+        return
+    dirs = sorted(
+        [d for d in _EVAL_SESSIONS_DIR.iterdir() if d.is_dir()],
+        key=lambda x: x.stat().st_mtime,
+        reverse=True,
+    )
+    for old in dirs[keep:]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def _encode_bgr_loop_mp4(frames: list[np.ndarray], fps: float, out_path: Path) -> None:
+    if not frames:
+        return
+    h, w = frames[0].shape[:2]
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", f"{fps:.6f}",
+        "-i", "-",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
+        "-pix_fmt", "yuv420p", "-g", "15", "-movflags", "+faststart",
+        str(out_path),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+    try:
+        for fr in frames:
+            proc.stdin.write(np.ascontiguousarray(fr).tobytes())
+        proc.stdin.close()
+    except Exception:
+        pass
+    proc.wait(timeout=30)
+
+
+def _align_frame_sequences(
+    orig_frames: np.ndarray,
+    proc_frames: np.ndarray,
+) -> tuple[list[np.ndarray], list[np.ndarray], int]:
+    """
+    Find the exact integer frame offset `k*` that minimizes L1 pixel distance between
+    orig_frames[k* + i] and proc_frames[i], eliminating any GOP/keyframe seek offset.
+    """
+    n_o = len(orig_frames)
+    n_p = len(proc_frames)
+    if n_o == 0 or n_p == 0:
+        return [], [], 0
+
+    # Downscale to 160x90 gray for ultra-fast exact frame alignment (<3ms)
+    o_small = np.array([cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), (160, 90)).astype(np.float32) for f in orig_frames])
+    p_small = np.array([cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), (160, 90)).astype(np.float32) for f in proc_frames])
+
+    # Search offsets k (orig_idx - proc_idx) across all overlapping shifts
+    probe_count = min(8, n_p)
+    probe_idxs = np.linspace(max(0, n_p // 6), max(0, n_p - 1 - n_p // 6), probe_count, dtype=int)
+    best_k = 0
+    best_err = 1e18
+    for k in range(-(n_p // 2), n_o):
+        errs = []
+        for pi in probe_idxs:
+            oi = pi + k
+            if 0 <= oi < n_o:
+                errs.append(float(np.mean(np.abs(o_small[oi] - p_small[pi]))))
+        if len(errs) >= max(2, probe_count // 2):
+            m = sum(errs) / len(errs)
+            if m < best_err:
+                best_err = m
+                best_k = k
+
+    aligned_o: list[np.ndarray] = []
+    aligned_p: list[np.ndarray] = []
+    for pi in range(n_p):
+        oi = pi + best_k
+        if 0 <= oi < n_o:
+            aligned_o.append(orig_frames[oi])
+            aligned_p.append(proc_frames[pi])
+    return aligned_o, aligned_p, int(best_k)
+
+
+def _compute_color_tone_stats(orig_bgr: np.ndarray, proc_bgr: np.ndarray) -> dict[str, Any]:
+    """Compute brightness, contrast, saturation, RGB color balance, and 64-bin histograms."""
+    o_f = orig_bgr.astype(np.float32)
+    p_f = proc_bgr.astype(np.float32)
+    o_y = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    p_y = cv2.cvtColor(proc_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    o_hsv = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
+    p_hsv = cv2.cvtColor(proc_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
+
+    def _hist64(plane: np.ndarray) -> list[float]:
+        h, _ = np.histogram(plane, bins=64, range=(0, 256))
+        tot = float(np.sum(h)) + 1e-6
+        return [round(float(x) / tot, 5) for x in h]
+
+    o_b, o_g, o_r = [float(np.mean(o_f[:, :, c])) for c in (0, 1, 2)]
+    p_b, p_g, p_r = [float(np.mean(p_f[:, :, c])) for c in (0, 1, 2)]
+
+    o_y_mean, p_y_mean = float(np.mean(o_y)), float(np.mean(p_y))
+    o_y_std, p_y_std = float(np.std(o_y)), float(np.std(p_y))
+    o_p05, o_p95 = float(np.percentile(o_y, 5)), float(np.percentile(o_y, 95))
+    p_p05, p_p95 = float(np.percentile(p_y, 5)), float(np.percentile(p_y, 95))
+    o_sat, p_sat = float(np.mean(o_hsv[:, :, 1])), float(np.mean(p_hsv[:, :, 1]))
+
+    return {
+        "brightness": {
+            "before": round(o_y_mean, 2),
+            "after": round(p_y_mean, 2),
+            "delta": round(p_y_mean - o_y_mean, 2),
+        },
+        "contrast": {
+            "before": round(o_y_std, 2),
+            "after": round(p_y_std, 2),
+            "delta": round(p_y_std - o_y_std, 2),
+            "range_before": round(o_p95 - o_p05, 1),
+            "range_after": round(p_p95 - p_p05, 1),
+        },
+        "saturation": {
+            "before": round(o_sat, 2),
+            "after": round(p_sat, 2),
+            "delta": round(p_sat - o_sat, 2),
+        },
+        "color_balance": {
+            "r_before": round(o_r, 2), "r_after": round(p_r, 2), "r_delta": round(p_r - o_r, 2),
+            "g_before": round(o_g, 2), "g_after": round(p_g, 2), "g_delta": round(p_g - o_g, 2),
+            "b_before": round(o_b, 2), "b_after": round(p_b, 2), "b_delta": round(p_b - o_b, 2),
+        },
+        "histograms": {
+            "luma_before": _hist64(o_y),
+            "luma_after": _hist64(p_y),
+            "r_before": _hist64(o_f[:, :, 2]),
+            "r_after": _hist64(p_f[:, :, 2]),
+            "g_before": _hist64(o_f[:, :, 1]),
+            "g_after": _hist64(p_f[:, :, 1]),
+            "b_before": _hist64(o_f[:, :, 0]),
+            "b_after": _hist64(p_f[:, :, 0]),
+        },
+    }
 
 
 def _extract_frame_cv(video_path: str, ts_sec: float, width: int = 1280) -> np.ndarray | None:
@@ -265,7 +438,7 @@ def _extract_frame_cv(video_path: str, ts_sec: float, width: int = 1280) -> np.n
 def evaluate_video_with_params(
     video_path: str,
     sample_sec: float = 120.0,
-    clip_duration_sec: float = 3.5,
+    clip_duration_sec: float = 3.0,
     enable_decomb: bool = True,
     enable_deblock: bool = True,
     bitrate_kbps: int = 14000,
@@ -273,35 +446,41 @@ def evaluate_video_with_params(
     passthrough: bool = False,
 ) -> dict[str, Any]:
     """
-    Run GPU VRAM remastering on a short clip with explicit engineering parameters and
-    return exact same-frame Original vs. Processed perceptual metrics + 6x diff heatmap.
+    Run GPU VRAM remastering on a short clip with explicit engineering parameters,
+    perform exact 0-frame temporal alignment between Original and Processed sequences,
+    encode synchronized native-FPS loop MP4s (orig, proc, 6x diff heatmap), and compute
+    full perceptual + color/tone telemetry.
     """
     from .gpu_store import GpuVideoStore
 
     t0 = time.perf_counter()
-    dur = _probe_duration(video_path)
-    s0 = max(0.0, min(sample_sec, max(0.0, dur - clip_duration_sec - 0.5)))
-    s1 = min(dur, s0 + max(1.0, clip_duration_sec))
+    dur, native_fps = _probe_stream_info(video_path)
+    win_dur = max(1.5, min(float(clip_duration_sec), 4.0))
+    s0 = max(0.0, min(sample_sec, max(0.0, dur - win_dur - 0.5)))
+    s1 = min(dur, s0 + win_dur)
     mid_offset = 0.5 * (s1 - s0)
 
     store = GpuVideoStore.instance()
-    orig_bgr = None
-    if store.available:
-        try:
-            info = store.ingest_file(video_path)
-            arr = store.extract_video_bgr24(int(info["handle"]), s0 + mid_offset, 0.25, 4.0, 1280, 720, compute_gpu=int(gpu_id))
-            if arr is not None and len(arr) > 0:
-                orig_bgr = arr[0]
-        except Exception:
-            orig_bgr = None
-    if orig_bgr is None:
-        orig_bgr = _extract_frame_cv(video_path, s0 + mid_offset, width=1280)
-    if orig_bgr is None:
-        raise RuntimeError(f"Failed to decode reference frame at {s0 + mid_offset:.2f}s from {video_path}")
+    if not store.available:
+        raise RuntimeError("GPU VRAM store is unavailable")
+
+    info = store.ingest_file(video_path)
+    src_handle = int(info["handle"])
+    # Decode slightly wider original window (+/-0.6s) at native FPS so alignment always finds exact 0-frame match
+    o_start = max(0.0, s0 - 0.6)
+    o_dur = min(dur - o_start, (s1 - s0) + 1.2)
+    orig_seq = store.extract_video_bgr24(src_handle, o_start, o_dur, native_fps, 960, 540, compute_gpu=int(gpu_id))
+    if orig_seq is None or len(orig_seq) == 0:
+        raise RuntimeError(f"Failed to decode original video sequence at {s0:.2f}s")
 
     test_fps = 0.0
     if passthrough or (not enable_decomb and not enable_deblock):
-        proc_bgr = orig_bgr.copy()
+        # Trim the +/-0.6s margin so passthrough loop matches requested window
+        pad_n = int(round((s0 - o_start) * native_fps))
+        end_n = min(len(orig_seq), pad_n + int(round((s1 - s0) * native_fps)))
+        aligned_o = [orig_seq[i] for i in range(pad_n, max(pad_n + 1, end_n))]
+        aligned_p = [f.copy() for f in aligned_o]
+        frame_offset = 0
         mode_name = "passthrough"
     else:
         rem = store.remaster_in_vram(
@@ -315,15 +494,75 @@ def evaluate_video_with_params(
         out_handle = int(rem["output_handle"])
         test_fps = round(float(rem.get("fps", 0.0)), 1)
         try:
-            arr_p = store.extract_video_bgr24(out_handle, mid_offset, 0.25, 4.0, 1280, 720, compute_gpu=int(gpu_id))
-            proc_bgr = arr_p[0] if (arr_p is not None and len(arr_p) > 0) else None
+            proc_seq = store.extract_video_bgr24(out_handle, 0.0, s1 - s0, native_fps, 960, 540, compute_gpu=int(gpu_id))
         finally:
             store.release_handle(out_handle)
-        if proc_bgr is None:
-            raise RuntimeError("Failed to decode processed frame from VRAM output handle")
+        if proc_seq is None or len(proc_seq) == 0:
+            raise RuntimeError("Failed to decode processed frame sequence from VRAM output handle")
+        aligned_o, aligned_p, frame_offset = _align_frame_sequences(orig_seq, proc_seq)
+        if not aligned_o:
+            raise RuntimeError("Failed to temporally align original and processed sequences")
         mode_name = f"cuda(decomb={int(enable_decomb)},deblock={int(enable_deblock)},br={bitrate_kbps}k)"
 
-    metrics = compute_perceptual_metrics(orig_bgr, proc_bgr)
+    # Cap loop length to <= 90 frames (~3s at 30fps) for fast responsive encoding & playback
+    n_frames = min(len(aligned_o), len(aligned_p), 90)
+    aligned_o = aligned_o[:n_frames]
+    aligned_p = aligned_p[:n_frames]
+
+    # Build 6x amplified pixel-difference heatmap frames in lockstep with orig & proc
+    diff_frames: list[np.ndarray] = []
+    per_frame: list[dict[str, Any]] = []
+    stride_metrics = max(1, n_frames // 30)  # up to 30 detailed metric points across the loop
+    for i in range(n_frames):
+        ob, pb = aligned_o[i], aligned_p[i]
+        diff = np.abs(pb.astype(np.float32) - ob.astype(np.float32))
+        diff_gray = np.clip(np.mean(diff, axis=2) * 6.0, 0, 255).astype(np.uint8)
+        diff_frames.append(cv2.applyColorMap(diff_gray, cv2.COLORMAP_INFERNO))
+
+        if i % stride_metrics == 0 or i == n_frames - 1:
+            g_o = cv2.cvtColor(ob, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            g_p = cv2.cvtColor(pb, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            sb = _sharpness_metric(g_o)
+            sa = _sharpness_metric(g_p)
+            mse_i = float(np.mean(diff ** 2))
+            per_frame.append({
+                "frame": i,
+                "t_sec": round(i / native_fps, 3),
+                "ssim": _ssim_metric(g_o, g_p),
+                "psnr_db": 99.0 if mse_i < 1e-6 else round(float(10.0 * np.log10((255.0 ** 2) / mse_i)), 2),
+                "sharpness_retention_pct": round(100.0 * sa / max(1e-3, sb), 2),
+                "comb_before": _comb_metric(g_o),
+                "comb_after": _comb_metric(g_p),
+                "block_before": _block_metric(g_o),
+                "block_after": _block_metric(g_p),
+            })
+
+    # Compute mid-frame preview + sequence-averaged perceptual metrics + color/tone stats
+    mid_i = n_frames // 2
+    metrics = compute_perceptual_metrics(aligned_o[mid_i], aligned_p[mid_i])
+    if per_frame:
+        metrics["ssim"] = round(sum(x["ssim"] for x in per_frame) / len(per_frame), 5)
+        metrics["psnr_db"] = round(sum(x["psnr_db"] for x in per_frame) / len(per_frame), 2)
+        metrics["sharpness_retention_pct"] = round(sum(x["sharpness_retention_pct"] for x in per_frame) / len(per_frame), 2)
+        metrics["anti_softening_passed"] = metrics["sharpness_retention_pct"] >= 94.0
+        metrics["comb_before"] = round(sum(x["comb_before"] for x in per_frame) / len(per_frame), 5)
+        metrics["comb_after"] = round(sum(x["comb_after"] for x in per_frame) / len(per_frame), 5)
+        metrics["comb_reduction_pct"] = round(100.0 * (metrics["comb_before"] - metrics["comb_after"]) / max(1e-5, metrics["comb_before"]), 2)
+        metrics["block_before"] = round(sum(x["block_before"] for x in per_frame) / len(per_frame), 5)
+        metrics["block_after"] = round(sum(x["block_after"] for x in per_frame) / len(per_frame), 5)
+        metrics["block_reduction_pct"] = round(100.0 * (metrics["block_before"] - metrics["block_after"]) / max(1e-5, metrics["block_before"]), 2)
+
+    color_tone = _compute_color_tone_stats(aligned_o[mid_i], aligned_p[mid_i])
+
+    # Encode 3 frame-exact synchronized MP4 loops for native-FPS browser playback
+    _cleanup_old_eval_sessions(keep=8)
+    session_id = uuid.uuid4().hex[:16]
+    sess_dir = _EVAL_SESSIONS_DIR / session_id
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    _encode_bgr_loop_mp4(aligned_o, native_fps, sess_dir / "orig.mp4")
+    _encode_bgr_loop_mp4(aligned_p, native_fps, sess_dir / "proc.mp4")
+    _encode_bgr_loop_mp4(diff_frames, native_fps, sess_dir / "diff.mp4")
+
     bkey = _baseline_key(video_path, s0 + mid_offset)
     existing_base = next((b for b in load_baselines() if b.get("baseline_id") == bkey), None)
     vs_baseline = None
@@ -340,9 +579,18 @@ def evaluate_video_with_params(
         }
 
     return {
+        "session_id": session_id,
         "video_path": video_path,
         "sample_sec": round(s0 + mid_offset, 3),
         "clip_window": [round(s0, 3), round(s1, 3)],
+        "loop_fps": round(native_fps, 3),
+        "loop_frames": n_frames,
+        "aligned_frame_offset": frame_offset,
+        "video_urls": {
+            "orig": f"/api/lab/eval-session/{session_id}/orig.mp4",
+            "proc": f"/api/lab/eval-session/{session_id}/proc.mp4",
+            "diff": f"/api/lab/eval-session/{session_id}/diff.mp4",
+        },
         "params": {
             "enable_decomb": enable_decomb,
             "enable_deblock": enable_deblock,
@@ -354,6 +602,8 @@ def evaluate_video_with_params(
         "test_fps": test_fps,
         "elapsed_sec": round(time.perf_counter() - t0, 3),
         "metrics": metrics,
+        "color_tone": color_tone,
+        "per_frame": per_frame,
         "vs_baseline": vs_baseline,
     }
 

@@ -1,0 +1,454 @@
+import { useEffect, useRef, useState } from 'react';
+import { Activity, Layers, Pause, Play, SkipBack, SkipForward, Columns2 } from 'lucide-react';
+
+export interface ColorToneStats {
+  brightness: { before: number; after: number; delta: number };
+  contrast: { before: number; after: number; delta: number; range_before: number; range_after: number };
+  saturation: { before: number; after: number; delta: number };
+  color_balance: {
+    r_before: number; r_after: number; r_delta: number;
+    g_before: number; g_after: number; g_delta: number;
+    b_before: number; b_after: number; b_delta: number;
+  };
+  histograms: {
+    luma_before: number[]; luma_after: number[];
+    r_before: number[]; r_after: number[];
+    g_before: number[]; g_after: number[];
+    b_before: number[]; b_after: number[];
+  };
+}
+
+export interface PerFramePoint {
+  frame: number;
+  t_sec: number;
+  ssim: number;
+  psnr_db: number;
+  sharpness_retention_pct: number;
+  comb_before: number;
+  comb_after: number;
+  block_before: number;
+  block_after: number;
+}
+
+interface Props {
+  sessionId: string;
+  mode: string;
+  loopFps: number;
+  loopFrames: number;
+  alignedOffset: number;
+  videoUrls: { orig: string; proc: string; diff: string };
+  colorTone?: ColorToneStats;
+  perFrame?: PerFramePoint[];
+}
+
+function buildPolyline(vals: number[], w: number, h: number, maxVal: number): string {
+  if (!vals.length) return '';
+  const step = w / Math.max(1, vals.length - 1);
+  return vals
+    .map((v, i) => {
+      const x = (i * step).toFixed(1);
+      const y = (h - (Math.min(v, maxVal) / Math.max(1e-6, maxVal)) * (h - 6) - 3).toFixed(1);
+      return `${x},${y}`;
+    })
+    .join(' ');
+}
+
+function BipolarBar({ label, before, after, delta, scaleMax, unit = '' }: {
+  label: string; before: number; after: number; delta: number; scaleMax: number; unit?: string;
+}) {
+  const pct = Math.min(50, (Math.abs(delta) / Math.max(0.01, scaleMax)) * 50);
+  const pos = delta >= 0;
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+      <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+        <span style={{ color: '#cbd5e1', fontWeight: 600 }}>{label}</span>
+        <span>
+          <span style={{ color: '#94a3b8' }}>{before.toFixed(1)} → {after.toFixed(1)}{unit}</span>{' '}
+          <strong style={{ color: Math.abs(delta) < 0.5 ? '#94a3b8' : pos ? '#38bdf8' : '#f59e0b' }}>
+            ({delta >= 0 ? '+' : ''}{delta.toFixed(2)})
+          </strong>
+        </span>
+      </div>
+      <div style={{ position: 'relative', height: 8, borderRadius: 4, background: '#0b1220', overflow: 'hidden', border: '1px solid rgba(148,163,184,0.16)' }}>
+        <div style={{ position: 'absolute', left: '50%', top: 0, bottom: 0, width: 1, background: 'rgba(148,163,184,0.45)' }} />
+        <div
+          style={{
+            position: 'absolute',
+            top: 0,
+            bottom: 0,
+            left: pos ? '50%' : `${50 - pct}%`,
+            width: `${pct}%`,
+            background: pos ? '#38bdf8' : '#f59e0b',
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+export default function VideoCompareLab({
+  sessionId,
+  mode,
+  loopFps,
+  loopFrames,
+  alignedOffset,
+  videoUrls,
+  colorTone,
+  perFrame,
+}: Props) {
+  const [viewMode, setViewMode] = useState<'side_by_side' | 'slider' | 'diff'>('side_by_side');
+  const [sliderPct, setSliderPct] = useState<number>(50);
+  const [playing, setPlaying] = useState<boolean>(true);
+  const [curTime, setCurTime] = useState<number>(0);
+  const [histChannel, setHistChannel] = useState<'luma' | 'rgb'>('luma');
+
+  const origRef = useRef<HTMLVideoElement | null>(null);
+  const procRef = useRef<HTMLVideoElement | null>(null);
+  const diffRef = useRef<HTMLVideoElement | null>(null);
+
+  // Keep all 3 videos frame-locked to origRef's clock at native FPS
+  useEffect(() => {
+    setPlaying(true);
+    setCurTime(0);
+    const videos = [origRef.current, procRef.current, diffRef.current];
+    videos.forEach((v) => {
+      if (v) {
+        v.currentTime = 0;
+        v.play().catch(() => {});
+      }
+    });
+  }, [sessionId]);
+
+  useEffect(() => {
+    let raf = 0;
+    const syncLoop = () => {
+      const master = origRef.current;
+      if (master) {
+        const t = master.currentTime;
+        setCurTime(t);
+        for (const slave of [procRef.current, diffRef.current]) {
+          if (slave && Math.abs(slave.currentTime - t) > 0.03) {
+            slave.currentTime = t;
+          }
+          if (slave && playing && slave.paused && !master.paused) {
+            slave.play().catch(() => {});
+          }
+        }
+      }
+      raf = requestAnimationFrame(syncLoop);
+    };
+    raf = requestAnimationFrame(syncLoop);
+    return () => cancelAnimationFrame(raf);
+  }, [playing, viewMode, sessionId]);
+
+  const togglePlay = () => {
+    const next = !playing;
+    setPlaying(next);
+    for (const v of [origRef.current, procRef.current, diffRef.current]) {
+      if (!v) continue;
+      if (next) v.play().catch(() => {});
+      else v.pause();
+    }
+  };
+
+  const stepFrame = (deltaFrames: number) => {
+    setPlaying(false);
+    const dt = deltaFrames / Math.max(1, loopFps);
+    const master = origRef.current;
+    if (!master) return;
+    const dur = master.duration || loopFrames / Math.max(1, loopFps);
+    const nextT = (master.currentTime + dt + dur) % dur;
+    for (const v of [origRef.current, procRef.current, diffRef.current]) {
+      if (!v) continue;
+      v.pause();
+      v.currentTime = nextT;
+    }
+    setCurTime(nextT);
+  };
+
+  const curFrameIdx = Math.min(loopFrames - 1, Math.max(0, Math.round(curTime * loopFps)));
+
+  // Histogram SVG max scale
+  const histMax = colorTone
+    ? Math.max(
+        0.02,
+        ...(histChannel === 'luma'
+          ? [...colorTone.histograms.luma_before, ...colorTone.histograms.luma_after]
+          : [
+              ...colorTone.histograms.r_before,
+              ...colorTone.histograms.r_after,
+              ...colorTone.histograms.g_before,
+              ...colorTone.histograms.g_after,
+              ...colorTone.histograms.b_before,
+              ...colorTone.histograms.b_after,
+            ])
+      )
+    : 0.1;
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {/* Looped Native-FPS Synchronized A/B + Heatmap Video Player */}
+      <div className="card" style={{ padding: 14 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button className={`btn ${viewMode === 'side_by_side' ? 'btn-primary' : ''}`} onClick={() => setViewMode('side_by_side')}>
+              <Columns2 size={13} /> Live A/B + Live Heatmap
+            </button>
+            <button className={`btn ${viewMode === 'slider' ? 'btn-primary' : ''}`} onClick={() => setViewMode('slider')}>
+              <Layers size={13} /> Full-Width A/B Slider
+            </button>
+            <button className={`btn ${viewMode === 'diff' ? 'btn-primary' : ''}`} onClick={() => setViewMode('diff')}>
+              <Activity size={13} /> Full-Width 6× Heatmap
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button className="btn" onClick={() => stepFrame(-1)} title="Step -1 frame">
+              <SkipBack size={13} /> -1f
+            </button>
+            <button className="btn btn-primary" onClick={togglePlay}>
+              {playing ? <Pause size={13} /> : <Play size={13} />}
+              {playing ? 'Pause' : 'Play Loop'}
+            </button>
+            <button className="btn" onClick={() => stepFrame(1)} title="Step +1 frame">
+              +1f <SkipForward size={13} />
+            </button>
+            <span className="mono" style={{ fontSize: 11.5, color: '#7dd3fc', marginLeft: 6 }}>
+              Frame {curFrameIdx + 1}/{loopFrames} @ {loopFps.toFixed(2)} fps · aligned (shift {alignedOffset >= 0 ? '+' : ''}{alignedOffset}f)
+            </span>
+          </div>
+        </div>
+
+        {/* Slider control */}
+        {viewMode !== 'diff' && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, gap: 12 }}>
+            <span className="mono" style={{ fontSize: 11.5, color: '#94a3b8' }}>
+              Left: <strong style={{ color: '#e2e8f0' }}>Original</strong> · Right: <strong style={{ color: '#38bdf8' }}>{mode}</strong> ({sliderPct}%)
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={sliderPct}
+              onChange={(e) => setSliderPct(Number(e.target.value))}
+              style={{ width: 260 }}
+            />
+          </div>
+        )}
+
+        {/* Synchronized Video Containers */}
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: viewMode === 'side_by_side' ? '1.35fr 1fr' : '1fr',
+            gap: 12,
+            alignItems: 'start',
+          }}
+        >
+          {/* A/B Looped Video with Live Split Slider */}
+          <div
+            style={{
+              display: viewMode === 'diff' ? 'none' : 'block',
+              position: 'relative',
+              width: '100%',
+              aspectRatio: '16 / 9',
+              overflow: 'hidden',
+              borderRadius: 8,
+              background: '#020617',
+              border: '1px solid rgba(148,163,184,0.22)',
+            }}
+          >
+            <video
+              ref={procRef}
+              src={videoUrls.proc}
+              muted
+              loop
+              playsInline
+              style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
+            />
+            <div style={{ position: 'absolute', inset: 0, clipPath: `inset(0 ${100 - sliderPct}% 0 0)` }}>
+              <video
+                ref={origRef}
+                src={videoUrls.orig}
+                muted
+                loop
+                playsInline
+                style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+              />
+            </div>
+            <div
+              style={{
+                position: 'absolute',
+                top: 0,
+                bottom: 0,
+                left: `${sliderPct}%`,
+                width: 2,
+                background: '#38bdf8',
+                boxShadow: '0 0 8px #38bdf8',
+                pointerEvents: 'none',
+              }}
+            />
+            <div className="mono" style={{ position: 'absolute', top: 8, left: 10, fontSize: 10.5, padding: '2px 7px', borderRadius: 4, background: 'rgba(2,6,23,0.78)', color: '#e2e8f0' }}>
+              ORIGINAL
+            </div>
+            <div className="mono" style={{ position: 'absolute', top: 8, right: 10, fontSize: 10.5, padding: '2px 7px', borderRadius: 4, background: 'rgba(2,6,23,0.78)', color: '#38bdf8' }}>
+              PROCESSED
+            </div>
+          </div>
+
+          {/* Live 6x Pixel Difference Heatmap Video (always mounted so ref stays synced) */}
+          <div
+            style={{
+              display: viewMode === 'slider' ? 'none' : 'block',
+              position: 'relative',
+              width: '100%',
+              aspectRatio: '16 / 9',
+              overflow: 'hidden',
+              borderRadius: 8,
+              background: '#020617',
+              border: '1px solid rgba(245,158,11,0.35)',
+            }}
+          >
+            <video
+              ref={diffRef}
+              src={videoUrls.diff}
+              muted
+              loop
+              playsInline
+              style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+            />
+            <div className="mono" style={{ position: 'absolute', top: 8, left: 10, fontSize: 10.5, padding: '2px 7px', borderRadius: 4, background: 'rgba(2,6,23,0.82)', color: '#fbbf24' }}>
+              LIVE 6× PIXEL DIFF HEATMAP (|Proc − Orig| × 6)
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Graphical Color / Tone / Histogram + Per-Frame Perceptual Quality Charts */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
+        {/* Left: Color, Brightness, Contrast & Histogram Graph */}
+        {colorTone && (
+          <div className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ fontWeight: 700, fontSize: 13 }}>
+                Tone, Contrast &amp; Color Balance Telemetry
+              </div>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  className={`btn ${histChannel === 'luma' ? 'btn-primary' : ''}`}
+                  style={{ padding: '3px 8px', fontSize: 11 }}
+                  onClick={() => setHistChannel('luma')}
+                >
+                  Luma (Y)
+                </button>
+                <button
+                  className={`btn ${histChannel === 'rgb' ? 'btn-primary' : ''}`}
+                  style={{ padding: '3px 8px', fontSize: 11 }}
+                  onClick={() => setHistChannel('rgb')}
+                >
+                  RGB Channels
+                </button>
+              </div>
+            </div>
+
+            {/* 64-Bin Overlaid Histogram SVG (Dashed = Original, Solid = Processed) */}
+            <div style={{ background: '#070b14', borderRadius: 8, padding: 8, border: '1px solid rgba(148,163,184,0.14)' }}>
+              <svg viewBox="0 0 380 110" style={{ width: '100%', height: 110, display: 'block' }}>
+                {histChannel === 'luma' ? (
+                  <>
+                    <polyline
+                      fill="none"
+                      stroke="#94a3b8"
+                      strokeWidth="1.5"
+                      strokeDasharray="4,3"
+                      points={buildPolyline(colorTone.histograms.luma_before, 380, 110, histMax)}
+                    />
+                    <polyline
+                      fill="none"
+                      stroke="#38bdf8"
+                      strokeWidth="2"
+                      points={buildPolyline(colorTone.histograms.luma_after, 380, 110, histMax)}
+                    />
+                  </>
+                ) : (
+                  <>
+                    <polyline fill="none" stroke="rgba(248,113,113,0.45)" strokeWidth="1.2" strokeDasharray="3,3" points={buildPolyline(colorTone.histograms.r_before, 380, 110, histMax)} />
+                    <polyline fill="none" stroke="#f87171" strokeWidth="1.8" points={buildPolyline(colorTone.histograms.r_after, 380, 110, histMax)} />
+                    <polyline fill="none" stroke="rgba(52,211,153,0.45)" strokeWidth="1.2" strokeDasharray="3,3" points={buildPolyline(colorTone.histograms.g_before, 380, 110, histMax)} />
+                    <polyline fill="none" stroke="#34d399" strokeWidth="1.8" points={buildPolyline(colorTone.histograms.g_after, 380, 110, histMax)} />
+                    <polyline fill="none" stroke="rgba(96,165,250,0.45)" strokeWidth="1.2" strokeDasharray="3,3" points={buildPolyline(colorTone.histograms.b_before, 380, 110, histMax)} />
+                    <polyline fill="none" stroke="#60a5fa" strokeWidth="1.8" points={buildPolyline(colorTone.histograms.b_after, 380, 110, histMax)} />
+                  </>
+                )}
+              </svg>
+              <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: '#64748b', marginTop: 2 }}>
+                <span>0 (Black)</span>
+                <span>Dashed: Original · Solid: Processed</span>
+                <span>255 (Peak White)</span>
+              </div>
+            </div>
+
+            {/* Graphical Bipolar Delta Bars */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <BipolarBar label="Brightness (Mean Y)" before={colorTone.brightness.before} after={colorTone.brightness.after} delta={colorTone.brightness.delta} scaleMax={20} />
+              <BipolarBar label="Contrast (Luma Std)" before={colorTone.contrast.before} after={colorTone.contrast.after} delta={colorTone.contrast.delta} scaleMax={15} />
+              <BipolarBar label="Saturation (HSV S)" before={colorTone.saturation.before} after={colorTone.saturation.after} delta={colorTone.saturation.delta} scaleMax={20} />
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8, marginTop: 2 }}>
+                <BipolarBar label="Red Δ" before={colorTone.color_balance.r_before} after={colorTone.color_balance.r_after} delta={colorTone.color_balance.r_delta} scaleMax={15} />
+                <BipolarBar label="Green Δ" before={colorTone.color_balance.g_before} after={colorTone.color_balance.g_after} delta={colorTone.color_balance.g_delta} scaleMax={15} />
+                <BipolarBar label="Blue Δ" before={colorTone.color_balance.b_before} after={colorTone.color_balance.b_after} delta={colorTone.color_balance.b_delta} scaleMax={15} />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Right: Per-Frame Perceptual Quality Timeline (SSIM + Sharpness Retention across the loop) */}
+        {perFrame && perFrame.length > 1 && (
+          <div className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>
+              Per-Frame Perceptual Preservation Across Loop ({perFrame.length} sampled points)
+            </div>
+            <div style={{ background: '#070b14', borderRadius: 8, padding: 10, border: '1px solid rgba(148,163,184,0.14)' }}>
+              <svg viewBox="0 0 380 140" style={{ width: '100%', height: 140, display: 'block' }}>
+                {/* 94% Sharpness Retention anti-softening threshold line */}
+                <line x1="0" y1={140 - 0.94 * 130 - 5} x2="380" y2={140 - 0.94 * 130 - 5} stroke="rgba(245,158,11,0.45)" strokeDasharray="4,4" />
+                {/* SSIM curve (0..1 -> 0..100%) */}
+                <polyline
+                  fill="none"
+                  stroke="#38bdf8"
+                  strokeWidth="2"
+                  points={buildPolyline(perFrame.map((p) => p.ssim * 100.0), 380, 140, 105)}
+                />
+                {/* Sharpness Retention % curve */}
+                <polyline
+                  fill="none"
+                  stroke="#34d399"
+                  strokeWidth="2"
+                  points={buildPolyline(perFrame.map((p) => Math.min(105, p.sharpness_retention_pct)), 380, 140, 105)}
+                />
+                {/* Live playhead cursor synced to looping video */}
+                <line
+                  x1={(curFrameIdx / Math.max(1, loopFrames - 1)) * 380}
+                  y1="0"
+                  x2={(curFrameIdx / Math.max(1, loopFrames - 1)) * 380}
+                  y2="140"
+                  stroke="#f8fafc"
+                  strokeWidth="1.5"
+                />
+              </svg>
+              <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: '#94a3b8', marginTop: 4 }}>
+                <span style={{ color: '#38bdf8' }}>■ SSIM (×100%)</span>
+                <span style={{ color: '#34d399' }}>■ Sharpness Retention %</span>
+                <span style={{ color: '#f59e0b' }}>--- 94% Anti-Softening Gate</span>
+              </div>
+            </div>
+            <div style={{ fontSize: 12, color: '#94a3b8', lineHeight: 1.5 }}>
+              Both <strong>Original</strong>, <strong>Processed</strong>, and the <strong>6× Difference Heatmap</strong> videos are encoded from exact 0-frame-aligned pairs at native{' '}
+              <span className="mono" style={{ color: '#e2e8f0' }}>{loopFps.toFixed(2)} fps</span>. The white vertical playhead tracks the currently displayed frame in real time.
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
