@@ -130,18 +130,20 @@ RemasterResult remaster_tiered_segments(
         ? in_vst->avg_frame_rate
         : AVRational{30000, 1001};
 
-    // 2. Create CUDA hardware device context on compute_gpu (shared primary ctx or UVA fallback)
+    // 2. Bind FFmpeg NVDEC/NVENC to the exact CUDA Runtime primary context (AV_CUDA_USE_CURRENT_CONTEXT = 1<<1)
+    // so NVDEC, our custom CUDA repair kernel, and NVENC share the SAME context & stream with 0 race conditions!
     AVBufferRef* hw_dev_ctx = nullptr;
-    AVDictionary* hw_opts = nullptr;
-    av_dict_set(&hw_opts, "primary_ctx", "1", 0);
     std::string dev_str = std::to_string(opts.compute_gpu);
-    if (av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), hw_opts, 0) < 0) {
+    {
+        CudaNv12RepairEngine ctx_init(opts.compute_gpu);
+        (void)ctx_init;
+    }
+    constexpr int kAvCudaUseCurrentContext = (1 << 1);
+    if (av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), nullptr, kAvCudaUseCurrentContext) < 0) {
         if (av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), nullptr, 0) < 0) {
-            av_dict_free(&hw_opts);
             throw std::runtime_error("Failed to create CUDA hardware device context for GPU remaster");
         }
     }
-    av_dict_free(&hw_opts);
 
     // 3. Open NVDEC hardware video decoder
     const AVCodec* vdec_codec = avcodec_find_decoder(in_vst->codecpar->codec_id);

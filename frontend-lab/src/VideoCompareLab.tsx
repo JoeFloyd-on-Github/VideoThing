@@ -36,7 +36,7 @@ interface Props {
   loopFps: number;
   loopFrames: number;
   alignedOffset: number;
-  videoUrls: { orig: string; proc: string; diff: string };
+  videoUrls: { orig: string; proc: string; diff: string; edges?: string };
   colorTone?: ColorToneStats;
   perFrame?: PerFramePoint[];
 }
@@ -96,7 +96,7 @@ export default function VideoCompareLab({
   colorTone,
   perFrame,
 }: Props) {
-  const [viewMode, setViewMode] = useState<'side_by_side' | 'slider' | 'diff'>('side_by_side');
+  const [viewMode, setViewMode] = useState<'side_by_side' | 'edges' | 'slider' | 'diff'>('side_by_side');
   const [sliderPct, setSliderPct] = useState<number>(50);
   const [playing, setPlaying] = useState<boolean>(true);
   const [curTime, setCurTime] = useState<number>(0);
@@ -105,12 +105,13 @@ export default function VideoCompareLab({
   const origRef = useRef<HTMLVideoElement | null>(null);
   const procRef = useRef<HTMLVideoElement | null>(null);
   const diffRef = useRef<HTMLVideoElement | null>(null);
+  const edgesRef = useRef<HTMLVideoElement | null>(null);
 
-  // Keep all 3 videos frame-locked to origRef's clock at native FPS
+  // Keep all 4 videos frame-locked to origRef's clock at native FPS
   useEffect(() => {
     setPlaying(true);
     setCurTime(0);
-    const videos = [origRef.current, procRef.current, diffRef.current];
+    const videos = [origRef.current, procRef.current, diffRef.current, edgesRef.current];
     videos.forEach((v) => {
       if (v) {
         v.currentTime = 0;
@@ -126,7 +127,7 @@ export default function VideoCompareLab({
       if (master) {
         const t = master.currentTime;
         setCurTime(t);
-        for (const slave of [procRef.current, diffRef.current]) {
+        for (const slave of [procRef.current, diffRef.current, edgesRef.current]) {
           if (slave && Math.abs(slave.currentTime - t) > 0.03) {
             slave.currentTime = t;
           }
@@ -144,7 +145,7 @@ export default function VideoCompareLab({
   const togglePlay = () => {
     const next = !playing;
     setPlaying(next);
-    for (const v of [origRef.current, procRef.current, diffRef.current]) {
+    for (const v of [origRef.current, procRef.current, diffRef.current, edgesRef.current]) {
       if (!v) continue;
       if (next) v.play().catch(() => {});
       else v.pause();
@@ -158,7 +159,7 @@ export default function VideoCompareLab({
     if (!master) return;
     const dur = master.duration || loopFrames / Math.max(1, loopFps);
     const nextT = (master.currentTime + dt + dur) % dur;
-    for (const v of [origRef.current, procRef.current, diffRef.current]) {
+    for (const v of [origRef.current, procRef.current, diffRef.current, edgesRef.current]) {
       if (!v) continue;
       v.pause();
       v.currentTime = nextT;
@@ -192,13 +193,18 @@ export default function VideoCompareLab({
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 10, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button className={`btn ${viewMode === 'side_by_side' ? 'btn-primary' : ''}`} onClick={() => setViewMode('side_by_side')}>
-              <Columns2 size={13} /> Live A/B + Live Heatmap
+              <Columns2 size={13} /> Live A/B + Heatmap
             </button>
+            {videoUrls.edges && (
+              <button className={`btn ${viewMode === 'edges' ? 'btn-primary' : ''}`} onClick={() => setViewMode('edges')}>
+                <Activity size={13} /> Live Interlace Bad-Edge View
+              </button>
+            )}
             <button className={`btn ${viewMode === 'slider' ? 'btn-primary' : ''}`} onClick={() => setViewMode('slider')}>
-              <Layers size={13} /> Full-Width A/B Slider
+              <Layers size={13} /> Full A/B Slider
             </button>
             <button className={`btn ${viewMode === 'diff' ? 'btn-primary' : ''}`} onClick={() => setViewMode('diff')}>
-              <Activity size={13} /> Full-Width 6× Heatmap
+              <Activity size={13} /> Full 6× Heatmap
             </button>
           </div>
 
@@ -220,7 +226,7 @@ export default function VideoCompareLab({
         </div>
 
         {/* Slider control */}
-        {viewMode !== 'diff' && (
+        {(viewMode === 'side_by_side' || viewMode === 'slider') && (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, gap: 12 }}>
             <span className="mono" style={{ fontSize: 11.5, color: '#94a3b8' }}>
               Left: <strong style={{ color: '#e2e8f0' }}>Original</strong> · Right: <strong style={{ color: '#38bdf8' }}>{mode}</strong> ({sliderPct}%)
@@ -248,7 +254,7 @@ export default function VideoCompareLab({
           {/* A/B Looped Video with Live Split Slider */}
           <div
             style={{
-              display: viewMode === 'diff' ? 'none' : 'block',
+              display: viewMode === 'diff' || viewMode === 'edges' ? 'none' : 'block',
               position: 'relative',
               width: '100%',
               aspectRatio: '16 / 9',
@@ -299,7 +305,7 @@ export default function VideoCompareLab({
           {/* Live 6x Pixel Difference Heatmap Video (always mounted so ref stays synced) */}
           <div
             style={{
-              display: viewMode === 'slider' ? 'none' : 'block',
+              display: viewMode === 'slider' || viewMode === 'edges' ? 'none' : 'block',
               position: 'relative',
               width: '100%',
               aspectRatio: '16 / 9',
@@ -321,6 +327,34 @@ export default function VideoCompareLab({
               LIVE 6× PIXEL DIFF HEATMAP (|Proc − Orig| × 6)
             </div>
           </div>
+
+          {/* Live Interlace Bad-Edge Detector Video (Cyan = Good Edges, Red/Magenta = Bad Combed Edges) */}
+          {videoUrls.edges && (
+            <div
+              style={{
+                display: viewMode === 'edges' ? 'block' : 'none',
+                position: 'relative',
+                width: '100%',
+                aspectRatio: '16 / 9',
+                overflow: 'hidden',
+                borderRadius: 8,
+                background: '#020617',
+                border: '1px solid rgba(244,63,94,0.45)',
+              }}
+            >
+              <video
+                ref={edgesRef}
+                src={videoUrls.edges}
+                muted
+                loop
+                playsInline
+                style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+              />
+              <div className="mono" style={{ position: 'absolute', top: 8, left: 10, fontSize: 10.5, padding: '2px 8px', borderRadius: 4, background: 'rgba(2,6,23,0.84)', color: '#e2e8f0' }}>
+                LEFT: ORIGINAL EDGES · RIGHT: PROCESSED EDGES · <span style={{ color: '#38bdf8' }}>CYAN = Clean</span> · <span style={{ color: '#fb7185' }}>RED = Bad Interlaced Comb Edges</span>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

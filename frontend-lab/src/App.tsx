@@ -104,6 +104,9 @@ interface EvalResult {
     comb_before: number;
     comb_after: number;
     comb_reduction_pct: number;
+    bad_edge_before_pct?: number;
+    bad_edge_after_pct?: number;
+    bad_edge_reduction_pct?: number;
     block_before: number;
     block_after: number;
     block_reduction_pct: number;
@@ -683,14 +686,12 @@ export default function App() {
                     </div>
 
                     <div className="card" style={{ padding: 12 }}>
-                      <div style={{ fontSize: 11, color: '#94a3b8' }}>Combing Energy</div>
+                      <div style={{ fontSize: 11, color: '#94a3b8' }}>Bad Interlace Edges (%)</div>
                       <div className="mono" style={{ fontSize: 15, fontWeight: 700, marginTop: 4 }}>
-                        {evalRes.metrics.comb_before.toFixed(4)} → {evalRes.metrics.comb_after.toFixed(4)}
+                        {(evalRes.metrics.bad_edge_before_pct ?? 0).toFixed(2)}% → {(evalRes.metrics.bad_edge_after_pct ?? 0).toFixed(2)}%
                       </div>
-                      <div className="mono" style={{ fontSize: 11, color: '#38bdf8' }}>
-                        {evalRes.metrics.comb_reduction_pct >= 0
-                          ? `-${evalRes.metrics.comb_reduction_pct}%`
-                          : `+${Math.abs(evalRes.metrics.comb_reduction_pct)}% (worse)`}
+                      <div className="mono" style={{ fontSize: 11, color: '#fb7185' }}>
+                        Comb {evalRes.metrics.comb_before.toFixed(3)} → {evalRes.metrics.comb_after.toFixed(3)}
                       </div>
                     </div>
 

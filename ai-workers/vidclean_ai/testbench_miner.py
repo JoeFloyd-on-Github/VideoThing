@@ -159,6 +159,53 @@ def _comb_metric(gray_f: np.ndarray) -> float:
     return round(mean_v / (mean_h + 12.0), 5)
 
 
+def _analyze_interlace_edges(gray_f: np.ndarray) -> tuple[float, np.ndarray]:
+    """
+    Edge-detection based interlacing artifact analyzer:
+      - Detects strong edges via Sobel magnitude (|Gx| + |Gy| > 35)
+      - Detects sawtooth/bad interlaced edges via 5-row alternating scanline parity (+ - + -)
+        with horizontal band continuity (>=2 of 5 horizontal neighbors).
+    Returns:
+      - bad_edge_pct: % of strong edge pixels exhibiting sawtooth interlaced bad edges
+      - vis_bgr: dimmed grayscale frame with Cyan = clean edges, Bright Red/Magenta = bad interlaced edges
+    """
+    h, w = gray_f.shape
+    vis = np.stack([np.clip(gray_f * 0.35, 0, 255).astype(np.uint8)] * 3, axis=2)
+    if h < 6 or w < 6:
+        return 0.0, vis
+
+    gx = np.abs(cv2.Sobel(gray_f, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(gray_f, cv2.CV_32F, 0, 1, ksize=3))
+    strong_edge = (gx + gy) > 42.0
+
+    # 5-row alternating scanline parity check on interior rows [2..h-3]
+    d0 = gray_f[1:-3, :] - gray_f[:-4, :]
+    d1 = gray_f[2:-2, :] - gray_f[1:-3, :]
+    d2 = gray_f[3:-1, :] - gray_f[2:-2, :]
+    d3 = gray_f[4:, :] - gray_f[3:-1, :]
+
+    alt = (d1 * d2 < 0.0) & (((d0 * d1 < 0.0) & (np.abs(d0) > 8.0)) | ((d2 * d3 < 0.0) & (np.abs(d3) > 8.0)))
+    amp = np.minimum(np.abs(d1), np.abs(d2))
+    raw_comb = (alt & (amp > 14.0)).astype(np.float32)
+
+    # Require horizontal band support (>=3 of 5 horizontal pixels) so isolated 2D noise isn't flagged
+    h_sum = cv2.boxFilter(raw_comb, -1, (5, 1), normalize=False, borderType=cv2.BORDER_REPLICATE)
+    bad_comb = np.zeros((h, w), dtype=bool)
+    bad_comb[2:-2, :] = (raw_comb > 0.5) & (h_sum >= 3.0)
+
+    good_edge = strong_edge & (~bad_comb)
+    bad_edge = bad_comb
+
+    total_edges = int(np.sum(strong_edge | bad_edge))
+    bad_cnt = int(np.sum(bad_edge))
+    bad_edge_pct = round(100.0 * bad_cnt / max(1, total_edges), 3)
+
+    # Colorize: Cyan (B=248, G=189, R=56) for clean edges, Bright Red/Magenta (B=102, G=34, R=255) for bad comb edges
+    vis[good_edge] = (248, 189, 56)
+    vis[bad_edge] = (102, 34, 255)
+    return bad_edge_pct, vis
+
+
 def _block_metric(gray_f: np.ndarray) -> float:
     # 8x8 block boundary step vs interior step ratio (1.0 = zero blockiness)
     h, w = gray_f.shape
@@ -242,11 +289,11 @@ def compute_perceptual_metrics(orig_bgr: np.ndarray, proc_bgr: np.ndarray) -> di
     }
 
 
-def _probe_stream_info(video_path: str) -> tuple[float, float]:
+def _probe_stream_info(video_path: str) -> tuple[float, float, int, int]:
     out = subprocess.check_output(
         [
             "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "format=duration:stream=r_frame_rate,avg_frame_rate",
+            "-show_entries", "format=duration:stream=width,height,r_frame_rate,avg_frame_rate",
             "-of", "json", video_path,
         ],
         text=True,
@@ -254,8 +301,11 @@ def _probe_stream_info(video_path: str) -> tuple[float, float]:
     d = json.loads(out)
     dur = float((d.get("format") or {}).get("duration") or 0.0)
     fps = 29.97
+    w, h = 1280, 720
     streams = d.get("streams") or []
     if streams:
+        w = int(streams[0].get("width") or 1280)
+        h = int(streams[0].get("height") or 720)
         fr = str(streams[0].get("avg_frame_rate") or streams[0].get("r_frame_rate") or "30000/1001")
         if "/" in fr:
             n, den = fr.split("/", 1)
@@ -264,11 +314,11 @@ def _probe_stream_info(video_path: str) -> tuple[float, float]:
         elif float(fr) > 0:
             fps = float(fr)
     fps = max(12.0, min(60.0, fps))
-    return dur, fps
+    return dur, fps, w, h
 
 
 def _probe_duration(video_path: str) -> float:
-    dur, _ = _probe_stream_info(video_path)
+    dur, _, _, _ = _probe_stream_info(video_path)
     return dur
 
 
@@ -276,7 +326,7 @@ _EVAL_SESSIONS_DIR = Path(tempfile.gettempdir()) / "vidclean_eval_sessions"
 
 
 def get_eval_session_video(session_id: str, which: str) -> Path | None:
-    if which not in ("orig", "proc", "diff"):
+    if which not in ("orig", "proc", "diff", "edges"):
         return None
     if not re.fullmatch(r"[a-f0-9]{12,32}", session_id):
         return None
@@ -470,8 +520,12 @@ def evaluate_video_with_params(
     from .gpu_store import GpuVideoStore
 
     t0 = time.perf_counter()
-    dur, native_fps = _probe_stream_info(video_path)
-    win_dur = max(1.5, min(float(clip_duration_sec), 4.0))
+    dur, native_fps, src_w, src_h = _probe_stream_info(video_path)
+    # Preserve native vertical scanlines (zero vertical scaling!) so 1-px interlacing comb teeth
+    # are never blended away before Bad-Edge detection or A/B inspection!
+    eval_w = min(src_w, 1920)
+    eval_h = min(src_h, 1080)
+    win_dur = max(1.5, min(float(clip_duration_sec), 3.0))
     s0 = max(0.0, min(sample_sec, max(0.0, dur - win_dur - 0.5)))
     s1 = min(dur, s0 + win_dur)
     mid_offset = 0.5 * (s1 - s0)
@@ -482,10 +536,10 @@ def evaluate_video_with_params(
 
     info = store.ingest_file(video_path)
     src_handle = int(info["handle"])
-    # Decode slightly wider original window (+/-0.6s) at native FPS so alignment always finds exact 0-frame match
+    # Decode slightly wider original window (+/-0.6s) at native FPS & native height
     o_start = max(0.0, s0 - 0.6)
     o_dur = min(dur - o_start, (s1 - s0) + 1.2)
-    orig_seq = store.extract_video_bgr24(src_handle, o_start, o_dur, native_fps, 960, 540, compute_gpu=int(gpu_id))
+    orig_seq = store.extract_video_bgr24(src_handle, o_start, o_dur, native_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
     if orig_seq is None or len(orig_seq) == 0:
         raise RuntimeError(f"Failed to decode original video sequence at {s0:.2f}s")
 
@@ -510,7 +564,7 @@ def evaluate_video_with_params(
         out_handle = int(rem["output_handle"])
         test_fps = round(float(rem.get("fps", 0.0)), 1)
         try:
-            proc_seq = store.extract_video_bgr24(out_handle, 0.0, s1 - s0, native_fps, 960, 540, compute_gpu=int(gpu_id))
+            proc_seq = store.extract_video_bgr24(out_handle, 0.0, s1 - s0, native_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
         finally:
             store.release_handle(out_handle)
         if proc_seq is None or len(proc_seq) == 0:
@@ -525,8 +579,9 @@ def evaluate_video_with_params(
     aligned_o = aligned_o[:n_frames]
     aligned_p = aligned_p[:n_frames]
 
-    # Build 6x amplified pixel-difference heatmap frames in lockstep with orig & proc
+    # Build 6x amplified pixel-difference heatmap + Interlace Bad-Edge overlay frames in lockstep
     diff_frames: list[np.ndarray] = []
+    edge_frames: list[np.ndarray] = []
     per_frame: list[dict[str, Any]] = []
     stride_metrics = max(1, n_frames // 30)  # up to 30 detailed metric points across the loop
     for i in range(n_frames):
@@ -535,9 +590,17 @@ def evaluate_video_with_params(
         diff_gray = np.clip(np.mean(diff, axis=2) * 6.0, 0, 255).astype(np.uint8)
         diff_frames.append(cv2.applyColorMap(diff_gray, cv2.COLORMAP_INFERNO))
 
+        g_o = cv2.cvtColor(ob, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        g_p = cv2.cvtColor(pb, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        be_o, vis_o = _analyze_interlace_edges(g_o)
+        be_p, vis_p = _analyze_interlace_edges(g_p)
+        # Split edge visualization: Left = Original Bad Edges, Right = Processed Bad Edges
+        mid_x = vis_o.shape[1] // 2
+        edge_split = np.concatenate([vis_o[:, :mid_x], vis_p[:, mid_x:]], axis=1)
+        cv2.line(edge_split, (mid_x, 0), (mid_x, edge_split.shape[0] - 1), (248, 189, 56), 2)
+        edge_frames.append(edge_split)
+
         if i % stride_metrics == 0 or i == n_frames - 1:
-            g_o = cv2.cvtColor(ob, cv2.COLOR_BGR2GRAY).astype(np.float32)
-            g_p = cv2.cvtColor(pb, cv2.COLOR_BGR2GRAY).astype(np.float32)
             sb = _sharpness_metric(g_o)
             sa = _sharpness_metric(g_p)
             mse_i = float(np.mean(diff ** 2))
@@ -549,6 +612,8 @@ def evaluate_video_with_params(
                 "sharpness_retention_pct": round(100.0 * sa / max(1e-3, sb), 2),
                 "comb_before": _comb_metric(g_o),
                 "comb_after": _comb_metric(g_p),
+                "bad_edge_before_pct": be_o,
+                "bad_edge_after_pct": be_p,
                 "block_before": _block_metric(g_o),
                 "block_after": _block_metric(g_p),
             })
@@ -564,13 +629,19 @@ def evaluate_video_with_params(
         metrics["comb_before"] = round(sum(x["comb_before"] for x in per_frame) / len(per_frame), 5)
         metrics["comb_after"] = round(sum(x["comb_after"] for x in per_frame) / len(per_frame), 5)
         metrics["comb_reduction_pct"] = round(100.0 * (metrics["comb_before"] - metrics["comb_after"]) / max(1e-5, metrics["comb_before"]), 2)
+        metrics["bad_edge_before_pct"] = round(sum(x["bad_edge_before_pct"] for x in per_frame) / len(per_frame), 3)
+        metrics["bad_edge_after_pct"] = round(sum(x["bad_edge_after_pct"] for x in per_frame) / len(per_frame), 3)
+        metrics["bad_edge_reduction_pct"] = round(
+            100.0 * (metrics["bad_edge_before_pct"] - metrics["bad_edge_after_pct"]) / max(0.001, metrics["bad_edge_before_pct"]),
+            2,
+        ) if metrics["bad_edge_before_pct"] > 0.001 else 0.0
         metrics["block_before"] = round(sum(x["block_before"] for x in per_frame) / len(per_frame), 5)
         metrics["block_after"] = round(sum(x["block_after"] for x in per_frame) / len(per_frame), 5)
         metrics["block_reduction_pct"] = round(100.0 * (metrics["block_before"] - metrics["block_after"]) / max(1e-5, metrics["block_before"]), 2)
 
     color_tone = _compute_color_tone_stats(aligned_o[mid_i], aligned_p[mid_i])
 
-    # Encode 3 frame-exact synchronized MP4 loops for native-FPS browser playback
+    # Encode 4 frame-exact synchronized MP4 loops for native-FPS browser playback
     _cleanup_old_eval_sessions(keep=8)
     session_id = uuid.uuid4().hex[:16]
     sess_dir = _EVAL_SESSIONS_DIR / session_id
@@ -578,6 +649,7 @@ def evaluate_video_with_params(
     _encode_bgr_loop_mp4(aligned_o, native_fps, sess_dir / "orig.mp4")
     _encode_bgr_loop_mp4(aligned_p, native_fps, sess_dir / "proc.mp4")
     _encode_bgr_loop_mp4(diff_frames, native_fps, sess_dir / "diff.mp4")
+    _encode_bgr_loop_mp4(edge_frames, native_fps, sess_dir / "edges.mp4")
 
     bkey = _baseline_key(video_path, s0 + mid_offset)
     existing_base = next((b for b in load_baselines() if b.get("baseline_id") == bkey), None)
@@ -606,6 +678,7 @@ def evaluate_video_with_params(
             "orig": f"/api/lab/eval-session/{session_id}/orig.mp4",
             "proc": f"/api/lab/eval-session/{session_id}/proc.mp4",
             "diff": f"/api/lab/eval-session/{session_id}/diff.mp4",
+            "edges": f"/api/lab/eval-session/{session_id}/edges.mp4",
         },
         "params": {
             "enable_decomb": enable_decomb,

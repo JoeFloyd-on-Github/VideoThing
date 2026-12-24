@@ -8,12 +8,39 @@ namespace vidclean {
 
 namespace {
 
-// Custom Pascal sm_61 FP32 NV12 Artifact-Repair Kernel:
+// Helper: measure alternating vertical comb amplitude at (x, y) across 5 scanlines [y-2..y+2].
+// Returns > 0 ONLY when strict multi-row alternating field-parity combing (+ - + -) is present.
+__device__ __forceinline__ float comb_tooth_amp(
+    const uint8_t* __restrict__ img, int stride, int x, int y
+) {
+    float ym2 = (float)img[(y - 2) * stride + x];
+    float ym1 = (float)img[(y - 1) * stride + x];
+    float y0  = (float)img[y * stride + x];
+    float yp1 = (float)img[(y + 1) * stride + x];
+    float yp2 = (float)img[(y + 2) * stride + x];
+
+    float d0 = ym1 - ym2;
+    float d1 = y0  - ym1;
+    float d2 = yp1 - y0;
+    float d3 = yp2 - yp1;
+
+    // Gate 1: Strict alternating sign across center (d1 * d2 < 0) AND continuation on >=1 side
+    if (d1 * d2 >= 0.0f) return 0.0f;
+    bool cont_up   = (d0 * d1 < 0.0f) && (fabsf(d0) > 8.0f);
+    bool cont_down = (d2 * d3 < 0.0f) && (fabsf(d3) > 8.0f);
+    if (!cont_up && !cont_down) return 0.0f;
+
+    return fminf(fabsf(d1), fabsf(d2));
+}
+
+// Custom Pascal sm_61 FP32 NV12 Artifact-Repair Kernel (v2 — Progressive-Safe, Field-Agnostic):
 // Runs directly on NVDEC -> NVENC GPU VRAM surfaces (zero host pixel copies!).
-//   1) Motion-Adaptive Edge-Directed Decombing (ELA): detects true vertical interlacing comb teeth
-//      using local vertical contrast + temporal motion vs `prev_y`. Static combed pixels blend with
-//      `prev_y` (preserving full vertical resolution); moving combed pixels use 3-direction ELA
-//      interpolation; clean progressive pixels pass through 100% untouched (preserving film grain!).
+//   1) Field-Agnostic 4-Gate Decombing (5-row alternating parity + horizontal band continuity +
+//      temporal motion gate + 5-angle ELA):
+//      - Repairs BOTH native interlaced combing AND baked-in bad-deinterlacing on progressive-flagged
+//        sources without needing to know which scanline belongs to which field.
+//      - True progressive frames (including static fine horizontal detail like blinds/text/hair)
+//        fail the alternating-parity / motion gates and pass through 100% BIT-EXACT!
 //   2) Adaptive 8x8 MPEG/H.264 Block-Boundary Deblocking: smooths true macroblock seam steps
 //      without blurring real object edges.
 __global__ void remaster_nv12_y_kernel(
@@ -32,49 +59,62 @@ __global__ void remaster_nv12_y_kernel(
     float c = (float)cur_y[y * cur_stride + x];
     float val = c;
 
-    // --- 1. Motion-Adaptive Edge-Directed Decombing (interior rows) ---
-    if (enable_decomb && y >= 1 && y < h - 1 && x >= 1 && x < w - 1) {
-        float t0 = (float)cur_y[(y - 1) * cur_stride + x];
-        float b0 = (float)cur_y[(y + 1) * cur_stride + x];
-        float v_avg = 0.5f * (t0 + b0);
-        float v_diff = fabsf(t0 - b0);
-        // Classic vertical comb energy: pixel sticks out sharply from both its vertical neighbors
-        float comb = fabsf(c - v_avg) - 0.5f * v_diff;
+    // --- 1. Field-Agnostic Progressive-Safe Multi-Row + Motion-Gated Decombing ---
+    if (enable_decomb && y >= 2 && y < h - 2 && x >= 2 && x < w - 2) {
+        float amp = comb_tooth_amp(cur_y, cur_stride, x, y);
+        // Gate 2: Strong alternating oscillation amplitude (>14 luma levels)
+        if (amp > 14.0f) {
+            // Gate 3: Horizontal comb-band support (>=2 of 4 horizontal neighbors also combed)
+            int h_sup = 0;
+            if (comb_tooth_amp(cur_y, cur_stride, x - 2, y) > 10.0f) h_sup++;
+            if (comb_tooth_amp(cur_y, cur_stride, x - 1, y) > 10.0f) h_sup++;
+            if (comb_tooth_amp(cur_y, cur_stride, x + 1, y) > 10.0f) h_sup++;
+            if (comb_tooth_amp(cur_y, cur_stride, x + 2, y) > 10.0f) h_sup++;
 
-        if (comb > 7.5f) {
-            // Check 3-direction Edge-Directed Line Averaging (ELA) for smooth diagonal reconstruction
-            float tl = (float)cur_y[(y - 1) * cur_stride + (x - 1)];
-            float tr = (float)cur_y[(y - 1) * cur_stride + (x + 1)];
-            float bl = (float)cur_y[(y + 1) * cur_stride + (x - 1)];
-            float br = (float)cur_y[(y + 1) * cur_stride + (x + 1)];
-
-            float d_vert = v_diff;
-            float d_diag1 = fabsf(tl - br);
-            float d_diag2 = fabsf(tr - bl);
-
-            float ela = v_avg;
-            if (d_diag1 + 4.0f < d_vert && d_diag1 <= d_diag2) {
-                ela = 0.5f * (tl + br);
-            } else if (d_diag2 + 4.0f < d_vert && d_diag2 < d_diag1) {
-                ela = 0.5f * (tr + bl);
-            }
-
-            // Smooth blend weight proportional to comb strength (avoids hard binary switching artifacts)
-            float alpha = fminf(1.0f, (comb - 7.5f) / 14.0f);
-
-            if (has_prev) {
-                float p = (float)prev_y[y * prev_stride + x];
-                float motion = fabsf(c - p);
-                if (motion < 10.0f) {
-                    // Static/low-motion region: temporal stabilization preserves fine vertical detail
-                    float temp_blend = 0.5f * (c + p);
-                    val = c + alpha * (0.65f * temp_blend + 0.35f * ela - c);
-                } else {
-                    // Moving region: pure ELA spatial reconstruction eliminates comb teeth cleanly
-                    val = c + alpha * (ela - c);
+            if (h_sup >= 2) {
+                // Gate 4: Temporal motion corroboration across BOTH vertical field parities (y-1, y, y+1)
+                // Static progressive detail (blinds/text) has motion=0 on all rows -> 100% bit-exact!
+                // Moving combed edges (leading or trailing) have motion>10 on at least one parity row!
+                float motion = 25.0f;
+                if (has_prev) {
+                    float m0 = fabsf(c - (float)prev_y[y * prev_stride + x]);
+                    float mu = fabsf((float)cur_y[(y - 1) * cur_stride + x] - (float)prev_y[(y - 1) * prev_stride + x]);
+                    float md = fabsf((float)cur_y[(y + 1) * cur_stride + x] - (float)prev_y[(y + 1) * prev_stride + x]);
+                    motion = fmaxf(m0, fmaxf(mu, md));
                 }
-            } else {
-                val = c + alpha * (ela - c);
+
+                if (motion > 10.0f) {
+                    // 5-angle Edge-Directed Line Averaging (dx in {-2, -1, 0, +1, +2})
+                    float t0 = (float)cur_y[(y - 1) * cur_stride + x];
+                    float b0 = (float)cur_y[(y + 1) * cur_stride + x];
+                    float best_diff = fabsf(t0 - b0);
+                    float ela = 0.5f * (t0 + b0);
+
+                    const int dxs[4] = {-1, 1, -2, 2};
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        int dx = dxs[k];
+                        float ta = (float)cur_y[(y - 1) * cur_stride + (x + dx)];
+                        float ba = (float)cur_y[(y + 1) * cur_stride + (x - dx)];
+                        // Slight penalty on wider angles so vertical is preferred on flat areas
+                        float diff_a = fabsf(ta - ba) + (k >= 2 ? 6.0f : 3.0f);
+                        if (diff_a < best_diff) {
+                            best_diff = diff_a;
+                            ela = 0.5f * (ta + ba);
+                        }
+                    }
+
+                    // Field-agnostic Nyquist-nulling directional filter: 0.25*ta + 0.50*c + 0.25*ba.
+                    // Unlike pure 0.5*(ta+ba) (which phase-inverts [A,B,A,B] -> [B,A,B,A] when field
+                    // parity is unknown), 0.5*c + 0.5*ela has an exact zero at Nyquist comb frequency!
+                    float decomb_val = 0.5f * c + 0.5f * ela;
+
+                    // Smooth weight gated by both comb amplitude & motion strength
+                    float w_comb = fminf(1.0f, (amp - 14.0f) / 16.0f);
+                    float w_mot  = has_prev ? fminf(1.0f, (motion - 10.0f) / 10.0f) : 1.0f;
+                    float alpha  = w_comb * w_mot;
+                    val = c + alpha * (decomb_val - c);
+                }
             }
         }
     }
@@ -120,7 +160,11 @@ __global__ void remaster_nv12_y_kernel(
 
 } // namespace
 
-CudaNv12RepairEngine::CudaNv12RepairEngine(int device_id) : device_id_(device_id) {}
+CudaNv12RepairEngine::CudaNv12RepairEngine(int device_id) : device_id_(device_id) {
+    // Ensure CUDA Runtime primary context is initialized & current on device_id_
+    cudaSetDevice(device_id_);
+    cudaFree(0);
+}
 
 CudaNv12RepairEngine::~CudaNv12RepairEngine() {
     if (d_prev_y_) {
