@@ -1698,9 +1698,14 @@ def run_group_pipeline(
                 if gpu_store.flush_handle_to_file(vram_out_handle, str(tmp_dest), audio_offset_ms=applied_shift):
                     colocated_info = finalize_colocated_output(base_src_path, tmp_dest)
                     final_output_path = Path(colocated_info["final_output_path"])
+                    verified_ads = (
+                        versions[0].get("commercials")
+                        or (versions[0].get("analysis") or {}).get("commercials")
+                        or []
+                    )
                     cs_p = export_cutsheet(
                         colocated_info["preserved_original_path"],
-                        commercials=versions[0]["analysis"].get("commercials", []),
+                        commercials=verified_ads,
                         duration_sec=float(versions[0]["analysis"]["stream"]["duration_sec"]),
                         processing_method=str(assembly_report.get("mode", "nvdec_cuda_repair_nvenc_vram")),
                         lipsync_report=lipsync_report,
@@ -1710,7 +1715,7 @@ def run_group_pipeline(
                         from .regression_capture import capture_verified_regression_fixture
                         capture_verified_regression_fixture(
                             source_path=colocated_info["preserved_original_path"],
-                            commercials=versions[0]["analysis"].get("commercials", []),
+                            commercials=verified_ads,
                             duration_sec=float(versions[0]["analysis"]["stream"]["duration_sec"]),
                             work_dir=work_dir,
                             verified_by="manual_review_master",

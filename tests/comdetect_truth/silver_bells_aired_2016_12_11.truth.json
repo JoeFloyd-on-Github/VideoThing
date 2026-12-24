@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "slug": "silver_bells_aired_2016_12_11",
+  "source_name": "Silver Bells [aired 2016-12-11]_processed_orig.mp4",
+  "duration_sec": 7201.895,
+  "verified_by": "human_review",
+  "verified_at_unix": 1798107097,
+  "notes": "2h broadcast with 9.6s dropped AC3 audio packets (verified PTS-aligned audio padding: 0.203s 16-edge MAE).",
+  "features_file": "silver_bells_aired_2016_12_11.features.json.gz",
+  "expected_break_count": 8,
+  "breaks": [
+    {
+      "break": 1,
+      "start_sec": 912.712,
+      "end_sec": 1154.303,
+      "duration_sec": 241.591
+    },
+    {
+      "break": 2,
+      "start_sec": 1623.472,
+      "end_sec": 1895.627,
+      "duration_sec": 272.155
+    },
+    {
+      "break": 3,
+      "start_sec": 2317.515,
+      "end_sec": 2593.608,
+      "duration_sec": 276.093
+    },
+    {
+      "break": 4,
+      "start_sec": 2986.066,
+      "end_sec": 3257.621,
+      "duration_sec": 271.555
+    },
+    {
+      "break": 5,
+      "start_sec": 4062.42,
+      "end_sec": 4347.79,
+      "duration_sec": 285.37
+    },
+    {
+      "break": 6,
+      "start_sec": 4824.22,
+      "end_sec": 5101.09,
+      "duration_sec": 276.87
+    },
+    {
+      "break": 7,
+      "start_sec": 5530.82,
+      "end_sec": 5807.56,
+      "duration_sec": 276.74
+    },
+    {
+      "break": 8,
+      "start_sec": 6495.82,
+      "end_sec": 6766.32,
+      "duration_sec": 270.5
+    }
+  ]
+}

@@ -1430,7 +1430,25 @@ CommDetectResult run_comdetect_on_format(
                     if (max_out > (int)swr_tmp.size()) swr_tmp.resize((size_t)max_out + 1024);
                     uint8_t* out_ptr = reinterpret_cast<uint8_t*>(swr_tmp.data());
                     int n_out = swr_convert(swr, &out_ptr, max_out, (const uint8_t**)fr->extended_data, fr->nb_samples);
-                    if (n_out > 0) pcm_4khz.insert(pcm_4khz.end(), swr_tmp.begin(), swr_tmp.begin() + n_out);
+                    if (n_out > 0) {
+                        // Lock pcm_4khz strictly to audio stream PTS so dropped/corrupt broadcast AC3
+                        // blocks never cause audio_bins to drift early relative to video PTS!
+                        int64_t a_bts = (fr->best_effort_timestamp != AV_NOPTS_VALUE) ? fr->best_effort_timestamp : fr->pts;
+                        if (a_bts != AV_NOPTS_VALUE && ast_idx >= 0) {
+                            double a_t = (double)a_bts * av_q2d(fmt->streams[ast_idx]->time_base);
+                            if (a_t >= 0.0 && a_t <= duration_sec + 30.0) {
+                                int64_t expected_idx = (int64_t)std::llround(a_t * 4000.0);
+                                int64_t cur_sz = (int64_t)pcm_4khz.size();
+                                if (expected_idx > cur_sz + 200) {
+                                    int64_t pad = std::min<int64_t>(expected_idx - cur_sz, 4000LL * 600LL);
+                                    pcm_4khz.resize((size_t)(cur_sz + pad), 0.0f);
+                                } else if (expected_idx + n_out < cur_sz - 200) {
+                                    continue;
+                                }
+                            }
+                        }
+                        pcm_4khz.insert(pcm_4khz.end(), swr_tmp.begin(), swr_tmp.begin() + n_out);
+                    }
                 }
             }
         }
