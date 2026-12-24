@@ -409,24 +409,26 @@ RemasterResult remaster_tiered_segments(
             av_packet_unref(pkt);
         }
 
-        // Flush final lookahead-buffered frame at end of segment
+        // Flush all lookahead-buffered frames at end of segment
         if (plugin_runner.needs_lookahead()) {
-            av_frame_unref(out_fr);
-            if (av_hwframe_get_buffer(enc_frames_ref, out_fr, 0) == 0) {
+            while (true) {
+                av_frame_unref(out_fr);
+                if (av_hwframe_get_buffer(enc_frames_ref, out_fr, 0) != 0) break;
                 double flush_pts = seg_e;
                 if (plugin_runner.flush_one_nv12_vram(
                         out_fr->data[0], out_fr->linesize[0],
                         out_fr->data[1], out_fr->linesize[1],
-                        &flush_pts) > 0) {
-                    double out_t = timeline_offset + (flush_pts - seg_s);
-                    int64_t pts90k = (int64_t)std::llround(out_t * 90000.0);
-                    if (pts90k <= last_v_pts) pts90k = last_v_pts + 1;
-                    last_v_pts = pts90k;
-                    out_fr->pts = pts90k;
-                    if (avcodec_send_frame(venc, out_fr) == 0) {
-                        drain_encoder(venc, ofmt, out_vst, enc_pkt);
-                        frames_encoded++;
-                    }
+                        &flush_pts) <= 0) {
+                    break;
+                }
+                double out_t = timeline_offset + (flush_pts - seg_s);
+                int64_t pts90k = (int64_t)std::llround(out_t * 90000.0);
+                if (pts90k <= last_v_pts) pts90k = last_v_pts + 1;
+                last_v_pts = pts90k;
+                out_fr->pts = pts90k;
+                if (avcodec_send_frame(venc, out_fr) == 0) {
+                    drain_encoder(venc, ofmt, out_vst, enc_pkt);
+                    frames_encoded++;
                 }
             }
         }

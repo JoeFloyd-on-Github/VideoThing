@@ -398,6 +398,9 @@ PluginChainRunner::PluginChainRunner(int device_id, const std::vector<PluginChai
         ActiveStep as;
         as.plugin = lp;
         as.instance = inst;
+        if (lp->info.lookback_frames > max_lookback_) {
+            max_lookback_ = lp->info.lookback_frames;
+        }
         if (lp->info.lookahead_frames > max_lookahead_) {
             max_lookahead_ = lp->info.lookahead_frames;
         }
@@ -419,10 +422,11 @@ PluginChainRunner::~PluginChainRunner() {
 void PluginChainRunner::reset_temporal() {
     has_prev_ = false;
     prev_frame_idx_ = -1;
-    ring_count_ = 0;
-    for (int i = 0; i < 3; ++i) {
-        ring_[i].valid = false;
-        ring_[i].frame_index = -1;
+    ring_queue_.clear();
+    ring_center_pos_ = 0;
+    for (auto& sl : ring_pool_) {
+        sl.valid = false;
+        sl.frame_index = -1;
     }
     for (auto& st : active_steps_) {
         if (st.plugin && st.instance) {
@@ -439,12 +443,14 @@ void PluginChainRunner::free_vram_buffers() {
     if (d_ping_uv_) { cudaFree(d_ping_uv_); d_ping_uv_ = nullptr; }
     if (d_prev_y_)  { cudaFree(d_prev_y_);  d_prev_y_ = nullptr; }
     if (d_prev_uv_) { cudaFree(d_prev_uv_); d_prev_uv_ = nullptr; }
-    for (int i = 0; i < 3; ++i) {
-        if (ring_[i].d_y)  { cudaFree(ring_[i].d_y);  ring_[i].d_y = nullptr; }
-        if (ring_[i].d_uv) { cudaFree(ring_[i].d_uv); ring_[i].d_uv = nullptr; }
-        ring_[i].valid = false;
+    for (auto& sl : ring_pool_) {
+        if (sl.d_y)  { cudaFree(sl.d_y);  sl.d_y = nullptr; }
+        if (sl.d_uv) { cudaFree(sl.d_uv); sl.d_uv = nullptr; }
+        sl.valid = false;
     }
-    ring_count_ = 0;
+    ring_pool_.clear();
+    ring_queue_.clear();
+    ring_center_pos_ = 0;
     buf_w_ = 0;
     buf_h_ = 0;
     has_prev_ = false;
@@ -452,7 +458,10 @@ void PluginChainRunner::free_vram_buffers() {
 }
 
 bool PluginChainRunner::ensure_vram_buffers(int width, int height) {
-    if (buf_w_ == width && buf_h_ == height && d_prev_y_ && d_ping_y_ && ring_[0].d_y) return true;
+    int needed_slots = std::max(3, max_lookback_ + max_lookahead_ + 2);
+    if (buf_w_ == width && buf_h_ == height && d_prev_y_ && d_ping_y_ && (int)ring_pool_.size() >= needed_slots) {
+        return true;
+    }
     free_vram_buffers();
     size_t y_bytes = static_cast<size_t>(width) * static_cast<size_t>(height);
     size_t uv_bytes = static_cast<size_t>(width) * static_cast<size_t>(height / 2);
@@ -463,18 +472,20 @@ bool PluginChainRunner::ensure_vram_buffers(int width, int height) {
         free_vram_buffers();
         return false;
     }
-    for (int i = 0; i < 3; ++i) {
-        if (cudaMalloc(&ring_[i].d_y, y_bytes) != cudaSuccess ||
-            cudaMalloc(&ring_[i].d_uv, uv_bytes) != cudaSuccess) {
+    ring_pool_.resize(needed_slots);
+    for (int i = 0; i < needed_slots; ++i) {
+        if (cudaMalloc(&ring_pool_[i].d_y, y_bytes) != cudaSuccess ||
+            cudaMalloc(&ring_pool_[i].d_uv, uv_bytes) != cudaSuccess) {
             free_vram_buffers();
             return false;
         }
-        ring_[i].valid = false;
+        ring_pool_[i].valid = false;
     }
     buf_w_ = width;
     buf_h_ = height;
     has_prev_ = false;
-    ring_count_ = 0;
+    ring_queue_.clear();
+    ring_center_pos_ = 0;
     return true;
 }
 
@@ -574,27 +585,34 @@ int PluginChainRunner::push_and_process_nv12_vram(
         return -1;
     }
 
-    // Shift ring pointers (O(1) pointer swap, zero extra copies!):
-    // ring_[0] = prev, ring_[1] = cur, ring_[2] = next
-    if (ring_count_ == 0) {
-        // First frame -> store into ring_[1] (cur) and wait for next frame
-        cudaMemcpy2DAsync(ring_[1].d_y, width, src_y, src_y_stride, width, height, cudaMemcpyDeviceToDevice, 0);
-        if (src_uv) cudaMemcpy2DAsync(ring_[1].d_uv, width, src_uv, src_uv_stride, width, height / 2, cudaMemcpyDeviceToDevice, 0);
-        ring_[1].pts_sec = pts_sec;
-        ring_[1].frame_index = frame_index;
-        ring_[1].valid = true;
-        ring_count_ = 1;
+    // Acquire a free VRAM slot from ring_pool_ (not currently referenced in ring_queue_)
+    int free_slot = -1;
+    for (int s = 0; s < (int)ring_pool_.size(); ++s) {
+        if (std::find(ring_queue_.begin(), ring_queue_.end(), s) == ring_queue_.end()) {
+            free_slot = s;
+            break;
+        }
+    }
+    if (free_slot < 0) {
+        if (prev_dev != device_id_) cudaSetDevice(prev_dev);
+        return -1;
+    }
+
+    auto& sl = ring_pool_[free_slot];
+    cudaMemcpy2DAsync(sl.d_y, width, src_y, src_y_stride, width, height, cudaMemcpyDeviceToDevice, 0);
+    if (src_uv) cudaMemcpy2DAsync(sl.d_uv, width, src_uv, src_uv_stride, width, height / 2, cudaMemcpyDeviceToDevice, 0);
+    sl.pts_sec = pts_sec;
+    sl.frame_index = frame_index;
+    sl.valid = true;
+    ring_queue_.push_back(free_slot);
+
+    // Wait until we have `max_lookahead_` frames buffered AFTER `ring_center_pos_`
+    int frames_after = (int)ring_queue_.size() - 1 - ring_center_pos_;
+    if (frames_after < max_lookahead_) {
         cudaStreamSynchronize(0);
         if (prev_dev != device_id_) cudaSetDevice(prev_dev);
         return 0;
     }
-
-    // Store newly arrived frame into ring_[2] (next)
-    cudaMemcpy2DAsync(ring_[2].d_y, width, src_y, src_y_stride, width, height, cudaMemcpyDeviceToDevice, 0);
-    if (src_uv) cudaMemcpy2DAsync(ring_[2].d_uv, width, src_uv, src_uv_stride, width, height / 2, cudaMemcpyDeviceToDevice, 0);
-    ring_[2].pts_sec = pts_sec;
-    ring_[2].frame_index = frame_index;
-    ring_[2].valid = true;
 
     auto make_view = [&](const VramSlot& s) {
         VcGpuFrameView v{};
@@ -609,32 +627,21 @@ int PluginChainRunner::push_and_process_nv12_vram(
         return v;
     };
 
-    VcGpuFrameView win[3];
-    int win_len = 0;
-    int center_idx = 0;
-    if (ring_[0].valid) {
-        win[0] = make_view(ring_[0]);
-        win[1] = make_view(ring_[1]);
-        win[2] = make_view(ring_[2]);
-        win_len = 3;
-        center_idx = 1;
-    } else {
-        win[0] = make_view(ring_[1]);
-        win[1] = make_view(ring_[2]);
-        win_len = 2;
-        center_idx = 0;
+    std::vector<VcGpuFrameView> win;
+    win.reserve(ring_queue_.size());
+    for (int idx : ring_queue_) win.push_back(make_view(ring_pool_[idx]));
+    int center_idx = ring_center_pos_;
+
+    bool ok = run_window_vram(win.data(), (int)win.size(), center_idx, dst_y, dst_y_stride, dst_uv, dst_uv_stride);
+    if (out_pts_sec) *out_pts_sec = ring_pool_[ring_queue_[center_idx]].pts_sec;
+
+    // Advance center pointer; evict oldest lookback frames beyond `max_lookback_`
+    ring_center_pos_++;
+    while (ring_center_pos_ > max_lookback_ && !ring_queue_.empty()) {
+        ring_pool_[ring_queue_.front()].valid = false;
+        ring_queue_.erase(ring_queue_.begin());
+        ring_center_pos_--;
     }
-
-    bool ok = run_window_vram(win, win_len, center_idx, dst_y, dst_y_stride, dst_uv, dst_uv_stride);
-    if (out_pts_sec) *out_pts_sec = ring_[1].pts_sec;
-
-    // Rotate ring pointers: old prev -> free slot (new next), cur -> prev, next -> cur
-    VramSlot old_prev = ring_[0];
-    ring_[0] = ring_[1];
-    ring_[1] = ring_[2];
-    ring_[2] = old_prev;
-    ring_[2].valid = false;
-    ring_count_ = 2;
 
     cudaStreamSynchronize(0);
     if (prev_dev != device_id_) cudaSetDevice(prev_dev);
@@ -646,7 +653,7 @@ int PluginChainRunner::flush_one_nv12_vram(
     uint8_t* dst_uv, int dst_uv_stride,
     double* out_pts_sec
 ) {
-    if (!needs_lookahead() || ring_count_ == 0 || !ring_[1].valid) return 0;
+    if (!needs_lookahead() || ring_center_pos_ >= (int)ring_queue_.size()) return 0;
 
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
@@ -665,24 +672,20 @@ int PluginChainRunner::flush_one_nv12_vram(
         return v;
     };
 
-    VcGpuFrameView win[2];
-    int win_len = 0;
-    int center_idx = 0;
-    if (ring_[0].valid) {
-        win[0] = make_view(ring_[0]);
-        win[1] = make_view(ring_[1]);
-        win_len = 2;
-        center_idx = 1;
-    } else {
-        win[0] = make_view(ring_[1]);
-        win_len = 1;
-        center_idx = 0;
-    }
+    std::vector<VcGpuFrameView> win;
+    win.reserve(ring_queue_.size());
+    for (int idx : ring_queue_) win.push_back(make_view(ring_pool_[idx]));
+    int center_idx = ring_center_pos_;
 
-    bool ok = run_window_vram(win, win_len, center_idx, dst_y, dst_y_stride, dst_uv, dst_uv_stride);
-    if (out_pts_sec) *out_pts_sec = ring_[1].pts_sec;
-    ring_[1].valid = false;
-    ring_count_ = 0;
+    bool ok = run_window_vram(win.data(), (int)win.size(), center_idx, dst_y, dst_y_stride, dst_uv, dst_uv_stride);
+    if (out_pts_sec) *out_pts_sec = ring_pool_[ring_queue_[center_idx]].pts_sec;
+
+    ring_center_pos_++;
+    while (ring_center_pos_ > max_lookback_ && !ring_queue_.empty()) {
+        ring_pool_[ring_queue_.front()].valid = false;
+        ring_queue_.erase(ring_queue_.begin());
+        ring_center_pos_--;
+    }
 
     cudaStreamSynchronize(0);
     if (prev_dev != device_id_) cudaSetDevice(prev_dev);

@@ -84,6 +84,7 @@ if(VIDCLEAN_ENABLE_CUDA)
     add_vidclean_cuda_plugin(vc_deinterlace_v1 plugins/deinterlace_v1.cu)
     add_vidclean_cuda_plugin(vc_deinterlace_v2 plugins/deinterlace_v2.cu)
     add_vidclean_cuda_plugin(vc_deinterlace_v3 plugins/deinterlace_v3.cu)
+    add_vidclean_cuda_plugin(vc_deinterlace_v4 plugins/deinterlace_v4.cu)
     add_vidclean_cuda_plugin(vc_deblock_v1 plugins/deblock_v1.cu)
 endif()
 

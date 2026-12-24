@@ -158,17 +158,19 @@ private:
 
     int device_id_ = 0;
     bool ok_ = false;
+    int max_lookback_ = 0;
     int max_lookahead_ = 0;
     std::string error_;
     std::vector<ActiveStep> active_steps_;
 
-    // GPU VRAM scratch buffers: ping-pong for multi-plugin chains + 3-slot [prev, cur, next] window
+    // GPU VRAM scratch buffers: ping-pong for multi-plugin chains + arbitrary [-lookback .. +lookahead] VRAM window
     uint8_t* d_ping_y_ = nullptr;
     uint8_t* d_ping_uv_ = nullptr;
     uint8_t* d_prev_y_ = nullptr;
     uint8_t* d_prev_uv_ = nullptr;
-    VramSlot ring_[3];
-    int ring_count_ = 0; // 0, 1 (only cur), 2 (cur+next or prev+cur), 3 (prev+cur+next)
+    std::vector<VramSlot> ring_pool_;   // Pre-allocated VRAM slots (size = max_lookback_ + max_lookahead_ + 2)
+    std::vector<int> ring_queue_;       // Ordered indices into ring_pool_ of buffered frames
+    int ring_center_pos_ = 0;           // Index inside ring_queue_ of the next center frame to process
     int buf_w_ = 0;
     int buf_h_ = 0;
     bool has_prev_ = false;
