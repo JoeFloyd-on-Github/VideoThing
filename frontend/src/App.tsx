@@ -871,28 +871,34 @@ export default function App() {
                     ['output', '3. Remaster & Output', Cpu],
                     ['lipsync', '4. Lip-Sync Report', AudioWaveform],
                   ] as const
-                ).map(([id, label, Icon]) => (
-                  <button
-                    key={id}
-                    onClick={() => setTab(id)}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 7,
-                      padding: '8px 14px',
-                      borderRadius: 8,
-                      cursor: 'pointer',
-                      fontWeight: 600,
-                      fontSize: 13,
-                      background: tab === id ? 'rgba(56,189,248,0.18)' : 'rgba(15,23,42,0.65)',
-                      border: tab === id ? '1px solid #38bdf8' : '1px solid rgba(148,163,184,0.15)',
-                      color: tab === id ? '#f8fafc' : '#94a3b8',
-                    }}
-                  >
-                    <Icon size={14} />
-                    {label}
-                  </button>
-                ))}
+                ).map(([id, label, Icon]) => {
+                  const lockedByScan = isScanning && id !== 'commercials';
+                  return (
+                    <button
+                      key={id}
+                      disabled={lockedByScan}
+                      title={lockedByScan ? 'Available after GPU scan & commercial detection completes' : undefined}
+                      onClick={() => !lockedByScan && setTab(id)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 7,
+                        padding: '8px 14px',
+                        borderRadius: 8,
+                        cursor: lockedByScan ? 'not-allowed' : 'pointer',
+                        opacity: lockedByScan ? 0.45 : 1,
+                        fontWeight: 600,
+                        fontSize: 13,
+                        background: tab === id ? 'rgba(56,189,248,0.18)' : 'rgba(15,23,42,0.65)',
+                        border: tab === id ? '1px solid #38bdf8' : '1px solid rgba(148,163,184,0.15)',
+                        color: tab === id ? '#f8fafc' : '#94a3b8',
+                      }}
+                    >
+                      <Icon size={14} />
+                      {label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -1669,6 +1675,9 @@ export default function App() {
         open={addOpen}
         onClose={() => setAddOpen(false)}
         onCreated={(gid) => {
+          setTab('commercials');
+          setSelectedBreakIdx(0);
+          setBusyMsg(null);
           fetchGroups();
           if (gid) setSelectedId(gid);
         }}
