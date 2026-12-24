@@ -178,15 +178,21 @@ def _analyze_interlace_edges(gray_f: np.ndarray) -> tuple[float, np.ndarray]:
     gy = np.abs(cv2.Sobel(gray_f, cv2.CV_32F, 0, 1, ksize=3))
     strong_edge = (gx + gy) > 42.0
 
-    # 5-row alternating scanline parity check on interior rows [2..h-3]
-    d0 = gray_f[1:-3, :] - gray_f[:-4, :]
-    d1 = gray_f[2:-2, :] - gray_f[1:-3, :]
-    d2 = gray_f[3:-1, :] - gray_f[2:-2, :]
-    d3 = gray_f[4:, :] - gray_f[3:-1, :]
+    # 5-row alternating scanline parity + same-field continuity check on interior rows [2..h-3]
+    ym2 = gray_f[:-4, :]
+    ym1 = gray_f[1:-3, :]
+    y0 = gray_f[2:-2, :]
+    yp1 = gray_f[3:-1, :]
+    yp2 = gray_f[4:, :]
+    d0 = ym1 - ym2
+    d1 = y0 - ym1
+    d2 = yp1 - y0
+    d3 = yp2 - yp1
 
     alt = (d1 * d2 < 0.0) & (((d0 * d1 < 0.0) & (np.abs(d0) > 8.0)) | ((d2 * d3 < 0.0) & (np.abs(d3) > 8.0)))
-    amp = np.minimum(np.abs(d1), np.abs(d2))
-    raw_comb = (alt & (amp > 14.0)).astype(np.float32)
+    cross = np.abs(y0 - 0.5 * (ym1 + yp1))
+    same_f = 0.5 * (np.abs(y0 - ym2) + np.abs(y0 - yp2))
+    raw_comb = (alt & (cross > 15.0) & (cross > same_f * 1.8 + 8.0)).astype(np.float32)
 
     # Require horizontal band support (>=3 of 5 horizontal pixels) so isolated 2D noise isn't flagged
     h_sum = cv2.boxFilter(raw_comb, -1, (5, 1), normalize=False, borderType=cv2.BORDER_REPLICATE)
@@ -221,8 +227,29 @@ def _block_metric(gray_f: np.ndarray) -> float:
 
 
 def _sharpness_metric(gray_f: np.ndarray) -> float:
-    lap = cv2.Laplacian(gray_f, cv2.CV_32F, ksize=3)
-    return round(float(np.var(lap)), 3)
+    """
+    Comb-immune perceptual sharpness metric:
+    Measures horizontal edge gradient |Gx| + non-combed vertical edge gradient |Gy|
+    (excluding alternating interlace comb teeth so removing combing is not falsely penalized
+    as softening, while any real spatial blur immediately drops the score).
+    """
+    gx = np.abs(cv2.Sobel(gray_f, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(gray_f, cv2.CV_32F, 0, 1, ksize=3))
+    if gray_f.shape[0] >= 6:
+        y0 = gray_f[2:-2, :]
+        ym1, yp1 = gray_f[1:-3, :], gray_f[3:-1, :]
+        ym2, yp2 = gray_f[:-4, :], gray_f[4:, :]
+        alt = ((y0 - ym1) * (yp1 - y0)) < 0.0
+        cross = np.abs(y0 - 0.5 * (ym1 + yp1))
+        same_f = 0.5 * (np.abs(y0 - ym2) + np.abs(y0 - yp2))
+        is_comb = np.zeros_like(gray_f, dtype=bool)
+        is_comb[2:-2, :] = alt & (cross > 14.0) & (cross > same_f * 1.6 + 6.0)
+        gy_clean = gy[~is_comb]
+        v_score = float(np.mean(gy_clean)) if gy_clean.size > 0 else float(np.mean(gy))
+    else:
+        v_score = float(np.mean(gy))
+    h_score = float(np.mean(gx))
+    return round((h_score + v_score) * 100.0, 3)
 
 
 def _ssim_metric(g1: np.ndarray, g2: np.ndarray) -> float:

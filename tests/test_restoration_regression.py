@@ -91,11 +91,12 @@ def test_plugin_discovery_and_compatibility():
     assert "deinterlace@2.0.0" in keys, f"Missing deinterlace@2.0.0 plugin: {keys}"
     assert "deinterlace@3.0.0" in keys, f"Missing deinterlace@3.0.0 plugin: {keys}"
     assert "deinterlace@4.0.0" in keys, f"Missing deinterlace@4.0.0 plugin: {keys}"
+    assert "deinterlace@5.0.0" in keys, f"Missing deinterlace@5.0.0 plugin: {keys}"
     assert "deblock@1.0.0" in keys, f"Missing deblock@1.0.0 plugin: {keys}"
 
     # All built-in plugins should self-calibrate without mandatory user params
     for p in plugins:
-        if p["key"] in ("deinterlace@1.0.0", "deinterlace@2.0.0", "deinterlace@3.0.0", "deinterlace@4.0.0", "deblock@1.0.0"):
+        if p["key"] in ("deinterlace@1.0.0", "deinterlace@2.0.0", "deinterlace@3.0.0", "deinterlace@4.0.0", "deinterlace@5.0.0", "deblock@1.0.0"):
             assert p["self_calibrating"] is True
 
     # Incompatible: stacking two deinterlacers (exclusive category)
@@ -130,7 +131,7 @@ def test_deinterlace_zero_harm_on_progressive():
     with tempfile.TemporaryDirectory() as td:
         clip_p = Path(td) / "true_progressive.mp4"
         _write_synthetic_clip(clip_p, baked_combing=False)
-        for ver in ("2.0.0", "3.0.0", "4.0.0"):
+        for ver in ("2.0.0", "3.0.0", "4.0.0", "5.0.0"):
             res = evaluate_video_with_params(
                 video_path=str(clip_p),
                 sample_sec=0.0,
