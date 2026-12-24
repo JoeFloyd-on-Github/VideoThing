@@ -93,10 +93,11 @@ def test_plugin_discovery_and_compatibility():
     assert "deinterlace@4.0.0" in keys, f"Missing deinterlace@4.0.0 plugin: {keys}"
     assert "deinterlace@5.0.0" in keys, f"Missing deinterlace@5.0.0 plugin: {keys}"
     assert "deblock@1.0.0" in keys, f"Missing deblock@1.0.0 plugin: {keys}"
+    assert "color_contrast@1.0.0" in keys, f"Missing color_contrast@1.0.0 plugin: {keys}"
 
     # All built-in plugins should self-calibrate without mandatory user params
     for p in plugins:
-        if p["key"] in ("deinterlace@1.0.0", "deinterlace@2.0.0", "deinterlace@3.0.0", "deinterlace@4.0.0", "deinterlace@5.0.0", "deblock@1.0.0"):
+        if p["key"] in ("deinterlace@1.0.0", "deinterlace@2.0.0", "deinterlace@3.0.0", "deinterlace@4.0.0", "deinterlace@5.0.0", "deblock@1.0.0", "color_contrast@1.0.0"):
             assert p["self_calibrating"] is True
 
     # Incompatible: stacking two deinterlacers (exclusive category)
@@ -114,12 +115,21 @@ def test_plugin_discovery_and_compatibility():
     assert bad_order["valid"] is False and len(bad_order["errors"]) >= 1
     assert [s["id"] for s in bad_order["suggested_order"]] == ["deinterlace", "deblock"]
 
-    # Valid canonical chain: deinterlace@2.0.0 -> deblock@1.0.0
+    # Valid canonical chain: deinterlace@5.0.0 -> deblock@1.0.0 -> color_contrast@1.0.0
     good = store.validate_plugin_chain([
-        {"id": "deinterlace", "version": "2.0.0", "params": {}},
+        {"id": "deinterlace", "version": "5.0.0", "params": {}},
         {"id": "deblock", "version": "1.0.0", "params": {}},
+        {"id": "color_contrast", "version": "1.0.0", "params": {}},
     ])
     assert good["valid"] is True and len(good["errors"]) == 0
+
+    # Incompatible: color_contrast BEFORE deinterlace
+    bad_color_order = store.validate_plugin_chain([
+        {"id": "color_contrast", "version": "1.0.0", "params": {}},
+        {"id": "deinterlace", "version": "5.0.0", "params": {}},
+    ])
+    assert bad_color_order["valid"] is False and len(bad_color_order["errors"]) >= 1
+    assert [s["id"] for s in bad_color_order["suggested_order"]] == ["deinterlace", "color_contrast"]
 
 
 def test_deinterlace_zero_harm_on_progressive():
@@ -176,6 +186,55 @@ def test_deinterlace_repairs_baked_combing():
         assert after_be < before_be * 0.45, (
             f"Field-agnostic decomber failed to clean baked combing: {before_be:.2f}% -> {after_be:.2f}%"
         )
+
+
+def test_color_contrast_restores_washed_out_clip():
+    """
+    Regression Gate: color_contrast@1.0.0 must expand dynamic range & contrast naturally
+    on a washed-out (milky blacks, compressed highlights) clip without clipping, softening,
+    or introducing banding/blocking artifacts.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        clip_p = Path(td) / "washed_out.mp4"
+        w, h, fps, n_frames = 640, 360, 30, 30
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
+            str(clip_p),
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        assert proc.stdin is not None
+        # Smooth horizontal gradient compressed into washed-out [52..182] range + muted colored patch
+        x_grad = np.linspace(52, 182, w, dtype=np.float32)
+        base = np.tile(x_grad, (h, 1))
+        for i in range(n_frames):
+            img = np.stack([base, base, base], axis=2).astype(np.uint8)
+            cx = 160 + i * 6
+            cv2.rectangle(img, (cx, 100), (cx + 120, 240), (135, 115, 105), -1)
+            cv2.circle(img, (440, 180), 50, (90, 120, 145), -1)
+            proc.stdin.write(img.tobytes())
+        proc.stdin.close()
+        proc.wait(timeout=30)
+
+        res = evaluate_video_with_params(
+            video_path=str(clip_p),
+            sample_sec=0.0,
+            clip_duration_sec=1.5,
+            plugin_chain=[{"id": "color_contrast", "version": "1.0.0", "params": {}}],
+            bitrate_kbps=-1,
+            gpu_id=0,
+        )
+        ct = res["color_tone"]
+        m = res["metrics"]
+        assert ct["contrast"]["after"] > ct["contrast"]["before"] * 1.15, (
+            f"color_contrast@1.0.0 did not improve washed-out contrast: {ct['contrast']}"
+        )
+        assert ct["contrast"]["range_after"] > ct["contrast"]["range_before"] + 15.0, (
+            f"color_contrast@1.0.0 did not expand dynamic range: {ct['contrast']}"
+        )
+        assert m["sharpness_retention_pct"] >= 99.0, f"color_contrast softened image: {m['sharpness_retention_pct']}%"
+        assert m["bad_edge_after_pct"] <= 0.1, f"color_contrast introduced bad edges: {m['bad_edge_after_pct']}%"
 
 
 def _load_accepted_baselines() -> list[dict]:
