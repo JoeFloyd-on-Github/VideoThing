@@ -1128,13 +1128,8 @@ def run_group_pipeline(
                     "show_segments": json.loads(ckpt["show_segments_json"]) if ckpt["show_segments_json"] else [],
                     "difficult_judgments": [],
                 }
-                # Re-hydrate version difficult judgments cleanly from commercial detector or DB
-                comm_djs = detect_commercials(analysis, judge=judge)["difficult_judgments"]
-                for dj in comm_djs:
-                    dj["version_id"] = vid
-                    dj["version_label"] = label
-                    dj["thumbnail"] = f"{vid}_{dj['id']}.jpg"
-                    all_difficult.append(dj)
+                # Do NOT re-run detect_commercials() when Stage 2 is already checkpointed!
+                # Saved commercials & resolved decisions are already persisted in SQLite.
                 db.log_cached_skip(
                     group_id, "stage1_scan", vid,
                     f"Resumed {p.name} from SQLite checkpoint (fingerprint={fprint})",

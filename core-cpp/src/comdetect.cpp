@@ -1,4 +1,5 @@
 #include "vidclean/commercial_kernels.hpp"
+#include "vidclean/gpu_remaster.hpp"
 #include "vidclean/tiered_memory.hpp"
 
 extern "C" {
@@ -1380,8 +1381,15 @@ CommDetectResult run_comdetect_on_format(
     auto last_cb_t = std::chrono::steady_clock::now();
     int64_t kf_count = 0;
     int64_t est_total_kf = std::max<int64_t>(1, (int64_t)(duration_sec / 2.5));
+    const uint64_t start_cancel_epoch = gpu_remaster_cancel_epoch();
+    bool cancelled = false;
 
     while (av_read_frame(fmt, pkt) >= 0) {
+        if (gpu_remaster_cancel_epoch() != start_cancel_epoch) {
+            cancelled = true;
+            av_packet_unref(pkt);
+            break;
+        }
         if (pkt->stream_index == vst_idx) {
             if (avcodec_send_packet(vdec, pkt) == 0) {
                 while (avcodec_receive_frame(vdec, fr) == 0) {
@@ -1454,11 +1462,18 @@ CommDetectResult run_comdetect_on_format(
         }
         av_packet_unref(pkt);
     }
-    if (engine.staged_count() > 0) {
+    if (!cancelled && engine.staged_count() > 0) {
         engine.flush_video_batch(video_samples);
     }
     av_frame_free(&fr);
     av_packet_free(&pkt);
+    if (cancelled) {
+        if (swr) swr_free(&swr);
+        if (adec) avcodec_free_context(&adec);
+        avcodec_free_context(&vdec);
+        if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
+        throw std::runtime_error("Cancelled by user");
+    }
 
     std::vector<CommAudioBin> audio_bins;
     if (!pcm_4khz.empty()) {
