@@ -3,9 +3,9 @@ Portable Cutsheet Export/Import & Co-Located Output Placement (M3).
 
 Rules:
 - Local `data/` is strictly a scratchpad + SQLite DB.
-- Final remastered output is placed in the EXACT SAME DIRECTORY as the input file (`<stem><ext>`).
-- Original input file is NEVER deleted — it is preserved with a clear processed postfix:
-    `<dir>/<stem>_processed_orig<ext>`
+- Original input file `<dir>/<stem><ext>` is NEVER modified, renamed, or deleted.
+- Final remastered output is placed in the EXACT SAME DIRECTORY as the input file with a postfix:
+    `<dir>/<stem>_vidclean<ext>`
 - A portable JSON cutsheet `<dir>/<stem>.vidclean.cutsheet.json` is saved alongside the input file
   so commercial removal can be re-edited and redone later without re-scanning.
 """
@@ -21,13 +21,15 @@ from typing import Any
 
 
 ORIG_POSTFIX = "_processed_orig"
+OUTPUT_POSTFIX = "_vidclean"
 CUTSHEET_SUFFIX = ".vidclean.cutsheet.json"
 
 
 def _base_stem(path: Path) -> str:
     stem = path.stem
-    if stem.endswith(ORIG_POSTFIX):
-        return stem[: -len(ORIG_POSTFIX)]
+    for pfx in (ORIG_POSTFIX, OUTPUT_POSTFIX):
+        if stem.endswith(pfx):
+            return stem[: -len(pfx)]
     return stem
 
 
@@ -37,15 +39,13 @@ def cutsheet_path_for(source_path: str | Path) -> Path:
 
 
 def preserved_original_path_for(source_path: str | Path) -> Path:
-    p = Path(source_path)
-    if p.stem.endswith(ORIG_POSTFIX):
-        return p
-    return p.parent / f"{p.stem}{ORIG_POSTFIX}{p.suffix}"
+    # Original file is NEVER renamed or modified!
+    return Path(source_path)
 
 
 def final_output_path_for(source_path: str | Path) -> Path:
     p = Path(source_path)
-    return p.parent / f"{_base_stem(p)}{p.suffix}"
+    return p.parent / f"{_base_stem(p)}{OUTPUT_POSTFIX}{p.suffix}"
 
 
 def export_cutsheet(
@@ -109,18 +109,14 @@ def finalize_colocated_output(
     temp_output_path: str | Path,
 ) -> dict[str, str]:
     """
-    Atomically place `temp_output_path` in the exact same directory as `source_path`:
-      1. Preserve original `<dir>/<stem><ext>` as `<dir>/<stem>_processed_orig<ext>` (never deleted!).
-      2. Move/rename `temp_output_path` to `<dir>/<stem><ext>`.
-    If `source_path` is already `<stem>_processed_orig<ext>` (re-processing from a cutsheet),
-    leave it untouched and overwrite `<dir>/<stem><ext>` cleanly.
+    Atomically place `temp_output_path` alongside `source_path` as `<dir>/<stem>_vidclean<ext>`.
+    The original input file `<dir>/<stem><ext>` is NEVER renamed, modified, or deleted.
     """
     src = Path(source_path)
     tmp_out = Path(temp_output_path)
     if not tmp_out.exists() or tmp_out.stat().st_size <= 0:
         raise RuntimeError(f"Temp remastered output missing or empty: {tmp_out}")
 
-    preserved_orig = preserved_original_path_for(src)
     final_clean = final_output_path_for(src)
 
     # Ensure temp file is on the same filesystem as destination for atomic rename
@@ -132,14 +128,9 @@ def finalize_colocated_output(
             shutil.copy2(str(tmp_out), str(staged_tmp))
             tmp_out.unlink(missing_ok=True)
 
-    # Preserve original input with `_processed_orig` postfix (if not already postfixed)
-    if src.resolve() != preserved_orig.resolve() and src.exists():
-        if not preserved_orig.exists():
-            os.replace(str(src), str(preserved_orig))
-
-    # Atomically move clean remastered output into final location
+    # Atomically move clean remastered output into `<dir>/<stem>_vidclean<ext>` (original untouched!)
     os.replace(str(staged_tmp), str(final_clean))
     return {
         "final_output_path": str(final_clean),
-        "preserved_original_path": str(preserved_orig),
+        "preserved_original_path": str(src),
     }

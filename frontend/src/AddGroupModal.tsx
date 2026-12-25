@@ -349,8 +349,8 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
 
           <div style={{ fontSize: 12, color: '#94a3b8' }}>
             Selected: <strong style={{ color: '#f8fafc' }}>{selectedFiles.length}</strong> file
-            {selectedFiles.length === 1 ? '' : 's'} — final output saved alongside original; original preserved as{' '}
-            <code className="mono">*_processed_orig.mp4</code> + <code className="mono">*.vidclean.cutsheet.json</code>.
+            {selectedFiles.length === 1 ? '' : 's'} — original file is left untouched; clean output saved alongside it as{' '}
+            <code className="mono">*_vidclean.mp4</code> + <code className="mono">*.vidclean.cutsheet.json</code>.
           </div>
 
           {error && (

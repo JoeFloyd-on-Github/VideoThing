@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   AudioWaveform,
   CheckCircle2,
   Cpu,
@@ -9,7 +10,9 @@ import {
   Loader2,
   Play,
   Plus,
+  RefreshCw,
   Scissors,
+  ShieldCheck,
   Sliders,
   Square,
   Trash2,
@@ -57,6 +60,53 @@ interface CommercialBreak {
   duration_sec?: number;
   confidence?: number;
   origin?: string;
+}
+
+interface RecheckSavedCutReport {
+  id: string;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  status: 'confirmed' | 'warning' | 'unconfirmed';
+  explanation: string;
+  start_delta_sec?: number;
+  end_delta_sec?: number;
+  matched_detected?: {
+    start_sec: number;
+    end_sec: number;
+    duration_sec: number;
+    confidence?: number;
+    reasoning?: string;
+  } | null;
+}
+
+interface RecheckMissedBreak {
+  id: string;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  confidence?: number;
+  reasoning?: string;
+}
+
+interface CommercialRecheckReport {
+  group_id: string;
+  replaced_cuts: boolean;
+  summary: {
+    status: string;
+    headline: string;
+    saved_count: number;
+    detected_count: number;
+    confirmed_count: number;
+    warning_count: number;
+    unconfirmed_count: number;
+    missed_count: number;
+    source_duration_sec: number;
+    dominant_bug_corner: string;
+    elapsed_sec?: number;
+  };
+  saved_cut_reports: RecheckSavedCutReport[];
+  missed_breaks: RecheckMissedBreak[];
 }
 
 interface ProcessingMethodResult {
@@ -385,6 +435,8 @@ export default function App() {
   const [draftEnd, setDraftEnd] = useState<number>(0);
   const [draggingEdge, setDraggingEdge] = useState<{ idx: number; edge: 'start' | 'end' } | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
+  const [recheckLoading, setRecheckLoading] = useState(false);
+  const [recheckReport, setRecheckReport] = useState<CommercialRecheckReport | null>(null);
 
   // Processing Lab state
   const [labData, setLabData] = useState<ProcessingLabData | null>(null);
@@ -481,6 +533,7 @@ export default function App() {
     if (!selectedId) return;
     setLabData(null);
     setSkipAbOverride(false);
+    setRecheckReport(null);
     fetchGroupDetail(selectedId);
     const t = setInterval(() => {
       fetchGroupDetail(selectedId);
@@ -608,6 +661,93 @@ export default function App() {
     await fetch(`/api/groups/${group.group_id}/commercials/${activeBreak.id}`, { method: 'DELETE' });
     setSelectedBreakIdx(0);
     await fetchGroupDetail(group.group_id);
+  };
+
+  const runCommercialRecheck = async (replaceCuts = false) => {
+    if (!group || recheckLoading) return;
+    setRecheckLoading(true);
+    setBusyMsg(
+      replaceCuts
+        ? 'Running GPU commercial scan & replacing cuts...'
+        : 'Re-running GPU commercial check & validating saved cuts...'
+    );
+    try {
+      const r = await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/recheck-commercials`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ replace_cuts: replaceCuts }),
+      });
+      if (!r.ok) {
+        const txt = await r.text().catch(() => '');
+        setBusyMsg(`Commercial recheck failed (HTTP ${r.status}): ${txt.slice(0, 200)}`);
+        return;
+      }
+      const data: CommercialRecheckReport = await r.json();
+      setRecheckReport(data);
+      await fetchGroupDetail(group.group_id);
+      setBusyMsg(data.summary.headline);
+      setTimeout(() => setBusyMsg((prev) => (prev === data.summary.headline ? null : prev)), 5000);
+    } catch (e: unknown) {
+      setBusyMsg(`Commercial recheck failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setRecheckLoading(false);
+    }
+  };
+
+  const addDetectedBreak = async (startSec: number, endSec: number) => {
+    if (!group) return;
+    await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/commercials`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        start_sec: Number(startSec.toFixed(3)),
+        end_sec: Number(endSec.toFixed(3)),
+        note: 'Added from GPU commercial recheck',
+      }),
+    });
+    await fetchGroupDetail(group.group_id);
+    setRecheckReport((prev) =>
+      prev
+        ? {
+            ...prev,
+            missed_breaks: prev.missed_breaks.filter(
+              (m) => Math.abs(m.start_sec - startSec) > 0.5 || Math.abs(m.end_sec - endSec) > 0.5
+            ),
+          }
+        : null
+    );
+  };
+
+  const snapCutToDetected = async (cutId: string, startSec: number, endSec: number) => {
+    if (!group) return;
+    await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/commercials/${encodeURIComponent(cutId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        start_sec: Number(startSec.toFixed(3)),
+        end_sec: Number(endSec.toFixed(3)),
+        note: 'Snapped to GPU recheck boundaries',
+      }),
+    });
+    await fetchGroupDetail(group.group_id);
+    setRecheckReport((prev) =>
+      prev
+        ? {
+            ...prev,
+            saved_cut_reports: prev.saved_cut_reports.map((rep) =>
+              rep.id === cutId
+                ? {
+                    ...rep,
+                    start_sec: startSec,
+                    end_sec: endSec,
+                    status: 'confirmed',
+                    explanation: 'Snapped to GPU-detected commercial boundaries.',
+                  }
+                : rep
+            ),
+          }
+        : null
+    );
   };
 
   const isSingleFile = !group?.batch_mode || group.batch_mode === 'single';
@@ -1030,7 +1170,17 @@ export default function App() {
                     <div style={{ fontWeight: 700, fontSize: 14 }}>
                       Interactive Commercial Timeline — Click any red break &amp; drag edges with mouse
                     </div>
-                    <div style={{ display: 'flex', gap: 8 }}>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        className="btn btn-ghost"
+                        onClick={() => runCommercialRecheck(false)}
+                        disabled={recheckLoading}
+                        title="Re-run GPU VRAM commercial detection and validate your saved cuts without overwriting them"
+                        style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, borderColor: 'rgba(56,189,248,0.45)', color: '#7dd3fc' }}
+                      >
+                        {recheckLoading ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
+                        {recheckLoading ? 'Checking GPU...' : 'Re-run Commercial Check'}
+                      </button>
                       <button className="btn btn-ghost" onClick={addNewBreak} style={{ fontSize: 12 }}>
                         <Plus size={13} /> Add Break
                       </button>
@@ -1140,6 +1290,164 @@ export default function App() {
                     })}
                   </div>
                 </div>
+
+                {/* Commercial Check & Validation Report Panel */}
+                {recheckReport && (
+                  <div
+                    className="card"
+                    style={{
+                      padding: 14,
+                      borderColor:
+                        recheckReport.summary.status === 'ok'
+                          ? 'rgba(16,185,129,0.5)'
+                          : 'rgba(245,158,11,0.5)',
+                      background:
+                        recheckReport.summary.status === 'ok'
+                          ? 'rgba(16,185,129,0.06)'
+                          : 'rgba(245,158,11,0.06)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13.5 }}>
+                        {recheckReport.summary.status === 'ok' ? (
+                          <ShieldCheck size={16} color="#34d399" />
+                        ) : (
+                          <AlertTriangle size={16} color="#fbbf24" />
+                        )}
+                        <span>{recheckReport.summary.headline}</span>
+                      </div>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        {recheckReport.summary.detected_count > 0 && !recheckReport.replaced_cuts && (
+                          <button
+                            className="btn btn-ghost"
+                            onClick={() => runCommercialRecheck(true)}
+                            disabled={recheckLoading}
+                            style={{ fontSize: 11.5, borderColor: 'rgba(56,189,248,0.45)', color: '#7dd3fc' }}
+                          >
+                            Replace All with Fresh Scan ({recheckReport.summary.detected_count})
+                          </button>
+                        )}
+                        <button
+                          className="btn btn-ghost"
+                          onClick={() => setRecheckReport(null)}
+                          style={{ fontSize: 11.5 }}
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+
+                    {recheckReport.saved_cut_reports.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ fontSize: 11.5, fontWeight: 700, color: '#cbd5e1', textTransform: 'uppercase', letterSpacing: 0.4 }}>
+                          Saved Cut Validation ({recheckReport.saved_cut_reports.length})
+                        </div>
+                        {recheckReport.saved_cut_reports.map((rep, idx) => {
+                          const badgeColor =
+                            rep.status === 'confirmed'
+                              ? { bg: 'rgba(16,185,129,0.18)', border: 'rgba(16,185,129,0.45)', text: '#34d399', label: 'CONFIRMED' }
+                              : rep.status === 'warning'
+                                ? { bg: 'rgba(245,158,11,0.18)', border: 'rgba(245,158,11,0.45)', text: '#fbbf24', label: 'WARNING' }
+                                : { bg: 'rgba(239,68,68,0.18)', border: 'rgba(239,68,68,0.45)', text: '#f87171', label: 'UNCONFIRMED' };
+                          return (
+                            <div
+                              key={rep.id || idx}
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: 10,
+                                padding: '7px 10px',
+                                borderRadius: 6,
+                                background: 'rgba(15,23,42,0.55)',
+                                border: `1px solid ${badgeColor.border}`,
+                                fontSize: 12,
+                              }}
+                            >
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                  <span
+                                    className="mono"
+                                    style={{
+                                      fontSize: 10,
+                                      fontWeight: 700,
+                                      padding: '1px 6px',
+                                      borderRadius: 4,
+                                      background: badgeColor.bg,
+                                      color: badgeColor.text,
+                                    }}
+                                  >
+                                    {badgeColor.label}
+                                  </span>
+                                  <span className="mono" style={{ fontWeight: 600 }}>
+                                    Break #{idx + 1}: {fmtTime(rep.start_sec)} → {fmtTime(rep.end_sec)} ({rep.duration_sec.toFixed(1)}s)
+                                  </span>
+                                </div>
+                                <div style={{ color: '#cbd5e1', fontSize: 11.5 }}>{rep.explanation}</div>
+                              </div>
+                              {rep.status === 'warning' && rep.matched_detected && (
+                                <button
+                                  className="btn btn-ghost"
+                                  onClick={() =>
+                                    snapCutToDetected(
+                                      rep.id,
+                                      rep.matched_detected!.start_sec,
+                                      rep.matched_detected!.end_sec
+                                    )
+                                  }
+                                  style={{ fontSize: 11, whiteSpace: 'nowrap', borderColor: 'rgba(56,189,248,0.45)', color: '#7dd3fc' }}
+                                >
+                                  Snap to {fmtTime(rep.matched_detected.start_sec)}→{fmtTime(rep.matched_detected.end_sec)}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {recheckReport.missed_breaks.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ fontSize: 11.5, fontWeight: 700, color: '#fbbf24', textTransform: 'uppercase', letterSpacing: 0.4 }}>
+                          Detected Commercial Breaks Not in Saved Cuts ({recheckReport.missed_breaks.length})
+                        </div>
+                        {recheckReport.missed_breaks.map((mb, idx) => (
+                          <div
+                            key={mb.id || idx}
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: 10,
+                              padding: '7px 10px',
+                              borderRadius: 6,
+                              background: 'rgba(15,23,42,0.55)',
+                              border: '1px solid rgba(56,189,248,0.35)',
+                              fontSize: 12,
+                            }}
+                          >
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              <span className="mono" style={{ fontWeight: 600, color: '#e2e8f0' }}>
+                                {fmtTime(mb.start_sec)} → {fmtTime(mb.end_sec)} ({mb.duration_sec.toFixed(1)}s)
+                              </span>
+                              {mb.reasoning && <span style={{ color: '#94a3b8', fontSize: 11 }}>{mb.reasoning}</span>}
+                            </div>
+                            <button
+                              className="btn btn-ghost"
+                              onClick={() => addDetectedBreak(mb.start_sec, mb.end_sec)}
+                              style={{ fontSize: 11.5, whiteSpace: 'nowrap', borderColor: 'rgba(16,185,129,0.5)', color: '#6ee7b7' }}
+                            >
+                              <Plus size={12} /> Add Break
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Selected Break Editor + Instant GPU VRAM Frame Preview */}
                 {activeBreak && (
@@ -1687,7 +1995,7 @@ export default function App() {
                   <div className="mono" style={{ fontSize: 12, color: '#cbd5e1', background: 'rgba(15,23,42,0.7)', padding: 12, borderRadius: 8 }}>
                     <div><strong>Final Output:</strong> {group.lossless_master.assembly_report.output_path}</div>
                     {group.lossless_master.assembly_report.preserved_original_path && (
-                      <div style={{ marginTop: 4 }}><strong>Preserved Original:</strong> {group.lossless_master.assembly_report.preserved_original_path}</div>
+                      <div style={{ marginTop: 4 }}><strong>Original Source (Untouched):</strong> {group.lossless_master.assembly_report.preserved_original_path}</div>
                     )}
                     {group.lossless_master.assembly_report.cutsheet_path && (
                       <div style={{ marginTop: 4 }}><strong>Portable Cutsheet:</strong> {group.lossless_master.assembly_report.cutsheet_path}</div>

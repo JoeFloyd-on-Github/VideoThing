@@ -1150,6 +1150,188 @@ def compare_processing_methods(group_id: str, sample_sec: float | None = None):
     return res
 
 
+@app.post("/api/groups/{group_id}/recheck-commercials")
+def recheck_group_commercials(group_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    """
+    Re-run GPU VRAM commercial detection on an already-loaded group and validate all
+    currently saved (including manually edited) commercial cuts against the fresh signal scan.
+    - Does NOT overwrite saved cuts unless `replace_cuts=True`.
+    - Explains for each saved cut whether it is confirmed, drifted/warning, or unconfirmed,
+      and lists any missed commercial breaks found by the fresh scan.
+    """
+    from vidclean_ai.gpu_store import GpuVideoStore
+
+    body = body or {}
+    replace_cuts = bool(body.get("replace_cuts", False))
+    g = db.load_full_group_state(group_id)
+    if not g or not (g.get("versions") or []):
+        raise HTTPException(status_code=404, detail="Group or source video not found")
+
+    v0 = g["versions"][0]
+    src_path = str(v0.get("path") or "")
+    if not src_path or not Path(src_path).exists():
+        raise HTTPException(status_code=400, detail=f"Source video file not found on disk: {src_path}")
+
+    saved_cuts = list(v0.get("commercials") or [])
+    store = GpuVideoStore.instance()
+    if not store.available:
+        raise HTTPException(status_code=503, detail="GPU VRAM commercial detector is unavailable")
+
+    dump_path = str(Path(g["work_dir"]) / "comdetect_features.json")
+    raw = store.comdetect_from_vram(src_path, compute_gpu=0, dump_features_path=dump_path)
+    detected_breaks = list(raw.get("breaks") or [])
+    det_dur = float(raw.get("duration_sec") or 0.0)
+    dom_bug = str(raw.get("dominant_bug_name") or "none")
+
+    # Compare saved cuts against fresh GPU detections
+    matched_det_indices: set[int] = set()
+    saved_reports: list[dict[str, Any]] = []
+    confirmed_cnt = 0
+    warning_cnt = 0
+    unconfirmed_cnt = 0
+
+    for idx, sc in enumerate(saved_cuts):
+        s_start = float(sc.get("start_sec", 0.0))
+        s_end = float(sc.get("end_sec", 0.0))
+        s_dur = max(0.0, s_end - s_start)
+        cid = str(sc.get("id") or f"ad_{idx + 1}")
+
+        # Geometry sanity checks
+        if s_end <= s_start + 1.0:
+            unconfirmed_cnt += 1
+            saved_reports.append({
+                "id": cid, "start_sec": s_start, "end_sec": s_end, "duration_sec": round(s_dur, 2),
+                "status": "unconfirmed",
+                "explanation": "Invalid cut bounds: end time must be after start time.",
+                "matched_detected": None,
+            })
+            continue
+        if det_dur > 0 and s_end > det_dur + 2.0:
+            warning_cnt += 1
+            saved_reports.append({
+                "id": cid, "start_sec": s_start, "end_sec": s_end, "duration_sec": round(s_dur, 2),
+                "status": "warning",
+                "explanation": f"Cut extends past detected stream duration ({det_dur:.1f}s).",
+                "matched_detected": None,
+            })
+            continue
+
+        # Find best overlapping detected break
+        best_di = -1
+        best_ov = 0.0
+        for di, dbk in enumerate(detected_breaks):
+            ds = float(dbk.get("start_sec", 0.0))
+            de = float(dbk.get("end_sec", 0.0))
+            ov = min(s_end, de) - max(s_start, ds)
+            if ov > best_ov:
+                best_ov = ov
+                best_di = di
+
+        if best_di >= 0:
+            matched_det_indices.add(best_di)
+            dbk = detected_breaks[best_di]
+            ds = float(dbk.get("start_sec", 0.0))
+            de = float(dbk.get("end_sec", 0.0))
+            d_start = round(s_start - ds, 2)
+            d_end = round(s_end - de, 2)
+            if abs(d_start) <= 3.0 and abs(d_end) <= 3.0:
+                confirmed_cnt += 1
+                status = "confirmed"
+                expl = f"Confirmed by GPU scan (start Δ {d_start:+.1f}s, end Δ {d_end:+.1f}s, BUG={dom_bug})."
+            else:
+                warning_cnt += 1
+                status = "warning"
+                parts = []
+                if abs(d_start) > 3.0:
+                    parts.append(f"start is {abs(d_start):.1f}s {'later' if d_start > 0 else 'earlier'} than detected ({ds:.1f}s)")
+                if abs(d_end) > 3.0:
+                    parts.append(f"end is {abs(d_end):.1f}s {'later' if d_end > 0 else 'earlier'} than detected ({de:.1f}s)")
+                expl = "Overlaps detected break, but " + " and ".join(parts) + "."
+            saved_reports.append({
+                "id": cid, "start_sec": s_start, "end_sec": s_end, "duration_sec": round(s_dur, 2),
+                "status": status, "explanation": expl,
+                "start_delta_sec": d_start, "end_delta_sec": d_end,
+                "matched_detected": {
+                    "start_sec": ds, "end_sec": de, "duration_sec": round(de - ds, 2),
+                    "confidence": dbk.get("confidence", 0.9), "reasoning": dbk.get("reasoning", ""),
+                },
+            })
+        else:
+            unconfirmed_cnt += 1
+            if s_dur < 35.0:
+                expl = f"Short {s_dur:.1f}s cut with no matching GPU commercial signal (likely a scene fade or delayed-BUG act break)."
+            elif s_dur > 420.0:
+                expl = f"Unusually long {s_dur:.1f}s cut with no matching GPU commercial break (check start/end times)."
+            else:
+                expl = f"No commercial break detected in this window by GPU signal scan (BUG={dom_bug} remained present or lacked black/silence boundary)."
+            saved_reports.append({
+                "id": cid, "start_sec": s_start, "end_sec": s_end, "duration_sec": round(s_dur, 2),
+                "status": "unconfirmed", "explanation": expl, "matched_detected": None,
+            })
+
+    missed_breaks = []
+    for di, dbk in enumerate(detected_breaks):
+        if di not in matched_det_indices:
+            ds = float(dbk.get("start_sec", 0.0))
+            de = float(dbk.get("end_sec", 0.0))
+            missed_breaks.append({
+                "id": f"detected_{di + 1}",
+                "start_sec": ds, "end_sec": de, "duration_sec": round(de - ds, 2),
+                "confidence": dbk.get("confidence", 0.9),
+                "reasoning": dbk.get("reasoning", ""),
+            })
+
+    # Optionally replace saved cuts if explicitly requested
+    if replace_cuts:
+        new_comms = []
+        for idx, dbk in enumerate(detected_breaks, start=1):
+            ds = float(dbk.get("start_sec", 0.0))
+            de = float(dbk.get("end_sec", 0.0))
+            new_comms.append({
+                "id": f"ad_{idx}",
+                "start_sec": ds,
+                "end_sec": de,
+                "duration_sec": round(de - ds, 3),
+                "confidence": float(dbk.get("confidence", 0.9)),
+                "signals": dbk,
+            })
+        v0["commercials"] = new_comms
+        db.save_version_metadata(group_id, v0["version_id"], v0)
+
+    all_ok = (warning_cnt == 0 and unconfirmed_cnt == 0 and len(missed_breaks) == 0)
+    if len(saved_cuts) == 0 and len(detected_breaks) == 0:
+        headline = f"Verified: 0 commercial breaks detected across {det_dur:.0f}s (commercial-free recording, BUG={dom_bug})."
+    elif all_ok:
+        headline = f"All {confirmed_cnt} saved commercial cuts confirmed by fresh GPU scan ({det_dur:.0f}s, BUG={dom_bug})."
+    else:
+        headline = (
+            f"GPU scan ({det_dur:.0f}s, BUG={dom_bug}) found {len(detected_breaks)} breaks: "
+            f"{confirmed_cnt} confirmed, {warning_cnt} boundary warnings, {unconfirmed_cnt} unconfirmed, {len(missed_breaks)} missed."
+        )
+
+    report = {
+        "group_id": group_id,
+        "replaced_cuts": replace_cuts,
+        "summary": {
+            "status": "ok" if all_ok else "issues_found",
+            "headline": headline,
+            "saved_count": len(saved_cuts),
+            "detected_count": len(detected_breaks),
+            "confirmed_count": confirmed_cnt,
+            "warning_count": warning_cnt,
+            "unconfirmed_count": unconfirmed_cnt,
+            "missed_count": len(missed_breaks),
+            "source_duration_sec": round(det_dur, 2),
+            "dominant_bug_corner": dom_bug,
+            "elapsed_sec": round(float(raw.get("elapsed_sec") or 0.0), 2),
+        },
+        "saved_cut_reports": saved_reports,
+        "missed_breaks": missed_breaks,
+    }
+    db.save_artifact(group_id, "comdetect_recheck", report)
+    return report
+
+
 @app.post("/api/groups/{group_id}/select-method")
 def select_processing_method(group_id: str, body: dict[str, Any]):
     """Save the user's selected versioned GPU processor plugin chain (or legacy method) for Stage 3 remastering."""

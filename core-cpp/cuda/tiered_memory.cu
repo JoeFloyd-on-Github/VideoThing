@@ -504,11 +504,21 @@ TieredVideoStore& TieredVideoStore::instance() {
 }
 
 int64_t TieredVideoStore::ingest_file(const std::string& path, int prefer_storage_gpu) {
+    struct stat st{};
+    bool has_stat = (::stat(path.c_str(), &st) == 0);
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = by_path_.find(path);
-        if (it != by_path_.end() && by_handle_.count(it->second)) {
-            return it->second;
+        if (it != by_path_.end()) {
+            auto bh = by_handle_.find(it->second);
+            if (bh != by_handle_.end()) {
+                // Invalidate cached VRAM buffer if the file on disk changed size!
+                if (!has_stat || bh->second->size_bytes() == (int64_t)st.st_size) {
+                    return it->second;
+                }
+                by_handle_.erase(bh);
+            }
+            by_path_.erase(it);
         }
     }
     auto buf = std::make_shared<TieredMemoryBuffer>();
