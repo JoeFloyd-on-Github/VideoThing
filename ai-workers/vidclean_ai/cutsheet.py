@@ -59,6 +59,9 @@ def export_cutsheet(
     """Save a portable JSON cutsheet right alongside the input file."""
     src = Path(source_path)
     cs_path = cutsheet_path_for(src)
+    if isinstance(commercials, dict):
+        commercials = list(commercials.get("commercials") or [])
+    comm_list = [c for c in (commercials or []) if isinstance(c, dict) and "start_sec" in c and "end_sec" in c]
     payload = {
         "schema_version": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -76,7 +79,7 @@ def export_cutsheet(
                 "confidence": round(float(c.get("confidence", 0.9)), 3),
                 "origin": str(c.get("origin") or ("human" if c.get("human_verified") else "auto")),
             }
-            for i, c in enumerate(commercials)
+            for i, c in enumerate(comm_list)
             if float(c["end_sec"]) > float(c["start_sec"]) + 0.5
         ],
         "lipsync_summary": {

@@ -1381,8 +1381,8 @@ def run_group_pipeline(
         saved_djs = (cur_after_s3 or {}).get("difficult_judgments", [])
         pending_after_s3 = sum(1 for d in saved_djs if d.get("status") == "pending")
 
-        # Never waste GPU/FFmpeg time building the master while uncertain cuts still need review!
-        if pause_before_stage4 and pending_after_s3 > 0:
+        # Never waste GPU/FFmpeg time building the master before the user reviews cuts & selects plugins!
+        if pause_before_stage4:
             db.update_group_status(
                 group_id,
                 "AWAITING_CUT_REVIEW",
@@ -1393,7 +1393,11 @@ def run_group_pipeline(
             )
             emit(
                 "stage3_review",
-                f"Paused before Stage 4: {pending_after_s3} cut(s) need review/approval before building the master.",
+                (
+                    f"Paused before Stage 4: {pending_after_s3} cut(s) flagged for review — inspect cuts & select GPU plugins before mastering."
+                    if pending_after_s3 > 0
+                    else "Commercial scan complete — review cuts & select GPU processor plugins before mastering."
+                ),
                 65.0,
             )
             clear_live_telemetry(group_id)
@@ -1484,7 +1488,12 @@ def run_group_pipeline(
                                 )
 
                             # Honor user's chosen versioned GPU processor plugin chain from Processing Lab (if selected)
-                            chosen_art = db.load_artifact(group_id, "processing_choice") if hasattr(db, "load_artifact") else None
+                            raw_chosen = db.get_artifact(group_id, "processing_choice") if hasattr(db, "get_artifact") else None
+                            chosen_art = (
+                                raw_chosen.get("metadata")
+                                if isinstance(raw_chosen, dict) and isinstance(raw_chosen.get("metadata"), dict)
+                                else raw_chosen
+                            )
                             chosen_chain = (chosen_art or {}).get("plugin_chain") if isinstance(chosen_art, dict) else None
                             chosen_method = (chosen_art or {}).get("method") if isinstance(chosen_art, dict) else None
                             if not isinstance(chosen_chain, list):
@@ -1707,11 +1716,21 @@ def run_group_pipeline(
                 if gpu_store.flush_handle_to_file(vram_out_handle, str(tmp_dest), audio_offset_ms=applied_shift):
                     colocated_info = finalize_colocated_output(base_src_path, tmp_dest)
                     final_output_path = Path(colocated_info["final_output_path"])
-                    verified_ads = (
-                        versions[0].get("commercials")
+                    # Load latest human-verified commercials list from DB (fallback to in-memory comm dict)
+                    latest_state = db.load_full_group_state(group_id)
+                    latest_v0 = (latest_state.get("versions") or [None])[0] if isinstance(latest_state, dict) else None
+                    raw_ads = (
+                        (latest_v0 or {}).get("commercials")
+                        or versions[0].get("commercials")
                         or (versions[0].get("analysis") or {}).get("commercials")
                         or []
                     )
+                    if isinstance(raw_ads, dict):
+                        verified_ads = list(raw_ads.get("commercials") or [])
+                    elif isinstance(raw_ads, list):
+                        verified_ads = [c for c in raw_ads if isinstance(c, dict)]
+                    else:
+                        verified_ads = []
                     cs_p = export_cutsheet(
                         colocated_info["preserved_original_path"],
                         commercials=verified_ads,
