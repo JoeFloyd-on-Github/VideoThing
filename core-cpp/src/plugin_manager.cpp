@@ -526,8 +526,16 @@ bool PluginChainRunner::run_window_vram(
         }
 
         VcProcessRequest req{};
+        std::vector<VcGpuFrameView> step_window;
         if (i == 0) {
             req.window = window;
+            req.window_len = window_len;
+            req.center_idx = center_idx;
+        } else if ((st.plugin->info.lookback_frames > 0 || st.plugin->info.lookahead_frames > 0) && window_len > 1) {
+            // Supply full bidirectional VRAM context frames with the center replaced by upstream stage output
+            step_window.assign(window, window + window_len);
+            step_window[center_idx] = stage_in;
+            req.window = step_window.data();
             req.window_len = window_len;
             req.center_idx = center_idx;
         } else {
