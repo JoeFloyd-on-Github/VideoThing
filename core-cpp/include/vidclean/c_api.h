@@ -112,6 +112,9 @@ int vidclean_extract_video_bgr24(
     int max_frames
 );
 
+// Request immediate cancellation of any active in-process GPU VRAM remaster loop.
+void vidclean_request_cancel(void);
+
 // Free a JSON string allocated by libvidclean_core.so.
 void vidclean_free_string(char* ptr);
 

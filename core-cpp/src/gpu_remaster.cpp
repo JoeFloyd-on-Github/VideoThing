@@ -15,6 +15,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -100,7 +101,17 @@ int64_t chunked_seek_cb(void* opaque, int64_t offset, int whence) {
     return static_cast<ChunkedAvioState*>(opaque)->seek(offset, whence);
 }
 
+std::atomic<uint64_t> g_gpu_remaster_cancel_epoch{0};
+
 } // namespace
+
+void request_gpu_remaster_cancel() {
+    g_gpu_remaster_cancel_epoch.fetch_add(1, std::memory_order_release);
+}
+
+uint64_t gpu_remaster_cancel_epoch() {
+    return g_gpu_remaster_cancel_epoch.load(std::memory_order_acquire);
+}
 
 RemasterResult remaster_tiered_segments(
     const TieredMemoryBuffer& src_buf,
@@ -317,8 +328,14 @@ RemasterResult remaster_tiered_segments(
     int64_t last_v_pts = -1;
     int64_t last_a_pts = -1;
     int64_t frames_encoded = 0;
+    const uint64_t start_cancel_epoch = gpu_remaster_cancel_epoch();
+    bool cancelled = false;
 
     for (const auto& [seg_s, seg_e] : keep_segments) {
+        if (gpu_remaster_cancel_epoch() != start_cancel_epoch) {
+            cancelled = true;
+            break;
+        }
         if (seg_e <= seg_s + 0.05) continue;
 
         int64_t seek_ts = (int64_t)(std::max(0.0, seg_s - 0.5) / av_q2d(in_vst->time_base));
@@ -330,6 +347,11 @@ RemasterResult remaster_tiered_segments(
         bool a_done = (in_ast == nullptr);
 
         while (!(v_done && a_done) && av_read_frame(ifmt, pkt) >= 0) {
+            if (gpu_remaster_cancel_epoch() != start_cancel_epoch) {
+                cancelled = true;
+                av_packet_unref(pkt);
+                break;
+            }
             if (pkt->stream_index == vst_idx && !v_done) {
                 if (avcodec_send_packet(vdec, pkt) == 0) {
                     while (avcodec_receive_frame(vdec, dec_fr) == 0) {
@@ -433,14 +455,17 @@ RemasterResult remaster_tiered_segments(
             }
         }
 
+        if (cancelled) break;
         timeline_offset += (seg_e - seg_s);
     }
 
-    // Flush NVENC encoder & 64-bit chunked AVIO writer
-    avcodec_send_frame(venc, nullptr);
-    drain_encoder(venc, ofmt, out_vst, enc_pkt);
-    av_write_trailer(ofmt);
-    avio_flush(out_avio);
+    // Flush NVENC encoder & 64-bit chunked AVIO writer (skip if cancelled)
+    if (!cancelled) {
+        avcodec_send_frame(venc, nullptr);
+        drain_encoder(venc, ofmt, out_vst, enc_pkt);
+        av_write_trailer(ofmt);
+        avio_flush(out_avio);
+    }
 
     if (out_avio->buffer) av_freep(&out_avio->buffer);
     avio_context_free(&out_avio);
@@ -455,6 +480,12 @@ RemasterResult remaster_tiered_segments(
     av_buffer_unref(&enc_frames_ref);
     avcodec_free_context(&vdec);
     av_buffer_unref(&hw_dev_ctx);
+
+    if (cancelled) {
+        out_chunks.chunks.clear();
+        out_chunks.chunks.shrink_to_fit();
+        throw std::runtime_error("Cancelled by user");
+    }
 
     if (out_chunks.total_size <= 0 || out_chunks.chunks.empty()) {
         throw std::runtime_error("GPU remaster produced empty output buffer");

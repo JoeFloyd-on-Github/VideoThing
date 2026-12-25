@@ -126,4 +126,8 @@ int extract_video_bgr24_tiered(
     int max_frames
 );
 
+// Thread-safe atomic cancellation signal for active in-process GPU VRAM remaster loops.
+void request_gpu_remaster_cancel();
+uint64_t gpu_remaster_cancel_epoch();
+
 } // namespace vidclean

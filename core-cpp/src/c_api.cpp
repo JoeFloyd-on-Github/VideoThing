@@ -312,6 +312,10 @@ int vidclean_extract_video_bgr24(
     return vidclean::extract_video_bgr24_tiered(*buf, start_sec, duration_sec, target_fps, dst_w, dst_h, compute_gpu, out_bgr_buf, max_frames);
 }
 
+void vidclean_request_cancel(void) {
+    vidclean::request_gpu_remaster_cancel();
+}
+
 void vidclean_free_string(char* ptr) {
     if (ptr) std::free(ptr);
 }

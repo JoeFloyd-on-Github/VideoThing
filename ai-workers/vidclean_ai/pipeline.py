@@ -183,6 +183,13 @@ def cancel_group_processing(group_id: str, db: VidCleanDB | None = None) -> dict
         ev.set()
         procs = list(_ACTIVE_PROCS.get(group_id, set()))
 
+    # Immediately abort any active in-process C++/CUDA GPU VRAM master render loop
+    try:
+        from .gpu_store import GpuVideoStore
+        GpuVideoStore.instance().request_cancel()
+    except Exception:
+        pass
+
     for p in procs:
         try:
             if p.poll() is None:
@@ -1557,6 +1564,8 @@ def run_group_pipeline(
                             except Exception:
                                 pass
                             vram_out_handle = None
+                        # Never fall back to CPU/FFmpeg when the user explicitly clicked Stop!
+                        _check_cancelled(group_id)
                         assembly_report = None
 
                 if assembly_report is None:

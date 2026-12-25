@@ -135,12 +135,23 @@ class GpuVideoStore:
             ]
             lib.vidclean_extract_video_bgr24.restype = ctypes.c_int
 
+            lib.vidclean_request_cancel.argtypes = []
+            lib.vidclean_request_cancel.restype = None
+
             lib.vidclean_free_string.argtypes = [ctypes.c_void_p]
             lib.vidclean_free_string.restype = None
 
             self._lib = lib
         except Exception:
             self._lib = None
+
+    def request_cancel(self) -> None:
+        """Immediately abort any active in-process C++/CUDA GPU VRAM remaster loop."""
+        if self._lib is not None and hasattr(self._lib, "vidclean_request_cancel"):
+            try:
+                self._lib.vidclean_request_cancel()
+            except Exception:
+                pass
 
     @property
     def available(self) -> bool:
