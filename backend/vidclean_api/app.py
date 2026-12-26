@@ -1461,6 +1461,7 @@ def select_processing_method(group_id: str, body: dict[str, Any]):
 
 _MEMFD_LOCK = threading.Lock()
 _MEMFD_BY_PATH: dict[str, dict[str, Any]] = {}
+_ACTIVE_UPLOADS: dict[str, dict[str, Any]] = {}
 
 
 def _get_free_memory_bytes() -> int:
@@ -1486,6 +1487,149 @@ def _release_memfd_path(path: str) -> None:
                 os.close(fd)
             except OSError:
                 pass
+
+
+def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
+    mv = memoryview(data)
+    pos = 0
+    total = len(mv)
+    while pos < total:
+        n = os.pwrite(fd, mv[pos:], offset + pos)
+        if n <= 0:
+            raise RuntimeError("Short pwrite to upload fd")
+        pos += n
+
+
+@app.post("/api/upload-stream/init")
+def upload_stream_init(body: dict[str, Any]) -> dict[str, Any]:
+    """
+    Initialize a high-throughput parallel chunked upload directly into a pre-sized Linux memfd
+    (zero disk touches unless size_bytes > 4x free host memory).
+    """
+    import uuid as _uuid
+
+    safe_name = Path(str(body.get("filename") or "uploaded_video.mp4")).name or "uploaded_video.mp4"
+    size_bytes = max(0, int(body.get("size_bytes") or 0))
+    free_mem = _get_free_memory_bytes()
+    mem_limit = 4 * free_mem
+    use_disk = (size_bytes > mem_limit) if size_bytes > 0 else False
+
+    upload_id = _uuid.uuid4().hex[:12]
+    disk_path: Path | None = None
+
+    if not use_disk and hasattr(os, "memfd_create"):
+        fd = os.memfd_create(f"vc_{upload_id}_{safe_name[:32]}")
+        if size_bytes > 0:
+            os.ftruncate(fd, size_bytes)
+        proc_path = f"/proc/{os.getpid()}/fd/{fd}"
+        storage = "memfd"
+    else:
+        up_dir = ROOT_DIR / "data" / "uploads"
+        up_dir.mkdir(parents=True, exist_ok=True)
+        disk_path = up_dir / f"{upload_id}_{safe_name}"
+        fd = os.open(str(disk_path), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+        if size_bytes > 0:
+            os.ftruncate(fd, size_bytes)
+        proc_path = str(disk_path)
+        storage = "disk_spill"
+
+    with _MEMFD_LOCK:
+        _ACTIVE_UPLOADS[upload_id] = {
+            "upload_id": upload_id,
+            "fd": fd,
+            "path": proc_path,
+            "disk_path": str(disk_path) if disk_path else None,
+            "filename": safe_name,
+            "size_bytes": size_bytes,
+            "storage": storage,
+            "cancelled": False,
+        }
+
+    return {
+        "upload_id": upload_id,
+        "path": proc_path,
+        "filename": safe_name,
+        "size_bytes": size_bytes,
+        "storage": storage,
+        "chunk_size": 16 * 1024 * 1024,
+        "concurrency": 4,
+        "free_memory_bytes": free_mem,
+    }
+
+
+@app.put("/api/upload-stream/{upload_id}/chunk")
+async def upload_stream_chunk(upload_id: str, offset: int, request: Request) -> dict[str, Any]:
+    """Write a single chunk at `offset` via non-blocking os.pwrite (supports parallel 16 MiB uploads)."""
+    import asyncio
+
+    with _MEMFD_LOCK:
+        entry = _ACTIVE_UPLOADS.get(upload_id)
+        if not entry or entry.get("cancelled"):
+            raise HTTPException(status_code=409, detail="Upload cancelled or not found")
+        fd = int(entry["fd"])
+
+    data = await request.body()
+    with _MEMFD_LOCK:
+        entry = _ACTIVE_UPLOADS.get(upload_id)
+        if not entry or entry.get("cancelled"):
+            raise HTTPException(status_code=409, detail="Upload cancelled")
+    if data:
+        await asyncio.to_thread(_pwrite_all, fd, data, int(offset))
+    return {"ok": True, "offset": offset, "written": len(data)}
+
+
+@app.post("/api/upload-stream/{upload_id}/complete")
+def upload_stream_complete(upload_id: str) -> dict[str, Any]:
+    """Finalize a parallel chunked upload and register its memfd for GPU VRAM ingest."""
+    with _MEMFD_LOCK:
+        entry = _ACTIVE_UPLOADS.pop(upload_id, None)
+        if not entry or entry.get("cancelled"):
+            raise HTTPException(status_code=404, detail="Upload not found or cancelled")
+        fd = int(entry["fd"])
+        path = str(entry["path"])
+        storage = str(entry["storage"])
+        filename = str(entry["filename"])
+        size_bytes = int(entry["size_bytes"])
+        if storage == "memfd":
+            os.lseek(fd, 0, os.SEEK_SET)
+            _MEMFD_BY_PATH[path] = {
+                "fd": fd,
+                "filename": filename,
+                "size_bytes": size_bytes,
+            }
+        else:
+            os.close(fd)
+    return {
+        "path": path,
+        "filename": filename,
+        "size_bytes": size_bytes,
+        "storage": storage,
+        "remote_stream": True,
+    }
+
+
+@app.delete("/api/upload-stream/{upload_id}")
+def upload_stream_cancel(upload_id: str) -> dict[str, Any]:
+    """Immediately cancel an in-progress streamed upload and free its memfd / RAM right away."""
+    with _MEMFD_LOCK:
+        entry = _ACTIVE_UPLOADS.pop(upload_id, None)
+        if entry:
+            entry["cancelled"] = True
+    if entry:
+        fd = entry.get("fd")
+        if isinstance(fd, int) and fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        dp = entry.get("disk_path")
+        if dp:
+            try:
+                Path(dp).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {"upload_id": upload_id, "cancelled": True}
+    return {"upload_id": upload_id, "cancelled": False}
 
 
 @app.post("/api/upload-stream")

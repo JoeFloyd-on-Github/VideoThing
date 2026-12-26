@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   FolderOpen,
   Film,
@@ -53,6 +53,8 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
   const [sourceOrigin, setSourceOrigin] = useState<'server' | 'remote'>('server');
   const [localUploadFiles, setLocalUploadFiles] = useState<File[]>([]);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
+  const activeUploadAbortRef = useRef<AbortController | null>(null);
+  const activeUploadIdsRef = useRef<string[]>([]);
   const [workflowMode, setWorkflowMode] = useState<WorkflowMode>('single_file');
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [batchPluginChain, setBatchPluginChain] = useState<PluginChainStep[]>([
@@ -140,34 +142,102 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
     setSelectedFiles(allPaths);
   };
 
-  const uploadOneFile = (file: File, idx: number, total: number): Promise<{ path: string; filename: string; storage: string; remote_stream: boolean }> =>
-    new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/upload-stream');
-      xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
-      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable) {
-          const pct = Math.round((100 * ev.loaded) / Math.max(1, ev.total));
-          const mb = (ev.loaded / (1024 * 1024)).toFixed(0);
-          const totMb = (ev.total / (1024 * 1024)).toFixed(0);
-          setUploadProgress(`Streaming [${idx + 1}/${total}] ${file.name}: ${mb} / ${totMb} MB (${pct}%) → Server Memory`);
-        }
-      };
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          try {
-            resolve(JSON.parse(xhr.responseText));
-          } catch {
-            reject(new Error('Invalid JSON response from /api/upload-stream'));
-          }
-        } else {
-          reject(new Error(`Upload failed (HTTP ${xhr.status}): ${xhr.responseText.slice(0, 200)}`));
-        }
-      };
-      xhr.onerror = () => reject(new Error(`Network error while streaming ${file.name}`));
-      xhr.send(file);
+  const cancelActiveUpload = async () => {
+    if (activeUploadAbortRef.current) {
+      activeUploadAbortRef.current.abort();
+      activeUploadAbortRef.current = null;
+    }
+    const ids = [...activeUploadIdsRef.current];
+    activeUploadIdsRef.current = [];
+    for (const id of ids) {
+      fetch(`/api/upload-stream/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+    }
+    setUploadProgress(null);
+    setSubmitting(false);
+    setError('Upload streaming stopped by user (server memory freed).');
+  };
+
+  const uploadOneFile = async (
+    file: File,
+    idx: number,
+    total: number,
+    abortCtrl: AbortController
+  ): Promise<{ path: string; filename: string; storage: string; remote_stream: boolean }> => {
+    const initRes = await fetch('/api/upload-stream/init', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: file.name, size_bytes: file.size }),
+      signal: abortCtrl.signal,
     });
+    if (!initRes.ok) {
+      throw new Error(`Upload init failed (HTTP ${initRes.status}): ${await initRes.text()}`);
+    }
+    const initData = await initRes.json();
+    const uploadId: string = initData.upload_id;
+    const chunkSize: number = initData.chunk_size || 16 * 1024 * 1024;
+    const concurrency: number = initData.concurrency || 4;
+    activeUploadIdsRef.current.push(uploadId);
+
+    const offsets: number[] = [];
+    for (let off = 0; off < file.size; off += chunkSize) {
+      offsets.push(off);
+    }
+
+    let nextIdx = 0;
+    let uploadedBytes = 0;
+    const t0 = performance.now();
+
+    const updateProgress = () => {
+      const elapsedSec = Math.max(0.05, (performance.now() - t0) / 1000);
+      const mbps = (uploadedBytes * 8) / (elapsedSec * 1e6);
+      const mbPerSec = uploadedBytes / (elapsedSec * 1024 * 1024);
+      const pct = Math.min(100, Math.round((100 * uploadedBytes) / Math.max(1, file.size)));
+      const mb = (uploadedBytes / (1024 * 1024)).toFixed(0);
+      const totMb = (file.size / (1024 * 1024)).toFixed(0);
+      setUploadProgress(
+        `Streaming [${idx + 1}/${total}] ${file.name}: ${mb} / ${totMb} MB (${pct}%) · ${mbPerSec.toFixed(1)} MB/s (${mbps.toFixed(0)} Mbps)`
+      );
+    };
+    updateProgress();
+
+    const worker = async () => {
+      while (true) {
+        if (abortCtrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        const myIdx = nextIdx++;
+        if (myIdx >= offsets.length) break;
+        const off = offsets[myIdx];
+        const slice = file.slice(off, Math.min(file.size, off + chunkSize));
+        const r = await fetch(`/api/upload-stream/${encodeURIComponent(uploadId)}/chunk?offset=${off}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: slice,
+          signal: abortCtrl.signal,
+        });
+        if (!r.ok) {
+          throw new Error(`Chunk upload failed at offset ${off} (HTTP ${r.status})`);
+        }
+        uploadedBytes += slice.size;
+        updateProgress();
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, offsets.length)) }, () => worker()));
+      const compRes = await fetch(`/api/upload-stream/${encodeURIComponent(uploadId)}/complete`, {
+        method: 'POST',
+        signal: abortCtrl.signal,
+      });
+      if (!compRes.ok) {
+        throw new Error(`Upload finalize failed (HTTP ${compRes.status})`);
+      }
+      activeUploadIdsRef.current = activeUploadIdsRef.current.filter((x) => x !== uploadId);
+      return await compRes.json();
+    } catch (err) {
+      fetch(`/api/upload-stream/${encodeURIComponent(uploadId)}`, { method: 'DELETE' }).catch(() => {});
+      activeUploadIdsRef.current = activeUploadIdsRef.current.filter((x) => x !== uploadId);
+      throw err;
+    }
+  };
 
   const activeCount = sourceOrigin === 'remote' ? localUploadFiles.length : selectedFiles.length;
 
@@ -176,6 +246,8 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
     setSubmitting(true);
     setError(null);
     setUploadProgress(null);
+    const abortCtrl = new AbortController();
+    activeUploadAbortRef.current = abortCtrl;
     try {
       let targetPaths: string[] = selectedFiles;
       const fileMeta: Record<string, { filename: string; remote_stream: boolean; storage: string }> = {};
@@ -184,7 +256,7 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
         targetPaths = [];
         for (let i = 0; i < localUploadFiles.length; i++) {
           const f = localUploadFiles[i];
-          const res = await uploadOneFile(f, i, localUploadFiles.length);
+          const res = await uploadOneFile(f, i, localUploadFiles.length, abortCtrl);
           targetPaths.push(res.path);
           fileMeta[res.path] = {
             filename: res.filename || f.name,
@@ -211,6 +283,7 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: abortCtrl.signal,
       });
       if (!r.ok) throw new Error(await r.text());
       const d = await r.json();
@@ -218,8 +291,13 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
       onCreated(firstId);
       onClose();
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (e instanceof DOMException && e.name === 'AbortError') {
+        setError('Upload streaming stopped by user.');
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
+      activeUploadAbortRef.current = null;
       setSubmitting(false);
       setUploadProgress(null);
     }
@@ -475,11 +553,32 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
                         fontSize: 11.5,
                         display: 'flex',
                         alignItems: 'center',
-                        gap: 8,
+                        justifyContent: 'space-between',
+                        gap: 10,
                       }}
                     >
-                      <Loader2 size={14} className="spin" />
-                      <span>{uploadProgress}</span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                        <Loader2 size={14} className="spin" style={{ flexShrink: 0 }} />
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{uploadProgress}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={cancelActiveUpload}
+                        style={{
+                          padding: '4px 10px',
+                          fontSize: 11.5,
+                          background: 'rgba(239,68,68,0.2)',
+                          border: '1px solid #ef4444',
+                          color: '#fca5a5',
+                          whiteSpace: 'nowrap',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 5,
+                        }}
+                      >
+                        <Square size={11} /> Stop Streaming
+                      </button>
                     </div>
                   )}
                 </div>
@@ -644,8 +743,17 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
             gap: 10,
           }}
         >
-          <button className="btn btn-ghost" onClick={onClose}>
-            Cancel
+          <button
+            className="btn btn-ghost"
+            onClick={() => {
+              if (submitting && activeUploadAbortRef.current) {
+                cancelActiveUpload();
+              } else {
+                onClose();
+              }
+            }}
+          >
+            {submitting && uploadProgress ? 'Stop & Cancel' : 'Cancel'}
           </button>
           <button
             className="btn btn-primary"
