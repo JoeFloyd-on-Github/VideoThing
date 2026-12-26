@@ -106,7 +106,8 @@ def accept_restoration_baseline(
     manifest = load_manifest()
     changed = False
     for c in manifest.get("clips", []):
-        if Path(c.get("clip_path", "")).resolve() == Path(vp).resolve():
+        cp = str(c.get("clip_path", ""))
+        if cp == str(vp) or (not cp.startswith("/proc/") and not str(vp).startswith("/proc/") and Path(cp).resolve() == Path(vp).resolve()):
             c["accepted_baseline"] = {
                 "baseline_id": bkey,
                 "mode": entry["mode"],

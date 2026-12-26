@@ -171,11 +171,20 @@ class GpuVideoStore:
         finally:
             self._lib.vidclean_free_string(ptr)
 
+    @staticmethod
+    def _canon_path(video_path: str) -> str:
+        # Never call Path.resolve() on Linux /proc/<pid>/fd/<n> memfd paths —
+        # resolve() dereferences the magic symlink to "/memfd:... (deleted)"!
+        s = str(video_path)
+        if s.startswith("/proc/"):
+            return s
+        return str(Path(s).resolve())
+
     def ingest_file(self, video_path: str, prefer_storage_gpu: int = -1) -> dict[str, Any]:
         """Read `video_path` from disk ONCE into Tier 1 GPU VRAM (spilling to Host RAM -> Disk)."""
         if not self._lib:
             raise RuntimeError("libvidclean_core.so is not available")
-        canon = str(Path(video_path).resolve())
+        canon = self._canon_path(video_path)
         with self._lock:
             handle = int(self._lib.vidclean_ingest_file(canon.encode("utf-8"), int(prefer_storage_gpu)))
             if handle <= 0:
@@ -191,7 +200,7 @@ class GpuVideoStore:
     def release_file(self, video_path: str) -> bool:
         if not self._lib:
             return False
-        canon = str(Path(video_path).resolve())
+        canon = self._canon_path(video_path)
         with self._lock:
             handle = self._handles.pop(canon, None)
         if handle is None:
@@ -336,7 +345,7 @@ class GpuVideoStore:
         """Decode a single resized JPEG preview frame directly from GPU VRAM (~15 ms, zero ffmpeg subprocesses!)."""
         if not self._lib:
             return None
-        canon = str(Path(video_path).resolve())
+        canon = self._canon_path(video_path)
         with self._lock:
             handle = self._handles.get(canon)
         if handle is None:
