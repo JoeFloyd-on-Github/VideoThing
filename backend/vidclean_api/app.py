@@ -332,8 +332,68 @@ _CANCELLED_BATCHES_LOCK = threading.Lock()
 _CANCELLED_BATCHES: set[str] = set()
 
 
+def _is_source_path_available(path: str | None) -> bool:
+    """Return True iff `path` currently exists and (if a memfd `/proc/` path) is still open in this process."""
+    if not path:
+        return False
+    s = str(path)
+    if s.startswith("/proc/"):
+        with _MEMFD_LOCK:
+            if s not in _MEMFD_BY_PATH:
+                return False
+        return os.path.exists(s)
+    return os.path.exists(s)
+
+
+def _is_master_available(group_id: str, g_state: dict[str, Any] | None) -> bool:
+    """Return True iff the rendered master is currently streamable from VRAM or exists on disk."""
+    try:
+        from vidclean_ai.gpu_store import GpuVideoStore
+        if GpuVideoStore.instance().get_live_master_stream(group_id) is not None:
+            return True
+    except Exception:
+        pass
+    if isinstance(g_state, dict):
+        mp = (g_state.get("lossless_master") or {}).get("path")
+        if mp and not str(mp).startswith("vram://") and os.path.exists(str(mp)):
+            return True
+    return False
+
+
+def _free_previous_memfd_and_vram(keep_paths: set[str] | None = None) -> int:
+    """
+    Close all open memfd descriptors not in `keep_paths` and release their VRAM/RAM buffers
+    plus any previous live master VRAM streams so memory is freed immediately on a new batch/file.
+    """
+    keep = keep_paths or set()
+    to_close: list[tuple[str, int]] = []
+    with _MEMFD_LOCK:
+        for p in list(_MEMFD_BY_PATH.keys()):
+            if p not in keep:
+                entry = _MEMFD_BY_PATH.pop(p, None)
+                if entry and isinstance(entry.get("fd"), int) and entry["fd"] >= 0:
+                    to_close.append((p, int(entry["fd"])))
+    try:
+        from vidclean_ai.gpu_store import GpuVideoStore
+        store = GpuVideoStore.instance()
+        for p, _ in to_close:
+            try:
+                store.release_file(p)
+            except Exception:
+                pass
+        store.release_all_live_master_streams()
+    except Exception:
+        pass
+    for _, fd in to_close:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return len(to_close)
+
+
 def _attach_batch_meta(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Attach batch_id / batch_label / batch_mode / batch_size to every group summary (single files = batch of 1)."""
+    """Attach batch metadata + live source_available/master_available flags to every group summary."""
     out: list[dict[str, Any]] = []
     for row in rows:
         gid = row["group_id"]
@@ -343,12 +403,19 @@ def _attach_batch_meta(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if isinstance(bm_art, dict) and isinstance(bm_art.get("metadata"), dict)
             else (bm_art if isinstance(bm_art, dict) else {})
         )
+        src_path = str(bm.get("source_path") or "")
+        if not src_path:
+            full = db.load_full_group_state(gid)
+            v0 = (full.get("versions") or [None])[0] if isinstance(full, dict) else None
+            src_path = str((v0 or {}).get("path") or "")
         enriched = dict(row)
         enriched["batch_id"] = str(bm.get("batch_id") or gid)
         enriched["batch_label"] = str(bm.get("batch_label") or row.get("title") or gid)
         enriched["batch_mode"] = str(bm.get("mode") or "single")
         enriched["batch_size"] = int(bm.get("batch_size") or 1)
         enriched["batch_index"] = int(bm.get("batch_index") or 0)
+        enriched["source_available"] = _is_source_path_available(src_path)
+        enriched["remote_stream"] = bool(bm.get("remote_stream")) or src_path.startswith("/proc/")
         out.append(enriched)
     return out
 
@@ -439,6 +506,9 @@ def get_group(group_id: str) -> dict[str, Any]:
             db.save_decisions(group_id, existing_djs, preserve_resolved=True)
             g = db.load_full_group_state(group_id) or g
     g["live_telemetry"] = get_live_telemetry(group_id)
+    v0_path = str(versions[0].get("path") or "") if versions else ""
+    g["source_available"] = _is_source_path_available(v0_path)
+    g["master_available"] = _is_master_available(group_id, g)
     return g
 
 
@@ -535,6 +605,11 @@ def resume_group(group_id: str, body: ResumeRequest) -> dict[str, Any]:
     rec_paths = [v["path"] for v in g["versions"] if v.get("path")]
     if not rec_paths:
         raise HTTPException(status_code=400, detail="No source recordings registered in group")
+    if not all(_is_source_path_available(p) for p in rec_paths):
+        raise HTTPException(
+            status_code=410,
+            detail="Source video file is no longer available (memory stream was freed or file moved). Re-open or re-stream the file.",
+        )
 
     db.update_group_status(group_id, "SCANNING", "stage1_scan", 5.0, last_error=None)
 
@@ -573,6 +648,11 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
     rec_paths = [v["path"] for v in g["versions"] if v.get("path")]
     if not rec_paths:
         raise HTTPException(status_code=400, detail="No source recordings registered in group")
+    if not all(_is_source_path_available(p) for p in rec_paths):
+        raise HTTPException(
+            status_code=410,
+            detail="Source video file is no longer available (memory stream was freed or file moved). Re-open or re-stream the file.",
+        )
 
     assembly_mode = body.assembly_mode if body is not None else "edl_direct_render"
 
@@ -1051,8 +1131,8 @@ def get_tapered_frame_strip(group_id: str, ts: float, mode: str = "full"):
         raise HTTPException(status_code=404, detail="Group not found")
     versions = g.get("versions") or []
     src_path = str(versions[0]["path"]) if versions else ""
-    if not src_path or not os.path.exists(src_path):
-        raise HTTPException(status_code=404, detail="Source video not found")
+    if not _is_source_path_available(src_path):
+        return {"center_ts": round(max(0.0, float(ts)), 2), "frames": [], "source_unavailable": True}
 
     dur_sec = float((versions[0].get("stream") or {}).get("duration_sec") or 0.0)
     center_ts = max(0.0, float(ts))
@@ -1304,6 +1384,11 @@ def compare_processing_methods(group_id: str, sample_sec: float | None = None):
     if not versions:
         raise HTTPException(status_code=400, detail="No source video in group")
     src = versions[0]
+    if not _is_source_path_available(src.get("path")):
+        raise HTTPException(
+            status_code=410,
+            detail="Source video file is no longer available (memory stream was freed or file moved). Re-open or re-stream the file.",
+        )
     from vidclean_ai.processing_lab import run_same_frame_processing_lab
     analysis = {
         "stream": src.get("stream") or (src.get("analysis") or {}).get("stream") or {},
@@ -1341,8 +1426,11 @@ def recheck_group_commercials(group_id: str, body: dict[str, Any] | None = None)
 
     v0 = g["versions"][0]
     src_path = str(v0.get("path") or "")
-    if not src_path or not Path(src_path).exists():
-        raise HTTPException(status_code=400, detail=f"Source video file not found on disk: {src_path}")
+    if not _is_source_path_available(src_path):
+        raise HTTPException(
+            status_code=410,
+            detail="Source video file is no longer available (memory stream was freed or file moved). Re-open or re-stream the file.",
+        )
 
     saved_cuts = list(v0.get("commercials") or [])
     store = GpuVideoStore.instance()
@@ -1933,6 +2021,10 @@ def create_batch_jobs(body: dict[str, Any]):
     if not valid_files:
         raise HTTPException(status_code=404, detail="None of the selected files exist on disk or in memory")
 
+    # Free all previous memory-backed file descriptors (memfd) and stale VRAM buffers
+    # not belonging to this newly selected batch/single file!
+    freed_memfds = _free_previous_memfd_and_vram(keep_paths=set(valid_files))
+
     def _display_name_for(fpath: str) -> str:
         meta = file_meta.get(fpath) if isinstance(file_meta, dict) else None
         if isinstance(meta, dict) and meta.get("filename"):
@@ -2058,6 +2150,7 @@ def create_batch_jobs(body: dict[str, Any]):
         "group_ids": created_ids,
         "count": len(created_ids),
         "processing_choice": batch_processing_choice,
+        "freed_previous_memfds": freed_memfds,
     }
 
 
@@ -2170,8 +2263,11 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
         if not g or not (g.get("versions") or []):
             raise HTTPException(status_code=404, detail="Group or source video not found")
         video_path = g["versions"][0]["path"]
-    if not video_path or not Path(video_path).exists():
-        raise HTTPException(status_code=400, detail=f"Video file not found: {video_path}")
+    if not _is_source_path_available(video_path):
+        raise HTTPException(
+            status_code=410,
+            detail="Source video file is no longer available (memory stream was freed or file moved). Re-open or re-stream the file.",
+        )
 
     plugin_chain = body.get("plugin_chain")
     if plugin_chain is not None and not isinstance(plugin_chain, list):

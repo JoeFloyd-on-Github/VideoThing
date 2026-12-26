@@ -39,6 +39,8 @@ interface GroupSummary {
   batch_mode?: string;
   batch_size?: number;
   batch_index?: number;
+  source_available?: boolean;
+  remote_stream?: boolean;
 }
 
 interface LiveTelemetry {
@@ -149,6 +151,8 @@ interface FullGroup {
   progress_pct: number;
   batch_mode?: string;
   processing_lab_done?: boolean;
+  source_available?: boolean;
+  master_available?: boolean;
   processing_choice?: { method?: string; plugin_chain?: PluginChainStep[] } | null;
   last_error?: string | null;
   live_telemetry?: LiveTelemetry | null;
@@ -254,6 +258,7 @@ function CutFilmstripRow({
   accentColor,
   ts,
   durationSec,
+  sourceAvailable = true,
   onChangeTs,
 }: {
   groupId: string;
@@ -261,6 +266,7 @@ function CutFilmstripRow({
   accentColor: string;
   ts: number;
   durationSec: number;
+  sourceAvailable?: boolean;
   onChangeTs: (nextTs: number) => void;
 }) {
   const [frames, setFrames] = useState<StripFrame[]>([]);
@@ -268,6 +274,11 @@ function CutFilmstripRow({
   const [jumpVal, setJumpVal] = useState('');
 
   useEffect(() => {
+    if (!sourceAvailable) {
+      setFrames([]);
+      setLoading(false);
+      return;
+    }
     const abortCtrl = new AbortController();
     const timer = setTimeout(async () => {
       setLoading(true);
@@ -391,7 +402,11 @@ function CutFilmstripRow({
         )}
       </div>
 
-      {frames.length === 0 ? (
+      {!sourceAvailable ? (
+        <div style={{ width: '100%', textAlign: 'center', padding: 20, color: '#fbbf24', fontSize: 12, background: 'rgba(245,158,11,0.08)', borderRadius: 6 }}>
+          Source video is no longer in server memory (freed when a new batch started or file moved). Re-open or re-stream the file to inspect frames.
+        </div>
+      ) : frames.length === 0 ? (
         <div style={{ width: '100%', textAlign: 'center', padding: 26, color: '#64748b', fontSize: 12 }}>
           Loading multi-scale GPU VRAM filmstrip...
         </div>
@@ -508,6 +523,7 @@ function TimelineScrubPreview({
   groupId,
   ts,
   hasActiveBreak,
+  sourceAvailable = true,
   onScrubTs,
   onAddBreakHere,
   onMoveStartHere,
@@ -517,6 +533,7 @@ function TimelineScrubPreview({
   groupId: string;
   ts: number;
   hasActiveBreak: boolean;
+  sourceAvailable?: boolean;
   onScrubTs: (t: number) => void;
   onAddBreakHere: (t: number) => void;
   onMoveStartHere: (t: number) => void;
@@ -527,6 +544,11 @@ function TimelineScrubPreview({
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
+    if (!sourceAvailable) {
+      setFrames([]);
+      setLoading(false);
+      return;
+    }
     const abortCtrl = new AbortController();
     const timer = setTimeout(async () => {
       setLoading(true);
@@ -1063,6 +1085,8 @@ export default function App() {
   };
 
   const isSingleFile = !group?.batch_mode || group.batch_mode === 'single';
+  const sourceAvailable = group?.source_available !== false;
+  const masterAvailable = group?.master_available !== false;
   const abCompleted = Boolean(labData || chainEvalRes || group?.processing_lab_done);
   const abRequiredAndMissing = isSingleFile && !abCompleted && !skipAbOverride;
 
@@ -1079,6 +1103,10 @@ export default function App() {
 
   const releaseForAutoRemaster = async () => {
     if (!group) return;
+    if (!sourceAvailable) {
+      setBusyMsg('Source video is no longer available in server memory or on disk. Re-open or re-stream the file first.');
+      return;
+    }
     if (abRequiredAndMissing) {
       setBusyMsg('A/B Processing Lab test is required for single-file mastering. Redirecting to Tab 2...');
       setTab('processing');
@@ -1326,7 +1354,14 @@ export default function App() {
                     </div>
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11, color: '#94a3b8' }}>
-                    <span>{g.status}</span>
+                    <span>
+                      {g.status}
+                      {g.source_available === false && (
+                        <span style={{ marginLeft: 5, fontSize: 9.5, color: '#fbbf24', padding: '0 4px', borderRadius: 3, background: 'rgba(245,158,11,0.16)' }}>
+                          FREED
+                        </span>
+                      )}
+                    </span>
                     <span className="mono">{Math.round(g.progress_pct || 0)}%</span>
                   </div>
                 </div>
@@ -1568,6 +1603,15 @@ export default function App() {
               </div>
             </div>
 
+            {!sourceAvailable && (
+              <div style={{ padding: '9px 14px', borderRadius: 8, background: 'rgba(245,158,11,0.12)', border: '1px solid rgba(245,158,11,0.45)', color: '#fde68a', fontSize: 12.5, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <AlertTriangle size={15} color="#fbbf24" style={{ flexShrink: 0 }} />
+                <span>
+                  Source video is no longer available in server memory or on disk (memory-backed streams are automatically freed when a new batch starts). Actions requiring the source file are disabled until re-opened or re-streamed.
+                </span>
+              </div>
+            )}
+
             {group.last_error && (
               <div style={{ padding: '10px 14px', borderRadius: 8, background: 'rgba(239,68,68,0.16)', border: '1px solid rgba(239,68,68,0.45)', color: '#fca5a5', fontSize: 13 }}>
                 <strong>Processing Error:</strong> {group.last_error}
@@ -1644,8 +1688,12 @@ export default function App() {
                       <button
                         className="btn btn-ghost"
                         onClick={() => runCommercialRecheck(false)}
-                        disabled={recheckLoading}
-                        title="Re-run GPU VRAM commercial detection and validate your saved cuts without overwriting them"
+                        disabled={recheckLoading || !sourceAvailable}
+                        title={
+                          !sourceAvailable
+                            ? 'Source video is no longer available'
+                            : 'Re-run GPU VRAM commercial detection and validate your saved cuts without overwriting them'
+                        }
                         style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, borderColor: 'rgba(56,189,248,0.45)', color: '#7dd3fc' }}
                       >
                         {recheckLoading ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
@@ -1809,6 +1857,7 @@ export default function App() {
                       groupId={group.group_id}
                       ts={scrubTs}
                       hasActiveBreak={Boolean(activeBreak)}
+                      sourceAvailable={sourceAvailable}
                       onScrubTs={(t) => setScrubTs(t)}
                       onAddBreakHere={(t) => addBreakAt(t)}
                       onMoveStartHere={(t) => setDraftStart(Math.min(draftEnd - 1, t))}
@@ -2150,6 +2199,7 @@ export default function App() {
                         accentColor="#38bdf8"
                         ts={draftStart}
                         durationSec={durationSec}
+                        sourceAvailable={sourceAvailable}
                         onChangeTs={(v) => setDraftStart(Math.min(v, draftEnd - 0.5))}
                       />
 
@@ -2159,6 +2209,7 @@ export default function App() {
                         accentColor="#34d399"
                         ts={draftEnd}
                         durationSec={durationSec}
+                        sourceAvailable={sourceAvailable}
                         onChangeTs={(v) => setDraftEnd(Math.max(v, draftStart + 0.5))}
                       />
                     </div>
@@ -2191,7 +2242,8 @@ export default function App() {
                       <button
                         className="btn btn-primary"
                         onClick={runPluginChainEval}
-                        disabled={chainEvalLoading || !chainValidation.valid}
+                        disabled={chainEvalLoading || !chainValidation.valid || !sourceAvailable}
+                        title={!sourceAvailable ? 'Source video is no longer available' : undefined}
                         style={{ flex: 1, justifyContent: 'center' }}
                       >
                         {chainEvalLoading ? <Loader2 size={14} className="spin" /> : <Play size={14} />}
@@ -2645,6 +2697,8 @@ export default function App() {
                     </div>
                     <button
                       type="button"
+                      disabled={!masterAvailable}
+                      title={!masterAvailable ? 'Rendered master is no longer in VRAM or on disk' : undefined}
                       onClick={() => {
                         const sUrl =
                           group.lossless_master?.stream_url ||

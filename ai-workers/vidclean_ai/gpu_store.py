@@ -489,3 +489,17 @@ class GpuVideoStore:
                 old_handle = int(prev.get("handle", 0))
         if old_handle and old_handle > 0:
             self.release_handle(old_handle)
+
+    def release_all_live_master_streams(self, keep_group_ids: set[str] | None = None) -> int:
+        """Release all live VRAM master stream handles not in `keep_group_ids`."""
+        keep = keep_group_ids or set()
+        to_release: list[int] = []
+        with self._live_streams_lock:
+            for gid in list(self._live_streams.keys()):
+                if gid not in keep:
+                    prev = self._live_streams.pop(gid, None)
+                    if prev and int(prev.get("handle", 0)) > 0:
+                        to_release.append(int(prev["handle"]))
+        for h in to_release:
+            self.release_handle(h)
+        return len(to_release)
