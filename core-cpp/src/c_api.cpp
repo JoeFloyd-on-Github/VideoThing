@@ -283,6 +283,13 @@ int vidclean_flush_buffer_to_file(int64_t handle, const char* out_path, double a
     return vidclean::flush_tiered_with_resync(*buf, out_path, audio_offset_ms) ? 1 : 0;
 }
 
+int64_t vidclean_read_buffer_at(int64_t handle, int64_t offset, uint8_t* dst, int64_t nbytes) {
+    if (!dst || nbytes <= 0 || offset < 0) return 0;
+    auto buf = vidclean::TieredVideoStore::instance().get(handle);
+    if (!buf) return -1;
+    return buf->read_at(offset, dst, nbytes);
+}
+
 int64_t vidclean_extract_audio_f32(
     int64_t handle,
     double start_sec,

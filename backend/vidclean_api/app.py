@@ -20,9 +20,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -466,7 +466,14 @@ def delete_group(group_id: str, delete_artifacts: bool = True) -> dict[str, Any]
     if not g:
         raise HTTPException(status_code=404, detail=f"Group '{group_id}' not found")
     cancel_group_processing(group_id, db=db)
+    try:
+        from vidclean_ai.gpu_store import GpuVideoStore
+        GpuVideoStore.instance().release_live_master_stream(group_id)
+    except Exception:
+        pass
     source_paths = [v["path"] for v in g.get("versions", []) if v.get("path")]
+    for sp in source_paths:
+        _release_memfd_path(sp)
     artifacts_removed = _safe_remove_work_dir(g.get("work_dir"), source_paths) if delete_artifacts else False
     db.delete_group(group_id)
     return {
@@ -1452,6 +1459,186 @@ def select_processing_method(group_id: str, body: dict[str, Any]):
     return {"group_id": group_id, **choice}
 
 
+_MEMFD_LOCK = threading.Lock()
+_MEMFD_BY_PATH: dict[str, dict[str, Any]] = {}
+
+
+def _get_free_memory_bytes() -> int:
+    """Return current available host memory in bytes (from /proc/meminfo MemAvailable)."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return 8 * 1024 * 1024 * 1024
+
+
+def _release_memfd_path(path: str) -> None:
+    entry = None
+    with _MEMFD_LOCK:
+        entry = _MEMFD_BY_PATH.pop(path, None)
+    if entry is not None:
+        fd = entry.get("fd")
+        if isinstance(fd, int) and fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+@app.post("/api/upload-stream")
+async def upload_stream_file(request: Request) -> dict[str, Any]:
+    """
+    Stream a remote client's local video file directly into an anonymous Linux memfd
+    (`/proc/<pid>/fd/<fd>`) with ZERO disk touches — unless the file size exceeds
+    4x the current available free memory, in which case it spills cleanly to `data/uploads/`.
+    """
+    from urllib.parse import unquote
+    import uuid as _uuid
+
+    raw_name = unquote(request.headers.get("x-filename") or "uploaded_video.mp4")
+    safe_name = Path(raw_name).name or "uploaded_video.mp4"
+    content_len = 0
+    try:
+        content_len = int(request.headers.get("content-length") or "0")
+    except ValueError:
+        content_len = 0
+
+    free_mem = _get_free_memory_bytes()
+    mem_limit = 4 * free_mem
+
+    use_disk = (content_len > mem_limit) if content_len > 0 else False
+    fd = -1
+    disk_path: Path | None = None
+    disk_fp = None
+    total_written = 0
+
+    try:
+        if not use_disk and hasattr(os, "memfd_create"):
+            fd = os.memfd_create(f"vc_{_uuid.uuid4().hex[:8]}_{safe_name[:32]}")
+        else:
+            use_disk = True
+
+        if use_disk:
+            up_dir = ROOT_DIR / "data" / "uploads"
+            up_dir.mkdir(parents=True, exist_ok=True)
+            disk_path = up_dir / f"{_uuid.uuid4().hex[:8]}_{safe_name}"
+            disk_fp = open(disk_path, "wb")
+
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if not use_disk and (total_written + len(chunk)) > mem_limit:
+                # Spill memfd cleanly to disk only if stream grows past 4x free memory
+                up_dir = ROOT_DIR / "data" / "uploads"
+                up_dir.mkdir(parents=True, exist_ok=True)
+                disk_path = up_dir / f"{_uuid.uuid4().hex[:8]}_{safe_name}"
+                disk_fp = open(disk_path, "wb")
+                os.lseek(fd, 0, os.SEEK_SET)
+                while True:
+                    buf = os.read(fd, 4 * 1024 * 1024)
+                    if not buf:
+                        break
+                    disk_fp.write(buf)
+                os.close(fd)
+                fd = -1
+                use_disk = True
+
+            if use_disk and disk_fp is not None:
+                disk_fp.write(chunk)
+            else:
+                mv = memoryview(chunk)
+                pos = 0
+                while pos < len(mv):
+                    n = os.write(fd, mv[pos:])
+                    if n <= 0:
+                        raise RuntimeError("Short write to memfd")
+                    pos += n
+            total_written += len(chunk)
+
+        if use_disk:
+            if disk_fp is not None:
+                disk_fp.close()
+                disk_fp = None
+            return {
+                "path": str(disk_path),
+                "filename": safe_name,
+                "size_bytes": total_written,
+                "storage": "disk_spill",
+                "remote_stream": True,
+                "free_memory_bytes": free_mem,
+            }
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        proc_path = f"/proc/{os.getpid()}/fd/{fd}"
+        with _MEMFD_LOCK:
+            _MEMFD_BY_PATH[proc_path] = {
+                "fd": fd,
+                "filename": safe_name,
+                "size_bytes": total_written,
+            }
+        return {
+            "path": proc_path,
+            "filename": safe_name,
+            "size_bytes": total_written,
+            "storage": "memfd",
+            "remote_stream": True,
+            "free_memory_bytes": free_mem,
+        }
+    except Exception:
+        if disk_fp is not None:
+            try:
+                disk_fp.close()
+            except Exception:
+                pass
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+        raise
+
+
+@app.get("/api/groups/{group_id}/stream-master")
+def stream_master_from_vram(group_id: str):
+    """
+    Zero-disk HTTP streaming of the rendered master MP4 directly from GPU VRAM / Host RAM
+    (available immediately while lipsync analysis runs concurrently in VRAM!).
+    Falls back to streaming the on-disk file for local-disk jobs.
+    """
+    from vidclean_ai.gpu_store import GpuVideoStore
+
+    store = GpuVideoStore.instance()
+    live = store.get_live_master_stream(group_id)
+    if live and int(live.get("handle", 0)) > 0:
+        handle = int(live["handle"])
+        fname = str(live.get("filename") or f"{group_id}_vidclean.mp4")
+        size_bytes = int(live.get("size_bytes") or 0)
+        headers = {
+            "Content-Disposition": f'attachment; filename="{fname}"',
+            "X-VidClean-Stream-Tier": "gpu_vram",
+        }
+        if size_bytes > 0:
+            headers["Content-Length"] = str(size_bytes)
+        return StreamingResponse(
+            store.iter_handle_chunks(handle, chunk_size=4 * 1024 * 1024),
+            media_type="video/mp4",
+            headers=headers,
+        )
+
+    # Fallback: if a local disk master exists, stream it directly
+    g = db.load_full_group_state(group_id)
+    if g:
+        mp = (g.get("lossless_master") or {}).get("path")
+        if mp and not str(mp).startswith("vram://") and Path(mp).exists():
+            p = Path(mp)
+            return FileResponse(str(p), media_type="video/mp4", filename=p.name)
+
+    raise HTTPException(status_code=404, detail="Master stream not ready yet")
+
+
 @app.post("/api/batch")
 def create_batch_jobs(body: dict[str, Any]):
     """
@@ -1462,6 +1649,7 @@ def create_batch_jobs(body: dict[str, Any]):
         AWAITING_CUT_REVIEW; once approved, finishes automatically with no further input.
     """
     files = body.get("files") or []
+    file_meta = body.get("file_meta") or {}
     mode = str(body.get("mode") or "review_then_auto")
     processing_method = str(body.get("processing_method") or "auto")
     plugin_chain = body.get("plugin_chain")
@@ -1489,24 +1677,47 @@ def create_batch_jobs(body: dict[str, Any]):
     elif processing_method in ("passthrough", "cuda_deblock_only", "cuda_ela_decomb_deblock"):
         batch_processing_choice = {"method": processing_method}
 
-    valid_files = [str(Path(f).expanduser().resolve()) for f in files if Path(f).expanduser().exists()]
+    valid_files: list[str] = []
+    for f in files:
+        fs = str(f)
+        if fs.startswith("/proc/"):
+            if os.path.exists(fs):
+                valid_files.append(fs)
+        else:
+            p_exp = Path(fs).expanduser()
+            if p_exp.exists():
+                valid_files.append(str(p_exp.resolve()))
     if not valid_files:
-        raise HTTPException(status_code=404, detail="None of the selected files exist on disk")
+        raise HTTPException(status_code=404, detail="None of the selected files exist on disk or in memory")
+
+    def _display_name_for(fpath: str) -> str:
+        meta = file_meta.get(fpath) if isinstance(file_meta, dict) else None
+        if isinstance(meta, dict) and meta.get("filename"):
+            return str(meta["filename"])
+        with _MEMFD_LOCK:
+            me = _MEMFD_BY_PATH.get(fpath)
+            if me and me.get("filename"):
+                return str(me["filename"])
+        return Path(fpath).name
 
     import uuid as _uuid
     batch_id = f"batch_{int(time.time())}_{_uuid.uuid4().hex[:6]}"
-    batch_label = Path(valid_files[0]).stem if len(valid_files) == 1 else f"Batch ({len(valid_files)} files)"
+    first_stem = Path(_display_name_for(valid_files[0])).stem
+    batch_label = first_stem if len(valid_files) == 1 else f"Batch ({len(valid_files)} files)"
 
     created_ids: list[str] = []
     for idx, fpath in enumerate(valid_files):
-        p = Path(fpath)
-        base_id = "".join(c if c.isalnum() else "_" for c in p.stem.lower()).strip("_")[:48] or "video"
+        disp_name = _display_name_for(fpath)
+        disp_stem = Path(disp_name).stem or "video"
+        meta = file_meta.get(fpath) if isinstance(file_meta, dict) else None
+        is_remote = bool((meta or {}).get("remote_stream")) or fpath.startswith("/proc/")
+        base_id = "".join(c if c.isalnum() else "_" for c in disp_stem.lower()).strip("_")[:48] or "video"
         gid = base_id
         suffix = 2
         while db.load_full_group_state(gid) is not None:
             gid = f"{base_id}_{suffix}"
             suffix += 1
-        db.upsert_group(gid, p.stem, str(ROOT_DIR / "data" / "groups" / gid), assembly_mode="edl_direct_render")
+        db.upsert_group(gid, disp_stem, str(ROOT_DIR / "data" / "groups" / gid), assembly_mode="edl_direct_render")
         db.update_group_status(gid, "QUEUED", "queued", 0.0)
         if batch_processing_choice is not None:
             db.save_artifact(gid, "processing_choice", batch_processing_choice)
@@ -1520,6 +1731,8 @@ def create_batch_jobs(body: dict[str, Any]):
                 "batch_index": idx,
                 "mode": mode if len(valid_files) > 1 or mode == "auto_conservative" else "single",
                 "source_path": fpath,
+                "original_filename": disp_name,
+                "remote_stream": is_remote,
             },
         )
         created_ids.append(gid)
@@ -1536,10 +1749,12 @@ def create_batch_jobs(body: dict[str, Any]):
                 continue
             try:
                 p = Path(fpath)
-                _cs = load_cutsheet_if_present(p)
+                job_title = Path(_display_name_for(fpath)).stem or p.stem
+                if not fpath.startswith("/proc/"):
+                    _cs = load_cutsheet_if_present(p)
                 run_group_pipeline(
                     group_id=gid,
-                    title=p.stem,
+                    title=job_title,
                     recording_paths=[fpath],
                     work_dir=ROOT_DIR / "data" / "groups" / gid,
                     assembly_mode="edl_direct_render",
@@ -1576,7 +1791,7 @@ def create_batch_jobs(body: dict[str, Any]):
                         continue
                     run_group_pipeline(
                         group_id=gid,
-                        title=p.stem,
+                        title=job_title,
                         recording_paths=[fpath],
                         work_dir=ROOT_DIR / "data" / "groups" / gid,
                         assembly_mode="edl_direct_render",

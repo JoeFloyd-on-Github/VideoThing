@@ -89,6 +89,10 @@ char* vidclean_remaster_handle_chain(
 // by `audio_offset_ms` in memory (if |audio_offset_ms| >= 15 ms). Returns 1 on success, 0 on failure.
 int vidclean_flush_buffer_to_file(int64_t handle, const char* out_path, double audio_offset_ms);
 
+// Thread-safe random-access read directly from a resident TieredMemoryBuffer (VRAM / Host RAM / Disk)
+// for zero-disk HTTP streaming. Returns bytes read (>= 0), or -1 on invalid handle.
+int64_t vidclean_read_buffer_at(int64_t handle, int64_t offset, uint8_t* dst, int64_t nbytes);
+
 // Extract mono float32 audio directly from a VRAM-resident TieredMemoryBuffer (zero ffmpeg subprocesses).
 int64_t vidclean_extract_audio_f32(
     int64_t handle,

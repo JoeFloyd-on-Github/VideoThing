@@ -122,6 +122,11 @@ class GpuVideoStore:
             lib.vidclean_flush_buffer_to_file.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_double]
             lib.vidclean_flush_buffer_to_file.restype = ctypes.c_int
 
+            lib.vidclean_read_buffer_at.argtypes = [
+                ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_uint8), ctypes.c_int64,
+            ]
+            lib.vidclean_read_buffer_at.restype = ctypes.c_int64
+
             lib.vidclean_extract_audio_f32.argtypes = [
                 ctypes.c_int64, ctypes.c_double, ctypes.c_double, ctypes.c_int,
                 ctypes.POINTER(ctypes.c_float), ctypes.c_int64,
@@ -413,3 +418,65 @@ class GpuVideoStore:
             )
         )
         return buf[: max(0, got)].copy()
+
+    def get_handle_info(self, handle: int) -> dict[str, Any]:
+        if not self._lib or handle <= 0:
+            return {}
+        return self._take_json_ptr(self._lib.vidclean_get_buffer_info(ctypes.c_int64(int(handle))))
+
+    def iter_handle_chunks(self, handle: int, chunk_size: int = 4 * 1024 * 1024):
+        """Stream bytes directly from a VRAM/RAM TieredMemoryBuffer handle with zero disk touches."""
+        if not self._lib or handle <= 0 or not hasattr(self._lib, "vidclean_read_buffer_at"):
+            return
+        info = self.get_handle_info(handle)
+        total_size = int(info.get("size_bytes") or 0)
+        if total_size <= 0:
+            return
+        buf = (ctypes.c_uint8 * chunk_size)()
+        offset = 0
+        while offset < total_size:
+            to_read = min(chunk_size, total_size - offset)
+            got = int(self._lib.vidclean_read_buffer_at(
+                ctypes.c_int64(int(handle)),
+                ctypes.c_int64(offset),
+                buf,
+                ctypes.c_int64(to_read),
+            ))
+            if got <= 0:
+                break
+            yield bytes(memoryview(buf)[:got])
+            offset += got
+
+    # In-process registry of live VRAM master handles for zero-disk remote streaming
+    _live_streams: dict[str, dict[str, Any]] = {}
+    _live_streams_lock = threading.Lock()
+
+    def register_live_master_stream(
+        self, group_id: str, handle: int, filename: str, size_bytes: int
+    ) -> None:
+        old_handle: int | None = None
+        with self._live_streams_lock:
+            prev = self._live_streams.get(group_id)
+            if prev and int(prev.get("handle", 0)) != int(handle):
+                old_handle = int(prev["handle"])
+            self._live_streams[group_id] = {
+                "handle": int(handle),
+                "filename": filename,
+                "size_bytes": int(size_bytes),
+            }
+        if old_handle and old_handle > 0:
+            self.release_handle(old_handle)
+
+    def get_live_master_stream(self, group_id: str) -> dict[str, Any] | None:
+        with self._live_streams_lock:
+            entry = self._live_streams.get(group_id)
+            return dict(entry) if entry else None
+
+    def release_live_master_stream(self, group_id: str) -> None:
+        old_handle: int | None = None
+        with self._live_streams_lock:
+            prev = self._live_streams.pop(group_id, None)
+            if prev:
+                old_handle = int(prev.get("handle", 0))
+        if old_handle and old_handle > 0:
+            self.release_handle(old_handle)

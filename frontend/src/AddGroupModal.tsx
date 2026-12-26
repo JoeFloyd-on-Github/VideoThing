@@ -14,6 +14,8 @@ import {
   CheckCircle2,
   Circle,
   Loader2,
+  UploadCloud,
+  HardDrive,
 } from 'lucide-react';
 import PluginChainBuilder, {
   type ChainValidation,
@@ -48,6 +50,9 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
   const [files, setFiles] = useState<FsFile[]>([]);
   const [bookmarks, setBookmarks] = useState<{ label: string; path: string }[]>([]);
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
+  const [sourceOrigin, setSourceOrigin] = useState<'server' | 'remote'>('server');
+  const [localUploadFiles, setLocalUploadFiles] = useState<File[]>([]);
+  const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const [workflowMode, setWorkflowMode] = useState<WorkflowMode>('single_file');
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [batchPluginChain, setBatchPluginChain] = useState<PluginChainStep[]>([
@@ -85,6 +90,8 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
     if (open) {
       loadDir(cwd);
       setSelectedFiles([]);
+      setLocalUploadFiles([]);
+      setUploadProgress(null);
       setError(null);
       fetch('/api/lab/plugins')
         .then((r) => (r.ok ? r.json() : null))
@@ -133,17 +140,70 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
     setSelectedFiles(allPaths);
   };
 
+  const uploadOneFile = (file: File, idx: number, total: number): Promise<{ path: string; filename: string; storage: string; remote_stream: boolean }> =>
+    new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/upload-stream');
+      xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          const pct = Math.round((100 * ev.loaded) / Math.max(1, ev.total));
+          const mb = (ev.loaded / (1024 * 1024)).toFixed(0);
+          const totMb = (ev.total / (1024 * 1024)).toFixed(0);
+          setUploadProgress(`Streaming [${idx + 1}/${total}] ${file.name}: ${mb} / ${totMb} MB (${pct}%) → Server Memory`);
+        }
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            resolve(JSON.parse(xhr.responseText));
+          } catch {
+            reject(new Error('Invalid JSON response from /api/upload-stream'));
+          }
+        } else {
+          reject(new Error(`Upload failed (HTTP ${xhr.status}): ${xhr.responseText.slice(0, 200)}`));
+        }
+      };
+      xhr.onerror = () => reject(new Error(`Network error while streaming ${file.name}`));
+      xhr.send(file);
+    });
+
+  const activeCount = sourceOrigin === 'remote' ? localUploadFiles.length : selectedFiles.length;
+
   const handleStart = async () => {
-    if (selectedFiles.length === 0) return;
+    if (activeCount === 0) return;
     setSubmitting(true);
     setError(null);
+    setUploadProgress(null);
     try {
+      let targetPaths: string[] = selectedFiles;
+      const fileMeta: Record<string, { filename: string; remote_stream: boolean; storage: string }> = {};
+
+      if (sourceOrigin === 'remote') {
+        targetPaths = [];
+        for (let i = 0; i < localUploadFiles.length; i++) {
+          const f = localUploadFiles[i];
+          const res = await uploadOneFile(f, i, localUploadFiles.length);
+          targetPaths.push(res.path);
+          fileMeta[res.path] = {
+            filename: res.filename || f.name,
+            remote_stream: true,
+            storage: res.storage || 'memfd',
+          };
+        }
+        setUploadProgress('Starting GPU VRAM processing...');
+      }
+
       const backendMode = workflowMode === 'batch_auto' ? 'auto_conservative' : 'review_then_auto';
       const payload: Record<string, unknown> = {
-        files: selectedFiles,
+        files: targetPaths,
         mode: backendMode,
         processing_method: 'auto',
       };
+      if (Object.keys(fileMeta).length > 0) {
+        payload.file_meta = fileMeta;
+      }
       if (isBatch) {
         payload.plugin_chain = batchPluginChain;
       }
@@ -161,6 +221,7 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setSubmitting(false);
+      setUploadProgress(null);
     }
   };
 
@@ -282,8 +343,148 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
               minHeight: 0,
             }}
           >
-            {/* Left Column: File Browser */}
+            {/* Left Column: File Source Toggle + Browser / Remote Local File Streamer */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  onClick={() => setSourceOrigin('server')}
+                  className="btn btn-ghost"
+                  style={{
+                    flex: 1,
+                    justifyContent: 'center',
+                    fontSize: 12,
+                    padding: '6px 10px',
+                    background: sourceOrigin === 'server' ? 'rgba(56,189,248,0.16)' : 'rgba(15,23,42,0.5)',
+                    borderColor: sourceOrigin === 'server' ? '#38bdf8' : 'rgba(148,163,184,0.2)',
+                    color: sourceOrigin === 'server' ? '#f8fafc' : '#94a3b8',
+                  }}
+                >
+                  <HardDrive size={13} /> Server Disk Files
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSourceOrigin('remote')}
+                  className="btn btn-ghost"
+                  style={{
+                    flex: 1,
+                    justifyContent: 'center',
+                    fontSize: 12,
+                    padding: '6px 10px',
+                    background: sourceOrigin === 'remote' ? 'rgba(16,185,129,0.18)' : 'rgba(15,23,42,0.5)',
+                    borderColor: sourceOrigin === 'remote' ? '#10b981' : 'rgba(148,163,184,0.2)',
+                    color: sourceOrigin === 'remote' ? '#ecfdf5' : '#94a3b8',
+                  }}
+                >
+                  <UploadCloud size={13} /> Stream Local File(s) from This Computer
+                </button>
+              </div>
+
+              {sourceOrigin === 'remote' ? (
+                <div
+                  style={{
+                    border: '1.5px dashed rgba(16,185,129,0.45)',
+                    borderRadius: 10,
+                    padding: 18,
+                    background: 'rgba(10, 18, 28, 0.8)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 12,
+                    minHeight: 280,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <UploadCloud size={22} color="#34d399" />
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 13.5, color: '#f8fafc' }}>
+                        Zero-Disk Streaming to Server Memory (memfd → GPU VRAM)
+                      </div>
+                      <div style={{ fontSize: 11.5, color: '#94a3b8', marginTop: 2 }}>
+                        Select local video file(s) from your computer. Files stream directly into server RAM/VRAM without touching disk (spills to disk only if &gt; 4× free memory), and the rendered master streams back to you while lip-sync runs.
+                      </div>
+                    </div>
+                  </div>
+
+                  <label
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                      padding: '10px 14px',
+                      borderRadius: 8,
+                      cursor: 'pointer',
+                      background: 'rgba(16,185,129,0.18)',
+                      border: '1px solid #10b981',
+                      color: '#6ee7b7',
+                      fontWeight: 600,
+                      fontSize: 13,
+                      width: 'fit-content',
+                    }}
+                  >
+                    <UploadCloud size={15} /> Choose Local Video File{isBatch ? 's' : ''}...
+                    <input
+                      type="file"
+                      multiple={isBatch}
+                      accept="video/*,.mp4,.mkv,.ts,.mpg,.mpeg,.mov,.avi,.m4v"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        const list = Array.from(e.target.files || []);
+                        setLocalUploadFiles(isBatch ? list : list.slice(0, 1));
+                      }}
+                    />
+                  </label>
+
+                  {localUploadFiles.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 200, overflowY: 'auto' }}>
+                      {localUploadFiles.map((f, i) => (
+                        <div
+                          key={`${f.name}-${i}`}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            padding: '7px 10px',
+                            borderRadius: 6,
+                            background: 'rgba(15,23,42,0.7)',
+                            border: '1px solid rgba(16,185,129,0.28)',
+                            fontSize: 12.5,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                            <Film size={14} color="#34d399" />
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.name}</span>
+                          </div>
+                          <span className="mono" style={{ fontSize: 11, color: '#94a3b8', flexShrink: 0 }}>
+                            {(f.size / 1e9).toFixed(2)} GB
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {uploadProgress && (
+                    <div
+                      className="mono"
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 6,
+                        background: 'rgba(56,189,248,0.14)',
+                        border: '1px solid rgba(56,189,248,0.4)',
+                        color: '#7dd3fc',
+                        fontSize: 11.5,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                      }}
+                    >
+                      <Loader2 size={14} className="spin" />
+                      <span>{uploadProgress}</span>
+                    </div>
+                  )}
+                </div>
+              ) : (
+              <>
               {/* Bookmarks & Path Bar */}
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
                 <button className="btn btn-ghost" onClick={() => loadDir(parentPath)} style={{ padding: '4px 10px', fontSize: 12 }}>
@@ -385,6 +586,8 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
               </>
             )}
               </div>
+              </>
+              )}
             </div>
 
             {/* Right Column: Batch GPU Processor Plugin Chain (independently scrollable) */}
@@ -418,9 +621,11 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
           </div>
 
           <div style={{ fontSize: 12, color: '#94a3b8' }}>
-            Selected: <strong style={{ color: '#f8fafc' }}>{selectedFiles.length}</strong> file
-            {selectedFiles.length === 1 ? '' : 's'} — original file is left untouched; clean output saved alongside it as{' '}
-            <code className="mono">*_vidclean.mp4</code> + <code className="mono">*.vidclean.cutsheet.json</code>.
+            Selected: <strong style={{ color: '#f8fafc' }}>{activeCount}</strong> file
+            {activeCount === 1 ? '' : 's'} —{' '}
+            {sourceOrigin === 'remote'
+              ? 'streamed directly into server memory (zero disk); rendered master streams back automatically while lip-sync runs.'
+              : 'original file is left untouched; clean output saved alongside it as *_vidclean.mp4 + *.vidclean.cutsheet.json.'}
           </div>
 
           {error && (
@@ -444,16 +649,18 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
           </button>
           <button
             className="btn btn-primary"
-            disabled={selectedFiles.length === 0 || submitting || (isBatch && !batchChainValidation.valid)}
+            disabled={activeCount === 0 || submitting || (isBatch && !batchChainValidation.valid)}
             onClick={handleStart}
             style={{ display: 'flex', alignItems: 'center', gap: 8 }}
           >
             {submitting ? <Loader2 size={15} className="spin" /> : <Play size={15} />}
-            {workflowMode === 'single_file'
-              ? 'Open File & Detect Commercials'
-              : workflowMode === 'batch_auto'
-                ? `Start Auto Batch (${selectedFiles.length})`
-                : `Start Batch Review (${selectedFiles.length})`}
+            {submitting && uploadProgress
+              ? 'Streaming to Server...'
+              : workflowMode === 'single_file'
+                ? 'Open File & Detect Commercials'
+                : workflowMode === 'batch_auto'
+                  ? `Start Auto Batch (${activeCount})`
+                  : `Start Batch Review (${activeCount})`}
           </button>
         </div>
       </div>

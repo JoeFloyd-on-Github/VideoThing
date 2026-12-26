@@ -1694,10 +1694,92 @@ def run_group_pipeline(
             final_output_path = master_mp4
             colocated_info: dict[str, str] | None = None
             cutsheet_path_str: str | None = None
+            keep_vram_handle_for_stream = False
             if vram_out_handle is not None:
                 from .gpu_store import GpuVideoStore
                 from .cutsheet import finalize_colocated_output, export_cutsheet, final_output_path_for
                 gpu_store = GpuVideoStore.instance()
+
+                # Check if this job came from a remote streaming client (memfd / zero-disk mode)
+                bm_raw = db.get_artifact(group_id, "batch_meta") if hasattr(db, "get_artifact") else None
+                bm_meta = (
+                    bm_raw.get("metadata")
+                    if isinstance(bm_raw, dict) and isinstance(bm_raw.get("metadata"), dict)
+                    else (bm_raw if isinstance(bm_raw, dict) else {})
+                )
+                is_remote_stream = bool(bm_meta.get("remote_stream")) or str(base_src_path).startswith("/proc/")
+                orig_fname = str(bm_meta.get("original_filename") or Path(base_src_path).name)
+                dl_stem = Path(orig_fname).stem
+                dl_ext = Path(orig_fname).suffix or ".mp4"
+                download_name = f"{dl_stem}_vidclean{dl_ext}"
+
+                # Helper to load latest human-verified commercials list for cutsheet export
+                def _load_verified_ads() -> list[dict[str, Any]]:
+                    latest_state = db.load_full_group_state(group_id)
+                    latest_v0 = (latest_state.get("versions") or [None])[0] if isinstance(latest_state, dict) else None
+                    raw_ads = (
+                        (latest_v0 or {}).get("commercials")
+                        or versions[0].get("commercials")
+                        or (versions[0].get("analysis") or {}).get("commercials")
+                        or []
+                    )
+                    if isinstance(raw_ads, dict):
+                        return list(raw_ads.get("commercials") or [])
+                    if isinstance(raw_ads, list):
+                        return [c for c in raw_ads if isinstance(c, dict)]
+                    return []
+
+                # 1. MAKE MASTER AVAILABLE IMMEDIATELY *BEFORE* LIPSYNC ANALYSIS STARTS:
+                #    - Remote streaming mode: expose VRAM handle directly via zero-disk HTTP stream
+                #      so the remote browser starts downloading WHILE lipsync runs concurrently in VRAM!
+                #    - Local disk mode: write `<stem>_vidclean<ext>` to disk immediately so it is usable ASAP,
+                #      while lipsync still analyzes the VRAM version (never reading the disk file!).
+                if is_remote_stream:
+                    h_info = gpu_store.get_handle_info(vram_out_handle)
+                    out_sz = int(h_info.get("size_bytes") or 0)
+                    gpu_store.register_live_master_stream(group_id, vram_out_handle, download_name, out_sz)
+                    keep_vram_handle_for_stream = True
+                    stream_url = f"/api/groups/{group_id}/stream-master"
+                    assembly_report["output_path"] = f"vram://{vram_out_handle}"
+                    assembly_report["stream_ready"] = True
+                    assembly_report["stream_url"] = stream_url
+                    assembly_report["download_filename"] = download_name
+                    assembly_report["output_bytes"] = out_sz
+                    assembly_report["remote_stream"] = True
+                    master_artifact["path"] = f"vram://{vram_out_handle}"
+                    master_artifact["stream_ready"] = True
+                    master_artifact["stream_url"] = stream_url
+                    master_artifact["download_filename"] = download_name
+                    db.save_artifact(group_id, "assembled_master", master_artifact, file_path=stream_url)
+                    emit(
+                        "stage4_lipsync",
+                        f"Master ready in GPU VRAM — streaming {download_name} to remote client while running lip-sync analysis...",
+                        88.0,
+                    )
+                else:
+                    dest_dir = Path(base_src_path).parent
+                    tmp_dest = dest_dir / f".{final_output_path_for(base_src_path).name}.vidclean.tmp"
+                    if gpu_store.flush_handle_to_file(vram_out_handle, str(tmp_dest), audio_offset_ms=0.0):
+                        colocated_info = finalize_colocated_output(base_src_path, tmp_dest)
+                        final_output_path = Path(colocated_info["final_output_path"])
+                        verified_ads = _load_verified_ads()
+                        cs_p = export_cutsheet(
+                            colocated_info["preserved_original_path"],
+                            commercials=verified_ads,
+                            duration_sec=float(versions[0]["analysis"]["stream"]["duration_sec"]),
+                            processing_method=str(assembly_report.get("mode", "nvdec_cuda_repair_nvenc_vram")),
+                            lipsync_report=None,
+                        )
+                        cutsheet_path_str = str(cs_p)
+                        assembly_report["output_path"] = str(final_output_path)
+                        assembly_report["preserved_original_path"] = colocated_info["preserved_original_path"]
+                        assembly_report["cutsheet_path"] = cutsheet_path_str
+                        master_artifact["path"] = str(final_output_path)
+                        db.save_artifact(group_id, "assembled_master", master_artifact, file_path=str(final_output_path))
+                    else:
+                        gpu_store.flush_handle_to_file(vram_out_handle, str(master_mp4), audio_offset_ms=0.0)
+
+                # 2. RUN LIPSYNC STRICTLY FROM GPU VRAM (never reading the disk file!)
                 lipsync_report = verify_lipsync(
                     f"vram://{vram_out_handle}",
                     cut_boundaries_sec=cut_boundaries,
@@ -1713,36 +1795,22 @@ def run_group_pipeline(
                 lipsync_report["post_resync_mean_offset_ms"] = round(pre_mean + applied_shift, 2)
                 lipsync_report["automated_no_gate"] = True
 
-                # Write final verified & resynced MP4 ONCE directly alongside the input file,
-                # preserving the original input with `_processed_orig` postfix + saving portable cutsheet!
-                dest_dir = Path(base_src_path).parent
-                tmp_dest = dest_dir / f".{final_output_path_for(base_src_path).name}.vidclean.tmp"
-                if gpu_store.flush_handle_to_file(vram_out_handle, str(tmp_dest), audio_offset_ms=applied_shift):
-                    colocated_info = finalize_colocated_output(base_src_path, tmp_dest)
-                    final_output_path = Path(colocated_info["final_output_path"])
-                    # Load latest human-verified commercials list from DB (fallback to in-memory comm dict)
-                    latest_state = db.load_full_group_state(group_id)
-                    latest_v0 = (latest_state.get("versions") or [None])[0] if isinstance(latest_state, dict) else None
-                    raw_ads = (
-                        (latest_v0 or {}).get("commercials")
-                        or versions[0].get("commercials")
-                        or (versions[0].get("analysis") or {}).get("commercials")
-                        or []
-                    )
-                    if isinstance(raw_ads, dict):
-                        verified_ads = list(raw_ads.get("commercials") or [])
-                    elif isinstance(raw_ads, list):
-                        verified_ads = [c for c in raw_ads if isinstance(c, dict)]
-                    else:
-                        verified_ads = []
-                    cs_p = export_cutsheet(
+                # 3. For local disk jobs: if lipsync detected >=15ms drift, atomically refresh disk file
+                #    with lossless audio-shift resync and update the cutsheet + regression fixture.
+                if not is_remote_stream and colocated_info is not None:
+                    if abs(applied_shift) >= 15.0:
+                        dest_dir = Path(base_src_path).parent
+                        tmp_dest = dest_dir / f".{final_output_path_for(base_src_path).name}.vidclean.tmp"
+                        if gpu_store.flush_handle_to_file(vram_out_handle, str(tmp_dest), audio_offset_ms=applied_shift):
+                            finalize_colocated_output(base_src_path, tmp_dest)
+                    verified_ads = _load_verified_ads()
+                    export_cutsheet(
                         colocated_info["preserved_original_path"],
                         commercials=verified_ads,
                         duration_sec=float(versions[0]["analysis"]["stream"]["duration_sec"]),
                         processing_method=str(assembly_report.get("mode", "nvdec_cuda_repair_nvenc_vram")),
                         lipsync_report=lipsync_report,
                     )
-                    # Automatically record human-verified cuts + portable feature dump for regression testing
                     try:
                         from .regression_capture import capture_verified_regression_fixture
                         capture_verified_regression_fixture(
@@ -1754,14 +1822,6 @@ def run_group_pipeline(
                         )
                     except Exception:
                         pass
-                    cutsheet_path_str = str(cs_p)
-                    assembly_report["output_path"] = str(final_output_path)
-                    assembly_report["preserved_original_path"] = colocated_info["preserved_original_path"]
-                    assembly_report["cutsheet_path"] = cutsheet_path_str
-                    master_artifact["path"] = str(final_output_path)
-                    db.save_artifact(group_id, "assembled_master", master_artifact, file_path=str(final_output_path))
-                else:
-                    gpu_store.flush_handle_to_file(vram_out_handle, str(master_mp4), audio_offset_ms=applied_shift)
             else:
                 lipsync_report = verify_lipsync(
                     str(ram_master_mp4),
@@ -1804,7 +1864,7 @@ def run_group_pipeline(
                 "cutsheet_path": cutsheet_path_str,
             })
         finally:
-            if vram_out_handle is not None:
+            if vram_out_handle is not None and not keep_vram_handle_for_stream:
                 try:
                     from .gpu_store import GpuVideoStore
                     GpuVideoStore.instance().release_handle(vram_out_handle)

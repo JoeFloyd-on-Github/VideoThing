@@ -182,6 +182,9 @@ interface FullGroup {
   }>;
   lossless_master?: {
     path?: string;
+    stream_ready?: boolean;
+    stream_url?: string;
+    download_filename?: string;
     assembly_report?: {
       mode?: string;
       fps?: number;
@@ -193,6 +196,10 @@ interface FullGroup {
       output_path?: string;
       preserved_original_path?: string;
       cutsheet_path?: string;
+      stream_ready?: boolean;
+      stream_url?: string;
+      download_filename?: string;
+      remote_stream?: boolean;
     };
   } | null;
   lipsync_proof?: {
@@ -465,6 +472,7 @@ export default function App() {
   const [chainEvalLoading, setChainEvalLoading] = useState(false);
   const [chainEvalRes, setChainEvalRes] = useState<any>(null);
   const hydratedChainForGroupRef = useRef<string>('');
+  const autoStreamedRef = useRef<Set<string>>(new Set());
 
   // Live stream preview tick & fullscreen live monitor
   const [liveTick, setLiveTick] = useState<number>(0);
@@ -479,6 +487,28 @@ export default function App() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [fullscreenLive]);
+
+  // Online streaming mode: automatically start streaming the rendered master from GPU VRAM
+  // to the remote client AS SOON AS rendering finishes (concurrently while lip-sync runs!)
+  useEffect(() => {
+    const gid = group?.group_id;
+    const lm = group?.lossless_master;
+    const ar = lm?.assembly_report;
+    const isStreamReady = Boolean(lm?.stream_ready || ar?.stream_ready);
+    const streamUrl = lm?.stream_url || ar?.stream_url;
+    const dlName = lm?.download_filename || ar?.download_filename || `${gid || 'master'}_vidclean.mp4`;
+    if (!gid || !isStreamReady || !streamUrl) return;
+    const key = `${gid}:${lm?.path || streamUrl}`;
+    if (autoStreamedRef.current.has(key)) return;
+    autoStreamedRef.current.add(key);
+    const a = document.createElement('a');
+    a.href = streamUrl;
+    a.download = dlName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setBusyMsg(`Streaming ${dlName} directly from GPU VRAM while lip-sync analysis runs...`);
+  }, [group?.group_id, group?.lossless_master?.stream_ready, group?.lossless_master?.stream_url, group?.lossless_master?.path]);
 
   const fetchGroups = async () => {
     try {
@@ -2147,14 +2177,24 @@ export default function App() {
                 )}
 
                 {group.lossless_master?.assembly_report?.output_path && (
-                  <div className="mono" style={{ fontSize: 12, color: '#cbd5e1', background: 'rgba(15,23,42,0.7)', padding: 12, borderRadius: 8 }}>
-                    <div><strong>Final Output:</strong> {group.lossless_master.assembly_report.output_path}</div>
-                    {group.lossless_master.assembly_report.preserved_original_path && (
-                      <div style={{ marginTop: 4 }}><strong>Original Source (Untouched):</strong> {group.lossless_master.assembly_report.preserved_original_path}</div>
-                    )}
-                    {group.lossless_master.assembly_report.cutsheet_path && (
-                      <div style={{ marginTop: 4 }}><strong>Portable Cutsheet:</strong> {group.lossless_master.assembly_report.cutsheet_path}</div>
-                    )}
+                  <div className="mono" style={{ fontSize: 12, color: '#cbd5e1', background: 'rgba(15,23,42,0.7)', padding: 12, borderRadius: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                    <div>
+                      <div><strong>Final Output:</strong> {group.lossless_master.assembly_report.output_path}</div>
+                      {group.lossless_master.assembly_report.preserved_original_path && (
+                        <div style={{ marginTop: 4 }}><strong>Original Source (Untouched):</strong> {group.lossless_master.assembly_report.preserved_original_path}</div>
+                      )}
+                      {group.lossless_master.assembly_report.cutsheet_path && (
+                        <div style={{ marginTop: 4 }}><strong>Portable Cutsheet:</strong> {group.lossless_master.assembly_report.cutsheet_path}</div>
+                      )}
+                    </div>
+                    <a
+                      href={group.lossless_master.stream_url || `/api/groups/${encodeURIComponent(group.group_id)}/stream-master`}
+                      download={group.lossless_master.download_filename || `${group.title}_vidclean.mp4`}
+                      className="btn btn-primary"
+                      style={{ textDecoration: 'none', fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}
+                    >
+                      <Play size={13} /> Stream / Download Master
+                    </a>
                   </div>
                 )}
               </div>
