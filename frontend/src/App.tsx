@@ -34,6 +34,11 @@ interface GroupSummary {
   current_stage: string;
   progress_pct: number;
   last_error?: string | null;
+  batch_id?: string;
+  batch_label?: string;
+  batch_mode?: string;
+  batch_size?: number;
+  batch_index?: number;
 }
 
 interface LiveTelemetry {
@@ -885,14 +890,44 @@ export default function App() {
     await fetchGroupDetail(gid);
   };
 
-  const deleteJob = async (gid: string) => {
-    await fetch(`/api/groups/${gid}`, { method: 'DELETE' });
-    if (selectedId === gid) {
+  const stopBatch = async (batchId: string) => {
+    await fetch(`/api/batches/${encodeURIComponent(batchId)}/cancel`, { method: 'POST' });
+    await fetchGroups();
+    if (selectedId) await fetchGroupDetail(selectedId);
+  };
+
+  const deleteBatch = async (batchId: string, memberIds: string[]) => {
+    await fetch(`/api/batches/${encodeURIComponent(batchId)}`, { method: 'DELETE' });
+    if (memberIds.includes(selectedId)) {
       setSelectedId('');
       setGroup(null);
     }
     await fetchGroups();
   };
+
+  // Everything is a batch; single files are simply a batch of 1
+  const batches = (() => {
+    const map = new Map<string, { batchId: string; label: string; mode: string; items: GroupSummary[] }>();
+    for (const g of groups) {
+      const bid = g.batch_id || g.group_id;
+      let entry = map.get(bid);
+      if (!entry) {
+        entry = {
+          batchId: bid,
+          label: g.batch_label || g.title,
+          mode: g.batch_mode || 'single',
+          items: [],
+        };
+        map.set(bid, entry);
+      }
+      entry.items.push(g);
+    }
+    const list = Array.from(map.values());
+    for (const b of list) {
+      b.items.sort((a, c) => (a.batch_index || 0) - (c.batch_index || 0));
+    }
+    return list;
+  })();
 
   const activeLabMethod = labData?.methods.find((m) => m.id === activeLabMethodId) || labData?.methods[0] || null;
   const telem = group?.live_telemetry;
@@ -934,43 +969,151 @@ export default function App() {
         </button>
 
         <div style={{ fontSize: 11, textTransform: 'uppercase', color: '#64748b', letterSpacing: 0.8, marginTop: 4 }}>
-          Video Queue ({groups.length})
+          Batches ({batches.length}) · {groups.length} file{groups.length === 1 ? '' : 's'}
         </div>
 
-        <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
-          {groups.map((g) => {
-            const active = g.group_id === selectedId;
+        <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {batches.map((b) => {
+            const isMulti = b.items.length > 1;
+            const activeStatuses = new Set(['QUEUED', 'SCANNING', 'AI_JUDGING', 'ALIGNED', 'ASSEMBLING', 'REMAPPING', 'RENDERING', 'LIPSYNC_CHECK']);
+            const batchRunning = b.items.some((it) => activeStatuses.has(it.status));
+            const doneCount = b.items.filter((it) => it.status === 'COMPLETED' || it.status === 'READY_FOR_SIGNOFF').length;
+            const memberIds = b.items.map((it) => it.group_id);
+
+            if (!isMulti) {
+              const g = b.items[0];
+              const active = g.group_id === selectedId;
+              return (
+                <div
+                  key={b.batchId}
+                  onClick={() => setSelectedId(g.group_id)}
+                  style={{
+                    padding: '10px 10px',
+                    borderRadius: 8,
+                    cursor: 'pointer',
+                    background: active ? 'rgba(56, 189, 248, 0.14)' : 'rgba(15, 23, 42, 0.5)',
+                    border: active ? '1px solid rgba(56,189,248,0.45)' : '1px solid rgba(148,163,184,0.1)',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {g.title}
+                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+                      {batchRunning && (
+                        <button
+                          className="btn btn-ghost"
+                          title="Stop processing"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            stopBatch(b.batchId);
+                          }}
+                          style={{ padding: 3 }}
+                        >
+                          <Square size={11} color="#f87171" />
+                        </button>
+                      )}
+                      <button
+                        className="btn btn-ghost"
+                        title="Remove from queue (preserves source files)"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteBatch(b.batchId, memberIds);
+                        }}
+                        style={{ padding: 3 }}
+                      >
+                        <Trash2 size={12} color="#94a3b8" />
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11, color: '#94a3b8' }}>
+                    <span>{g.status}</span>
+                    <span className="mono">{Math.round(g.progress_pct || 0)}%</span>
+                  </div>
+                </div>
+              );
+            }
+
+            // Multi-file Batch Card (cancel or remove entire batch in 1 click)
+            const containsSelected = memberIds.includes(selectedId);
             return (
               <div
-                key={g.group_id}
-                onClick={() => setSelectedId(g.group_id)}
+                key={b.batchId}
                 style={{
-                  padding: '10px 10px',
-                  borderRadius: 8,
-                  cursor: 'pointer',
-                  background: active ? 'rgba(56, 189, 248, 0.14)' : 'rgba(15, 23, 42, 0.5)',
-                  border: active ? '1px solid rgba(56,189,248,0.45)' : '1px solid rgba(148,163,184,0.1)',
+                  borderRadius: 9,
+                  background: containsSelected ? 'rgba(56, 189, 248, 0.08)' : 'rgba(15, 23, 42, 0.62)',
+                  border: containsSelected ? '1px solid rgba(56,189,248,0.42)' : '1px solid rgba(168,85,247,0.28)',
+                  overflow: 'hidden',
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                  <span style={{ fontSize: 12.5, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {g.title}
-                  </span>
-                  <button
-                    className="btn btn-ghost"
-                    title="Remove from queue (preserves source files)"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      deleteJob(g.group_id);
-                    }}
-                    style={{ padding: 3 }}
-                  >
-                    <Trash2 size={12} color="#94a3b8" />
-                  </button>
+                <div
+                  style={{
+                    padding: '8px 10px',
+                    background: 'rgba(15, 23, 42, 0.85)',
+                    borderBottom: '1px solid rgba(148,163,184,0.12)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <Layers size={12} color={b.mode === 'auto_conservative' ? '#34d399' : '#c084fc'} />
+                      <span style={{ fontSize: 12, fontWeight: 700, color: '#f8fafc', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {b.label}
+                      </span>
+                    </div>
+                    <div className="mono" style={{ fontSize: 10, color: '#94a3b8', marginTop: 2 }}>
+                      {b.mode === 'auto_conservative' ? 'AUTO' : 'REVIEW'} · {doneCount}/{b.items.length} done
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 3, flexShrink: 0 }}>
+                    {batchRunning && (
+                      <button
+                        className="btn btn-ghost"
+                        title="Stop entire batch"
+                        onClick={() => stopBatch(b.batchId)}
+                        style={{ padding: '3px 5px', fontSize: 10, color: '#fca5a5', borderColor: 'rgba(239,68,68,0.4)' }}
+                      >
+                        <Square size={10} /> Stop
+                      </button>
+                    )}
+                    <button
+                      className="btn btn-ghost"
+                      title="Remove entire batch (preserves source video files)"
+                      onClick={() => deleteBatch(b.batchId, memberIds)}
+                      style={{ padding: 4 }}
+                    >
+                      <Trash2 size={12} color="#f87171" />
+                    </button>
+                  </div>
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4, fontSize: 11, color: '#94a3b8' }}>
-                  <span>{g.status}</span>
-                  <span className="mono">{Math.round(g.progress_pct || 0)}%</span>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2, padding: 5 }}>
+                  {b.items.map((g) => {
+                    const active = g.group_id === selectedId;
+                    return (
+                      <div
+                        key={g.group_id}
+                        onClick={() => setSelectedId(g.group_id)}
+                        style={{
+                          padding: '6px 8px',
+                          borderRadius: 6,
+                          cursor: 'pointer',
+                          background: active ? 'rgba(56, 189, 248, 0.18)' : 'transparent',
+                          border: active ? '1px solid rgba(56,189,248,0.45)' : '1px solid transparent',
+                        }}
+                      >
+                        <div style={{ fontSize: 11.5, fontWeight: active ? 700 : 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {g.title}
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 2, fontSize: 10, color: '#94a3b8' }}>
+                          <span>{g.status}</span>
+                          <span className="mono">{Math.round(g.progress_pct || 0)}%</span>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             );

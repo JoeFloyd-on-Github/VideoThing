@@ -328,9 +328,75 @@ def get_system_status() -> dict[str, Any]:
     }
 
 
+_CANCELLED_BATCHES_LOCK = threading.Lock()
+_CANCELLED_BATCHES: set[str] = set()
+
+
+def _attach_batch_meta(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach batch_id / batch_label / batch_mode / batch_size to every group summary (single files = batch of 1)."""
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        gid = row["group_id"]
+        bm_art = db.get_artifact(gid, "batch_meta")
+        bm = (
+            bm_art.get("metadata")
+            if isinstance(bm_art, dict) and isinstance(bm_art.get("metadata"), dict)
+            else (bm_art if isinstance(bm_art, dict) else {})
+        )
+        enriched = dict(row)
+        enriched["batch_id"] = str(bm.get("batch_id") or gid)
+        enriched["batch_label"] = str(bm.get("batch_label") or row.get("title") or gid)
+        enriched["batch_mode"] = str(bm.get("mode") or "single")
+        enriched["batch_size"] = int(bm.get("batch_size") or 1)
+        enriched["batch_index"] = int(bm.get("batch_index") or 0)
+        out.append(enriched)
+    return out
+
+
+def _group_ids_for_batch(batch_id: str) -> list[str]:
+    return [g["group_id"] for g in _attach_batch_meta(db.list_groups()) if g["batch_id"] == batch_id]
+
+
 @app.get("/api/groups")
 def list_groups() -> list[dict[str, Any]]:
-    return db.list_groups()
+    return _attach_batch_meta(db.list_groups())
+
+
+@app.post("/api/batches/{batch_id}/cancel")
+def cancel_batch(batch_id: str) -> dict[str, Any]:
+    """Cancel an entire batch (1 or more files) in a single step — stops active GPU jobs & cancels queued items."""
+    with _CANCELLED_BATCHES_LOCK:
+        _CANCELLED_BATCHES.add(batch_id)
+    gids = _group_ids_for_batch(batch_id)
+    if not gids:
+        raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found")
+    cancelled: list[str] = []
+    for gid in gids:
+        try:
+            cancel_group_processing(gid, db=db)
+            db.update_group_status(gid, "CANCELLED", "cancelled", 0.0, last_error="Batch stopped by user")
+            cancelled.append(gid)
+        except Exception:
+            pass
+    return {"batch_id": batch_id, "cancelled_group_ids": cancelled, "count": len(cancelled)}
+
+
+@app.delete("/api/batches/{batch_id}")
+def delete_batch(batch_id: str, delete_artifacts: bool = True) -> dict[str, Any]:
+    """Cancel and remove an entire batch (1 or more files) in one step. Source video files are NEVER touched."""
+    with _CANCELLED_BATCHES_LOCK:
+        _CANCELLED_BATCHES.add(batch_id)
+    gids = _group_ids_for_batch(batch_id)
+    if not gids:
+        raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found")
+    deleted: list[str] = []
+    for gid in gids:
+        try:
+            delete_group(gid, delete_artifacts=delete_artifacts)
+            deleted.append(gid)
+        except Exception:
+            pass
+    return {"batch_id": batch_id, "deleted_group_ids": deleted, "count": len(deleted)}
 
 
 @app.get("/api/groups/{group_id}")
@@ -1427,8 +1493,12 @@ def create_batch_jobs(body: dict[str, Any]):
     if not valid_files:
         raise HTTPException(status_code=404, detail="None of the selected files exist on disk")
 
+    import uuid as _uuid
+    batch_id = f"batch_{int(time.time())}_{_uuid.uuid4().hex[:6]}"
+    batch_label = Path(valid_files[0]).stem if len(valid_files) == 1 else f"Batch ({len(valid_files)} files)"
+
     created_ids: list[str] = []
-    for fpath in valid_files:
+    for idx, fpath in enumerate(valid_files):
         p = Path(fpath)
         base_id = "".join(c if c.isalnum() else "_" for c in p.stem.lower()).strip("_")[:48] or "video"
         gid = base_id
@@ -1440,12 +1510,30 @@ def create_batch_jobs(body: dict[str, Any]):
         db.update_group_status(gid, "QUEUED", "queued", 0.0)
         if batch_processing_choice is not None:
             db.save_artifact(gid, "processing_choice", batch_processing_choice)
-        db.save_artifact(gid, "batch_meta", {"mode": mode, "source_path": fpath})
+        db.save_artifact(
+            gid,
+            "batch_meta",
+            {
+                "batch_id": batch_id,
+                "batch_label": batch_label,
+                "batch_size": len(valid_files),
+                "batch_index": idx,
+                "mode": mode if len(valid_files) > 1 or mode == "auto_conservative" else "single",
+                "source_path": fpath,
+            },
+        )
         created_ids.append(gid)
+
+    def _is_batch_cancelled() -> bool:
+        with _CANCELLED_BATCHES_LOCK:
+            return batch_id in _CANCELLED_BATCHES
 
     def _batch_worker() -> None:
         from vidclean_ai.cutsheet import load_cutsheet_if_present
         for gid, fpath in zip(created_ids, valid_files):
+            if _is_batch_cancelled():
+                db.update_group_status(gid, "CANCELLED", "cancelled", 0.0, last_error="Batch stopped by user")
+                continue
             try:
                 p = Path(fpath)
                 _cs = load_cutsheet_if_present(p)
@@ -1459,6 +1547,9 @@ def create_batch_jobs(body: dict[str, Any]):
                     resume=False,
                     pause_before_stage4=True,
                 )
+                if _is_batch_cancelled():
+                    db.update_group_status(gid, "CANCELLED", "cancelled", 0.0, last_error="Batch stopped by user")
+                    continue
                 if mode == "auto_conservative":
                     # Mode 1: shrink any uncertain commercial boundaries inward, then auto-finish!
                     gstate = db.load_full_group_state(gid)
@@ -1480,6 +1571,9 @@ def create_batch_jobs(body: dict[str, Any]):
                         if dur_s > cur_t + 0.5:
                             segs.append({"start_sec": round(cur_t, 3), "end_sec": round(dur_s, 3)})
                         db.update_version_commercials(gid, v0["version_id"], shrunk_ads, segs)
+                    if _is_batch_cancelled():
+                        db.update_group_status(gid, "CANCELLED", "cancelled", 0.0, last_error="Batch stopped by user")
+                        continue
                     run_group_pipeline(
                         group_id=gid,
                         title=p.stem,
@@ -1490,12 +1584,18 @@ def create_batch_jobs(body: dict[str, Any]):
                         resume=True,
                         pause_before_stage4=False,
                     )
-                    db.update_group_status(gid, "COMPLETED", "completed", 100.0)
+                    if not _is_batch_cancelled():
+                        db.update_group_status(gid, "COMPLETED", "completed", 100.0)
             except Exception as exc:
-                db.update_group_status(gid, "FAILED", "failed", 0.0, last_error=str(exc))
+                if _is_batch_cancelled():
+                    db.update_group_status(gid, "CANCELLED", "cancelled", 0.0, last_error="Batch stopped by user")
+                else:
+                    db.update_group_status(gid, "FAILED", "failed", 0.0, last_error=str(exc))
 
-    threading.Thread(target=_batch_worker, daemon=True, name=f"vidclean-batch-{mode}").start()
+    threading.Thread(target=_batch_worker, daemon=True, name=f"vidclean-batch-{batch_id}").start()
     return {
+        "batch_id": batch_id,
+        "batch_label": batch_label,
         "batch_mode": mode,
         "group_ids": created_ids,
         "count": len(created_ids),
