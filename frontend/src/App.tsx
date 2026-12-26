@@ -1538,8 +1538,28 @@ export default function App() {
               </div>
             )}
 
+            {/* Fixed non-layout-shifting status toast (zero CLS) */}
             {busyMsg && (
-              <div style={{ padding: '8px 12px', borderRadius: 8, background: 'rgba(56,189,248,0.12)', color: '#7dd3fc', fontSize: 12.5 }}>
+              <div
+                role="status"
+                aria-live="polite"
+                style={{
+                  position: 'fixed',
+                  bottom: 20,
+                  right: 24,
+                  zIndex: 2500,
+                  maxWidth: 460,
+                  padding: '10px 14px',
+                  borderRadius: 10,
+                  background: 'rgba(15, 23, 42, 0.94)',
+                  border: '1px solid rgba(56, 189, 248, 0.55)',
+                  boxShadow: '0 10px 28px rgba(0, 0, 0, 0.55)',
+                  color: '#7dd3fc',
+                  fontSize: 12.5,
+                  fontWeight: 500,
+                  pointerEvents: 'none',
+                }}
+              >
                 {busyMsg}
               </div>
             )}
