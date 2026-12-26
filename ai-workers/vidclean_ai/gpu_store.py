@@ -119,6 +119,24 @@ class GpuVideoStore:
             ]
             lib.vidclean_remaster_handle_chain.restype = ctypes.c_void_p
 
+            if hasattr(lib, "vidclean_remaster_handle_chain_meta"):
+                lib.vidclean_remaster_handle_chain_meta.argtypes = [
+                    ctypes.c_int64,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    VIDCLEAN_PROGRESS_CB,
+                    ctypes.c_void_p,
+                ]
+                lib.vidclean_remaster_handle_chain_meta.restype = ctypes.c_void_p
+
+            if hasattr(lib, "vidclean_scan_syntax_handle"):
+                lib.vidclean_scan_syntax_handle.argtypes = [ctypes.c_int64]
+                lib.vidclean_scan_syntax_handle.restype = ctypes.c_void_p
+
             lib.vidclean_flush_buffer_to_file.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_double]
             lib.vidclean_flush_buffer_to_file.restype = ctypes.c_int
 
@@ -303,12 +321,15 @@ class GpuVideoStore:
         compute_gpu: int = 0,
         prefer_storage_gpu: int = -1,
         progress_cb: Callable[[int, int, float, float, float, str], None] | None = None,
+        metadata: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Execute an ordered chain of versioned GPU processor `.so` plugins purely in GPU VRAM."""
         info = self.ingest_file(video_path, prefer_storage_gpu=prefer_storage_gpu)
         src_handle = int(info["handle"])
         seg_json = json.dumps([[float(s), float(e)] for s, e in keep_segments]).encode("utf-8")
         chain_json = json.dumps(plugin_chain).encode("utf-8")
+        meta_json = json.dumps(metadata).encode("utf-8") if metadata else None
+        use_meta = bool(meta_json and hasattr(self._lib, "vidclean_remaster_handle_chain_meta"))
         if progress_cb is not None:
             def _cb(f: int, tot: int, fps: float, pts: float, dur: float, lbl: bytes, _ud: Any) -> None:
                 try:
@@ -316,20 +337,45 @@ class GpuVideoStore:
                 except Exception:
                     pass
             c_cb = VIDCLEAN_PROGRESS_CB(_cb)
-            ptr = self._lib.vidclean_remaster_handle_chain(
-                src_handle, seg_json, chain_json,
-                int(target_bitrate_kbps), int(compute_gpu), int(prefer_storage_gpu),
-                c_cb, None,
-            )
+            if use_meta:
+                ptr = self._lib.vidclean_remaster_handle_chain_meta(
+                    src_handle, seg_json, chain_json, meta_json,
+                    int(target_bitrate_kbps), int(compute_gpu), int(prefer_storage_gpu),
+                    c_cb, None,
+                )
+            else:
+                ptr = self._lib.vidclean_remaster_handle_chain(
+                    src_handle, seg_json, chain_json,
+                    int(target_bitrate_kbps), int(compute_gpu), int(prefer_storage_gpu),
+                    c_cb, None,
+                )
         else:
-            ptr = self._lib.vidclean_remaster_handle_chain(
-                src_handle, seg_json, chain_json,
-                int(target_bitrate_kbps), int(compute_gpu), int(prefer_storage_gpu),
-                VIDCLEAN_PROGRESS_CB(), None,
-            )
+            if use_meta:
+                ptr = self._lib.vidclean_remaster_handle_chain_meta(
+                    src_handle, seg_json, chain_json, meta_json,
+                    int(target_bitrate_kbps), int(compute_gpu), int(prefer_storage_gpu),
+                    VIDCLEAN_PROGRESS_CB(), None,
+                )
+            else:
+                ptr = self._lib.vidclean_remaster_handle_chain(
+                    src_handle, seg_json, chain_json,
+                    int(target_bitrate_kbps), int(compute_gpu), int(prefer_storage_gpu),
+                    VIDCLEAN_PROGRESS_CB(), None,
+                )
         res = self._take_json_ptr(ptr)
         if "error" in res:
             raise RuntimeError(f"GPU plugin chain remaster failed: {res['error']}")
+        return res
+
+    def scan_syntax_from_vram(self, video_path: str, prefer_storage_gpu: int = -1) -> dict[str, Any]:
+        """Run zero-disk C++ bitstream syntax + PTS gap scan + deterministic stream_uid from VRAM."""
+        if not self._lib or not hasattr(self._lib, "vidclean_scan_syntax_handle"):
+            raise RuntimeError("vidclean_scan_syntax_handle is not available in libvidclean_core.so")
+        info = self.ingest_file(video_path, prefer_storage_gpu=prefer_storage_gpu)
+        handle = int(info["handle"])
+        res = self._take_json_ptr(self._lib.vidclean_scan_syntax_handle(ctypes.c_int64(handle)))
+        if "error" in res:
+            raise RuntimeError(f"Syntax scan failed: {res['error']}")
         return res
 
     def extract_frame_jpeg(

@@ -85,6 +85,23 @@ char* vidclean_remaster_handle_chain(
     void* user_data
 );
 
+// Same as vidclean_remaster_handle_chain, plus optional JSON dict of custom MP4 metadata tags
+// (vidclean_stream_uid, vidclean_content_fp, vidclean_parent_uid, vidclean_pipeline).
+char* vidclean_remaster_handle_chain_meta(
+    int64_t src_handle,
+    const char* segments_json,
+    const char* plugin_chain_json,
+    const char* metadata_json,
+    int target_bitrate_kbps,
+    int compute_gpu,
+    int prefer_storage_gpu,
+    VidcleanProgressCb progress_cb,
+    void* user_data
+);
+
+// Fast zero-disk bitstream syntax + container integrity + PTS gap scanner + deterministic `stream_uid`.
+char* vidclean_scan_syntax_handle(int64_t handle);
+
 // Flush a resident TieredMemoryBuffer to disk ONCE, optionally shifting audio timestamps losslessly
 // by `audio_offset_ms` in memory (if |audio_offset_ms| >= 15 ms). Returns 1 on success, 0 on failure.
 int vidclean_flush_buffer_to_file(int64_t handle, const char* out_path, double audio_offset_ms);

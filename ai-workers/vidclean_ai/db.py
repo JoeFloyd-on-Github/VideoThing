@@ -165,6 +165,39 @@ class VidCleanDB:
                     PRIMARY KEY (group_id, kind),
                     FOREIGN KEY (group_id) REFERENCES media_groups(group_id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS video_fingerprints (
+                    stream_uid TEXT PRIMARY KEY,
+                    group_id TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'source',
+                    content_fp TEXT NOT NULL DEFAULT '',
+                    video_phashes_json TEXT NOT NULL DEFAULT '[]',
+                    audio_fp TEXT NOT NULL DEFAULT '',
+                    parent_stream_uid TEXT,
+                    duration_sec REAL NOT NULL DEFAULT 0.0,
+                    width INTEGER NOT NULL DEFAULT 0,
+                    height INTEGER NOT NULL DEFAULT 0,
+                    video_codec TEXT NOT NULL DEFAULT '',
+                    audio_codec TEXT NOT NULL DEFAULT '',
+                    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_vfp_group ON video_fingerprints(group_id);
+                CREATE INDEX IF NOT EXISTS idx_vfp_content ON video_fingerprints(content_fp);
+
+                CREATE TABLE IF NOT EXISTS diagnostic_reports (
+                    group_id TEXT NOT NULL,
+                    report_type TEXT NOT NULL,
+                    stream_uid TEXT NOT NULL DEFAULT '',
+                    schema_version INTEGER NOT NULL DEFAULT 1,
+                    summary_json TEXT NOT NULL,
+                    report_json TEXT NOT NULL,
+                    file_path TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (group_id, report_type),
+                    FOREIGN KEY (group_id) REFERENCES media_groups(group_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_diag_stream_uid ON diagnostic_reports(stream_uid);
                 """
             )
 
@@ -756,7 +789,184 @@ class VidCleanDB:
             row = conn.execute("SELECT 1 FROM media_groups WHERE group_id = ?", (group_id,)).fetchone()
             if not row:
                 return False
-            for tbl in ("artifacts", "processing_runs", "decisions", "defects", "versions", "media_groups"):
+            for tbl in ("diagnostic_reports", "video_fingerprints", "artifacts", "processing_runs", "decisions", "defects", "versions", "media_groups"):
                 conn.execute(f"DELETE FROM {tbl} WHERE group_id = ?", (group_id,))
             conn.commit()
             return True
+
+    # === Content-Addressable Video Fingerprints & Diagnostic Reports ===
+    def save_fingerprint(
+        self,
+        stream_uid: str,
+        group_id: str,
+        *,
+        role: str = "source",
+        content_fp: str = "",
+        video_phashes: list[str] | None = None,
+        audio_fp: str = "",
+        parent_stream_uid: str | None = None,
+        duration_sec: float = 0.0,
+        width: int = 0,
+        height: int = 0,
+        video_codec: str = "",
+        audio_codec: str = "",
+        file_size_bytes: int = 0,
+    ) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO video_fingerprints (
+                    stream_uid, group_id, role, content_fp, video_phashes_json, audio_fp,
+                    parent_stream_uid, duration_sec, width, height, video_codec, audio_codec,
+                    file_size_bytes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    stream_uid, group_id, role, content_fp,
+                    json.dumps(video_phashes or []), audio_fp, parent_stream_uid,
+                    float(duration_sec), int(width), int(height),
+                    str(video_codec), str(audio_codec), int(file_size_bytes), now,
+                ),
+            )
+            conn.commit()
+
+    def get_fingerprint_for_group(self, group_id: str, role: str = "source") -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM video_fingerprints WHERE group_id = ? AND role = ? ORDER BY created_at DESC LIMIT 1",
+                (group_id, role),
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            try:
+                d["video_phashes"] = json.loads(d.pop("video_phashes_json", "[]") or "[]")
+            except Exception:
+                d["video_phashes"] = []
+            return d
+
+    def find_matching_content_versions(
+        self,
+        stream_uid: str,
+        video_phashes: list[str],
+        max_hamming_ratio: float = 0.16,
+    ) -> list[dict[str, Any]]:
+        """Find other recordings/outputs in SQLite whose perceptual video pHashes match this content."""
+        if not video_phashes:
+            return []
+        try:
+            src_ints = [int(h, 16) for h in video_phashes if h]
+        except Exception:
+            return []
+        if not src_ints:
+            return []
+
+        matches: list[dict[str, Any]] = []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT vf.*, mg.title AS group_title
+                FROM video_fingerprints vf
+                LEFT JOIN media_groups mg ON mg.group_id = vf.group_id
+                WHERE vf.stream_uid != ? AND vf.video_phashes_json != '[]'
+                """,
+                (stream_uid,),
+            ).fetchall()
+            for r in rows:
+                try:
+                    other_hex = json.loads(r["video_phashes_json"] or "[]")
+                    other_ints = [int(h, 16) for h in other_hex if h]
+                except Exception:
+                    continue
+                if not other_ints:
+                    continue
+                # Compare every landmark against its closest match in the other fingerprint
+                # (robust to commercial-cut vs. uncut duration differences!)
+                dists = []
+                for a in src_ints[::2]:
+                    best = min((a ^ b).bit_count() for b in other_ints)
+                    dists.append(best / 64.0)
+                if not dists:
+                    continue
+                dists.sort()
+                # Median of best-half landmark distances handles uncut vs. commercial-removed cleanly
+                med_ratio = dists[len(dists) // 3]
+                if med_ratio <= max_hamming_ratio:
+                    matches.append({
+                        "stream_uid": r["stream_uid"],
+                        "group_id": r["group_id"],
+                        "group_title": r["group_title"] or r["group_id"],
+                        "role": r["role"],
+                        "content_fp": r["content_fp"],
+                        "duration_sec": r["duration_sec"],
+                        "resolution": f"{r['width']}x{r['height']}",
+                        "similarity_pct": round((1.0 - med_ratio) * 100.0, 1),
+                    })
+        matches.sort(key=lambda x: x["similarity_pct"], reverse=True)
+        return matches
+
+    def save_diagnostic_report(
+        self,
+        group_id: str,
+        report_type: str,
+        stream_uid: str,
+        summary: dict[str, Any],
+        report: dict[str, Any],
+        file_path: str | None = None,
+        schema_version: int = 1,
+    ) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO diagnostic_reports (
+                    group_id, report_type, stream_uid, schema_version,
+                    summary_json, report_json, file_path, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    group_id, report_type, stream_uid, int(schema_version),
+                    json.dumps(summary), json.dumps(report), file_path, now,
+                ),
+            )
+            conn.commit()
+
+    def get_diagnostic_report(self, group_id: str, report_type: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM diagnostic_reports WHERE group_id = ? AND report_type = ?",
+                (group_id, report_type),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "group_id": row["group_id"],
+                "report_type": row["report_type"],
+                "stream_uid": row["stream_uid"],
+                "schema_version": row["schema_version"],
+                "summary": json.loads(row["summary_json"] or "{}"),
+                "report": json.loads(row["report_json"] or "{}"),
+                "file_path": row["file_path"],
+                "updated_at": row["updated_at"],
+            }
+
+    def get_diagnostic_reports(self, group_id: str) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM diagnostic_reports WHERE group_id = ?",
+                (group_id,),
+            ).fetchall()
+            for row in rows:
+                out[row["report_type"]] = {
+                    "group_id": row["group_id"],
+                    "report_type": row["report_type"],
+                    "stream_uid": row["stream_uid"],
+                    "schema_version": row["schema_version"],
+                    "summary": json.loads(row["summary_json"] or "{}"),
+                    "report": json.loads(row["report_json"] or "{}"),
+                    "file_path": row["file_path"],
+                    "updated_at": row["updated_at"],
+                }
+        return out

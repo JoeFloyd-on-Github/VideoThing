@@ -25,7 +25,7 @@ import PluginChainBuilder, {
   type PluginInfo,
 } from './PluginChainBuilder';
 
-type TabId = 'commercials' | 'processing' | 'output' | 'lipsync';
+type TabId = 'commercials' | 'processing' | 'output' | 'lipsync' | 'diagnostics';
 
 interface GroupSummary {
   group_id: string;
@@ -664,6 +664,9 @@ export default function App() {
   } | null>(null);
   const [recheckLoading, setRecheckLoading] = useState(false);
   const [recheckReport, setRecheckReport] = useState<CommercialRecheckReport | null>(null);
+  const [diagData, setDiagData] = useState<any>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagOpts, setDiagOpts] = useState({ run_syntax: true, run_dropouts: true, run_bugs: true });
 
   // Processing Lab state
   const [labData, setLabData] = useState<ProcessingLabData | null>(null);
@@ -828,9 +831,16 @@ export default function App() {
     setLabData(null);
     setSkipAbOverride(false);
     setRecheckReport(null);
+    setDiagData(null);
     setScrubTs(null);
     setTimelineMenu(null);
     fetchGroupDetail(selectedId);
+    fetch(`/api/groups/${encodeURIComponent(selectedId)}/diagnostics`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setDiagData(d);
+      })
+      .catch(() => {});
     const t = setInterval(() => {
       fetchGroupDetail(selectedId);
       setLiveTick((x) => x + 1);
@@ -996,6 +1006,32 @@ export default function App() {
       window.removeEventListener('keydown', onKey);
     };
   }, [timelineMenu]);
+
+  const runDiagnostics = async () => {
+    if (!group || diagLoading || !sourceAvailable) return;
+    setDiagLoading(true);
+    setBusyMsg('Running GPU VRAM Diagnostics (Syntax, Dropouts, Multi-BUG & Fingerprint)...');
+    try {
+      const r = await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/run-diagnostics`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(diagOpts),
+      });
+      if (!r.ok) {
+        const txt = await r.text().catch(() => '');
+        setBusyMsg(`Diagnostics failed (HTTP ${r.status}): ${txt.slice(0, 200)}`);
+        return;
+      }
+      const d = await r.json();
+      setDiagData(d);
+      setBusyMsg(`Diagnostics complete in ${d.elapsed_sec}s (saved to DB & JSON sidecars).`);
+      setTimeout(() => setBusyMsg((prev) => (prev?.startsWith('Diagnostics complete') ? null : prev)), 5000);
+    } catch (e: unknown) {
+      setBusyMsg(`Diagnostics failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setDiagLoading(false);
+    }
+  };
 
   const runCommercialRecheck = async (replaceCuts = false) => {
     if (!group || recheckLoading) return;
@@ -1571,6 +1607,7 @@ export default function App() {
                     ['processing', '2. Processing Lab (A/B)', Sliders],
                     ['output', '3. Remaster & Output', Cpu],
                     ['lipsync', '4. Lip-Sync Report', AudioWaveform],
+                    ['diagnostics', '5. Diagnostics & BUGs', Activity],
                   ] as const
                 ).map(([id, label, Icon]) => {
                   const lockedByScan = isScanning && id !== 'commercials';
@@ -2779,6 +2816,191 @@ export default function App() {
                 ) : (
                   <div style={{ color: '#94a3b8', fontSize: 13 }}>
                     Lip-Sync verification runs automatically in GPU VRAM as the final step after remastering.
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* === TAB 5: DIAGNOSTICS, DROPOUTS, MULTI-BUG BLUEPRINT & STREAM FINGERPRINT === */}
+            {tab === 'diagnostics' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                {/* Scanner Controls & Stream Identity */}
+                <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 15 }}>
+                        GPU VRAM Diagnostics — Syntax, Decoded Dropouts, Multi-BUG Blueprint &amp; Stream Fingerprint
+                      </div>
+                      <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 2 }}>
+                        Saves all reports to SQLite and portable JSON files alongside local videos (downloadable in streaming mode).
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer' }}>
+                        <input type="checkbox" checked={diagOpts.run_syntax} onChange={(e) => setDiagOpts((p) => ({ ...p, run_syntax: e.target.checked }))} />
+                        Syntax
+                      </label>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer' }}>
+                        <input type="checkbox" checked={diagOpts.run_dropouts} onChange={(e) => setDiagOpts((p) => ({ ...p, run_dropouts: e.target.checked }))} />
+                        Decoded Dropouts
+                      </label>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer' }}>
+                        <input type="checkbox" checked={diagOpts.run_bugs} onChange={(e) => setDiagOpts((p) => ({ ...p, run_bugs: e.target.checked }))} />
+                        Multi-BUG Blueprint
+                      </label>
+                      <button
+                        className="btn btn-primary"
+                        onClick={runDiagnostics}
+                        disabled={diagLoading || !sourceAvailable}
+                        title={!sourceAvailable ? 'Source video is no longer available' : undefined}
+                        style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}
+                      >
+                        {diagLoading ? <Loader2 size={14} className="spin" /> : <Activity size={14} />}
+                        {diagLoading ? 'Scanning in GPU VRAM...' : 'Run Diagnostics Scan'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {diagData?.stream_uid && (
+                    <div className="mono" style={{ padding: 10, borderRadius: 8, background: 'rgba(15,23,42,0.75)', border: '1px solid rgba(56,189,248,0.28)', fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      <div><strong style={{ color: '#38bdf8' }}>Stream UID:</strong> {diagData.stream_uid}</div>
+                      {diagData.content_fp && (
+                        <div><strong style={{ color: '#34d399' }}>Content Fingerprint:</strong> {diagData.content_fp} {diagData.audio_fp ? `· Audio: ${diagData.audio_fp}` : ''}</div>
+                      )}
+                      {Array.isArray(diagData.matching_versions) && diagData.matching_versions.length > 0 && (
+                        <div style={{ color: '#fde68a', marginTop: 2 }}>
+                          <strong>Matched Alternate Versions in DB:</strong>{' '}
+                          {diagData.matching_versions.map((m: any) => `${m.group_title} (${m.resolution}, ${m.similarity_pct}% match)`).join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Report 1: Bitstream Syntax */}
+                {diagData?.reports?.syntax && (
+                  <div className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                      <div style={{ fontWeight: 700, fontSize: 14 }}>
+                        1. Bitstream Syntax &amp; Container Integrity Report —{' '}
+                        <span className="mono" style={{ color: diagData.reports.syntax.summary?.total_events ? '#fbbf24' : '#34d399' }}>
+                          {diagData.reports.syntax.summary?.total_events || 0} events
+                        </span>
+                      </div>
+                      <a
+                        href={`/api/groups/${encodeURIComponent(group.group_id)}/reports/syntax`}
+                        download
+                        className="btn btn-ghost"
+                        style={{ textDecoration: 'none', fontSize: 11.5 }}
+                      >
+                        Download Syntax JSON
+                      </a>
+                    </div>
+                    <div className="mono" style={{ fontSize: 11.5, color: '#94a3b8' }}>
+                      Video Pkts: {(diagData.reports.syntax.summary?.total_video_packets || 0).toLocaleString()} ·
+                      Audio Pkts: {(diagData.reports.syntax.summary?.total_audio_packets || 0).toLocaleString()} ·
+                      Audio Syntax Errs: {diagData.reports.syntax.summary?.audio_syntax_errors || 0} ·
+                      PTS Gaps: {diagData.reports.syntax.summary?.pts_discontinuities || 0} ·
+                      {diagData.reports.syntax.summary?.elapsed_sec}s
+                    </div>
+                    {(diagData.reports.syntax.report?.events || []).length > 0 && (
+                      <div style={{ maxHeight: 220, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        {(diagData.reports.syntax.report?.events || []).slice(0, 60).map((ev: any) => (
+                          <div key={ev.id} className="mono" style={{ fontSize: 11.5, padding: '5px 8px', borderRadius: 5, background: 'rgba(15,23,42,0.6)', border: `1px solid ${ev.severity === 'high' ? 'rgba(239,68,68,0.4)' : 'rgba(245,158,11,0.35)'}` }}>
+                            <strong style={{ color: ev.severity === 'high' ? '#f87171' : '#fbbf24' }}>[{ev.stream.toUpperCase()} {ev.kind}]</strong>{' '}
+                            {fmtTime(ev.start_sec)} → {fmtTime(ev.end_sec)} ({ev.duration_sec}s, {ev.packet_count} pkts) — {ev.detail}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Report 2: Decoded A/V Signal Dropouts */}
+                {diagData?.reports?.signal_dropout && (
+                  <div className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                      <div style={{ fontWeight: 700, fontSize: 14 }}>
+                        2. Decoded Audio/Video Dropout &amp; Corruption Report —{' '}
+                        <span className="mono" style={{ color: diagData.reports.signal_dropout.summary?.total_events ? '#fbbf24' : '#34d399' }}>
+                          {diagData.reports.signal_dropout.summary?.total_events || 0} events
+                        </span>
+                      </div>
+                      <a
+                        href={`/api/groups/${encodeURIComponent(group.group_id)}/reports/signal_dropout`}
+                        download
+                        className="btn btn-ghost"
+                        style={{ textDecoration: 'none', fontSize: 11.5 }}
+                      >
+                        Download Dropouts JSON
+                      </a>
+                    </div>
+                    <div className="mono" style={{ fontSize: 11.5, color: '#94a3b8' }}>
+                      Video Dropouts: {diagData.reports.signal_dropout.summary?.video_events || 0} ·
+                      Audio Dropouts: {diagData.reports.signal_dropout.summary?.audio_events || 0} ·
+                      Frames Inspected: {diagData.reports.signal_dropout.summary?.frames_inspected || 0} ·
+                      {diagData.reports.signal_dropout.summary?.elapsed_sec}s
+                    </div>
+                    {(diagData.reports.signal_dropout.report?.events || []).length > 0 && (
+                      <div style={{ maxHeight: 220, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        {(diagData.reports.signal_dropout.report?.events || []).slice(0, 60).map((ev: any) => (
+                          <div key={ev.id} className="mono" style={{ fontSize: 11.5, padding: '5px 8px', borderRadius: 5, background: 'rgba(15,23,42,0.6)', border: `1px solid ${ev.severity === 'high' ? 'rgba(239,68,68,0.4)' : 'rgba(245,158,11,0.35)'}` }}>
+                            <strong style={{ color: ev.severity === 'high' ? '#f87171' : '#fbbf24' }}>[{ev.domain.toUpperCase()} {ev.kind}]</strong>{' '}
+                            {fmtTime(ev.start_sec)} → {fmtTime(ev.end_sec)} ({ev.duration_sec}s) — {ev.detail}{' '}
+                            <span style={{ color: '#38bdf8' }}>→ {ev.recommended_action}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Report 3: Multi-BUG Blueprint */}
+                {diagData?.reports?.bug_blueprint && (
+                  <div className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                      <div style={{ fontWeight: 700, fontSize: 14 }}>
+                        3. Multi-BUG Blueprint Report —{' '}
+                        <span className="mono" style={{ color: '#38bdf8' }}>
+                          {diagData.reports.bug_blueprint.summary?.total_bugs || 0} BUG(s) · max {diagData.reports.bug_blueprint.summary?.max_simultaneous_bugs || 0} simultaneous
+                        </span>
+                      </div>
+                      <a
+                        href={`/api/groups/${encodeURIComponent(group.group_id)}/reports/bug_blueprint`}
+                        download
+                        className="btn btn-ghost"
+                        style={{ textDecoration: 'none', fontSize: 11.5 }}
+                      >
+                        Download BUG Blueprint JSON
+                      </a>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 10 }}>
+                      {(diagData.reports.bug_blueprint.report?.bugs || []).map((b: any) => (
+                        <div key={b.bug_id} style={{ padding: 10, borderRadius: 8, background: 'rgba(15,23,42,0.7)', border: '1px solid rgba(56,189,248,0.32)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                            <span className="mono" style={{ fontWeight: 700, fontSize: 12.5, color: '#38bdf8' }}>
+                              {b.bug_id} · {b.region}
+                            </span>
+                            <span className="mono" style={{ fontSize: 10.5, padding: '2px 6px', borderRadius: 4, background: 'rgba(168,85,247,0.2)', color: '#d8b4fe' }}>
+                              {b.classification}
+                            </span>
+                          </div>
+                          {b.mask_png_b64 && (
+                            <div style={{ background: '#020617', padding: 6, borderRadius: 6, textAlign: 'center', border: '1px solid rgba(148,163,184,0.2)' }}>
+                              <img src={b.mask_png_b64} alt={b.bug_id} style={{ maxHeight: 72, maxWidth: '100%', objectFit: 'contain' }} />
+                            </div>
+                          )}
+                          <div className="mono" style={{ fontSize: 11, color: '#cbd5e1' }}>
+                            BBox: [{(b.bbox_px || []).join(', ')}] · Alpha: ~{b.estimated_alpha} · On-screen: {b.presence_pct}%
+                          </div>
+                          <div className="mono" style={{ fontSize: 10.5, color: '#94a3b8' }}>
+                            Intervals ({(b.intervals || []).length}):{' '}
+                            {(b.intervals || []).slice(0, 4).map((iv: any) => `${fmtTime(iv.start_sec)}→${fmtTime(iv.end_sec)}`).join(', ')}
+                            {(b.intervals || []).length > 4 ? ' ...' : ''}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>

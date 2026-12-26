@@ -1407,6 +1407,77 @@ def compare_processing_methods(group_id: str, sample_sec: float | None = None):
     return res
 
 
+@app.post("/api/groups/{group_id}/run-diagnostics")
+def run_group_diagnostics(group_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    """
+    Run GPU-VRAM Diagnostics Suite (Syntax Scan + Perceptual Fingerprint + Decoded A/V Dropouts
+    + Multi-BUG Blueprint Report), persist to SQLite, and write portable JSON sidecar files.
+    """
+    from vidclean_ai.diagnostics import run_diagnostics_suite
+
+    body = body or {}
+    g = db.load_full_group_state(group_id)
+    if not g or not (g.get("versions") or []):
+        raise HTTPException(status_code=404, detail="Group or source video not found")
+    v0 = g["versions"][0]
+    src_path = str(v0.get("path") or "")
+    if not _is_source_path_available(src_path):
+        raise HTTPException(
+            status_code=410,
+            detail="Source video file is no longer available (memory stream was freed or file moved). Re-open or re-stream the file.",
+        )
+
+    return run_diagnostics_suite(
+        group_id=group_id,
+        video_path=src_path,
+        db=db,
+        commercials=list(v0.get("commercials") or []),
+        run_syntax=bool(body.get("run_syntax", True)),
+        run_dropouts=bool(body.get("run_dropouts", True)),
+        run_bugs=bool(body.get("run_bugs", True)),
+        save_sidecar_files=True,
+    )
+
+
+@app.get("/api/groups/{group_id}/diagnostics")
+def get_group_diagnostics(group_id: str) -> dict[str, Any]:
+    """Return persisted stream_uid, content_fp, cross-version matches, and all diagnostic reports."""
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="Group not found")
+    fp = db.get_fingerprint_for_group(group_id, role="source")
+    matches = (
+        db.find_matching_content_versions(fp["stream_uid"], fp.get("video_phashes") or [])
+        if fp and fp.get("stream_uid")
+        else []
+    )
+    return {
+        "group_id": group_id,
+        "stream_uid": (fp or {}).get("stream_uid") or "",
+        "content_fp": (fp or {}).get("content_fp") or "",
+        "audio_fp": (fp or {}).get("audio_fp") or "",
+        "matching_versions": matches,
+        "reports": db.get_diagnostic_reports(group_id),
+    }
+
+
+@app.get("/api/groups/{group_id}/reports/{report_type}")
+def download_diagnostic_report(group_id: str, report_type: str):
+    """Download a portable JSON diagnostic report (`syntax`, `signal_dropout`, or `bug_blueprint`)."""
+    if report_type not in ("syntax", "signal_dropout", "bug_blueprint"):
+        raise HTTPException(status_code=400, detail=f"Invalid report_type: {report_type}")
+    rec = db.get_diagnostic_report(group_id, report_type)
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"No '{report_type}' report saved yet for {group_id}")
+    suffix_map = {"syntax": "syntax", "signal_dropout": "dropouts", "bug_blueprint": "bugs"}
+    fname = f"{group_id}.vidclean.{suffix_map[report_type]}.json"
+    return Response(
+        content=json.dumps(rec["report"], indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
 @app.post("/api/groups/{group_id}/recheck-commercials")
 def recheck_group_commercials(group_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
     """

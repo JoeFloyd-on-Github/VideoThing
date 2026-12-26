@@ -39,6 +39,7 @@ if(VIDCLEAN_ENABLE_CUDA)
         cuda/tiered_memory.cu
         cuda/remaster_kernels.cu
         src/comdetect.cpp
+        src/diagnostics.cpp
         src/gpu_remaster.cpp
         src/plugin_manager.cpp
     )

@@ -1514,6 +1514,22 @@ def run_group_pipeline(
                                         chosen_chain.append({"id": "deinterlace", "version": "latest", "params": {}})
                                     chosen_chain.append({"id": "deblock", "version": "latest", "params": {}})
 
+                            # Embed unique VidClean stream identity & content fingerprint into output MP4 metadata
+                            import uuid as _uuid_mod
+                            src_fp = db.get_fingerprint_for_group(group_id, role="source") if hasattr(db, "get_fingerprint_for_group") else None
+                            out_stream_uid = f"vc_out:{_uuid_mod.uuid4().hex}"
+                            chain_desc = (
+                                "passthrough"
+                                if not chosen_chain
+                                else "->".join(f"{c.get('id')}@{c.get('version', 'latest')}" for c in chosen_chain)
+                            )
+                            mp4_meta = {
+                                "vidclean_stream_uid": out_stream_uid,
+                                "vidclean_parent_uid": str((src_fp or {}).get("stream_uid") or ""),
+                                "vidclean_content_fp": str((src_fp or {}).get("content_fp") or ""),
+                                "vidclean_pipeline": chain_desc,
+                            }
+
                             rem = gpu_store.remaster_chain_in_vram(
                                 base_src_path,
                                 keep_pairs,
@@ -1521,6 +1537,7 @@ def run_group_pipeline(
                                 compute_gpu=0,
                                 prefer_storage_gpu=-1,
                                 progress_cb=_rem_progress,
+                                metadata=mp4_meta,
                             )
                             vram_out_handle = int(rem["output_handle"])
                             fused_gpu_deinterlace = True

@@ -259,6 +259,22 @@ RemasterResult remaster_tiered_segments(
     ofmt->flags |= AVFMT_FLAG_CUSTOM_IO;
     ofmt->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL; // Allow broadcast AC3/EAC3 5.1 in MP4
 
+    // Embed unique VidClean stream identity & content fingerprint directly in MP4 container metadata
+    // so every output file is uniquely identifiable even if renamed or moved.
+    if (!opts.metadata_json.empty()) {
+        try {
+            auto md = nlohmann::json::parse(opts.metadata_json);
+            if (md.is_object()) {
+                for (auto it = md.begin(); it != md.end(); ++it) {
+                    if (it.value().is_string()) {
+                        av_dict_set(&ofmt->metadata, it.key().c_str(), it.value().get<std::string>().c_str(), 0);
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+
     AVStream* out_vst = avformat_new_stream(ofmt, nullptr);
     avcodec_parameters_from_context(out_vst->codecpar, venc);
     out_vst->time_base = venc->time_base;
@@ -272,7 +288,7 @@ RemasterResult remaster_tiered_segments(
     }
 
     AVDictionary* mux_opts = nullptr;
-    av_dict_set(&mux_opts, "movflags", "frag_keyframe+delay_moov+default_base_moof", 0);
+    av_dict_set(&mux_opts, "movflags", "frag_keyframe+delay_moov+default_base_moof+use_metadata_tags", 0);
     av_dict_set(&mux_opts, "strict", "experimental", 0);
     if (avformat_write_header(ofmt, &mux_opts) < 0) {
         av_dict_free(&mux_opts);

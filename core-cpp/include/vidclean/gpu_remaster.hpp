@@ -27,6 +27,7 @@ struct RemasterOptions {
     int compute_gpu = 0;            // GPU for NVDEC + CUDA repair + NVENC
     int prefer_storage_gpu = -1;    // GPU for output TieredMemoryBuffer (-1 = auto)
     std::string output_label = "remastered.mp4";
+    std::string metadata_json;      // Optional JSON dict of custom MP4 metadata tags (vidclean_stream_uid, content_fp, etc.)
     ProgressCallbackFn progress_cb; // Optional live progress callback (~2 Hz)
 };
 

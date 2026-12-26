@@ -1,5 +1,6 @@
 #include "vidclean/c_api.h"
 #include "vidclean/commercial_kernels.hpp"
+#include "vidclean/diagnostics.hpp"
 #include "vidclean/gpu_remaster.hpp"
 #include "vidclean/plugin_manager.hpp"
 #include "vidclean/tiered_memory.hpp"
@@ -226,6 +227,23 @@ char* vidclean_remaster_handle_chain(
     VidcleanProgressCb progress_cb,
     void* user_data
 ) {
+    return vidclean_remaster_handle_chain_meta(
+        src_handle, segments_json, plugin_chain_json, nullptr,
+        target_bitrate_kbps, compute_gpu, prefer_storage_gpu, progress_cb, user_data
+    );
+}
+
+char* vidclean_remaster_handle_chain_meta(
+    int64_t src_handle,
+    const char* segments_json,
+    const char* plugin_chain_json,
+    const char* metadata_json,
+    int target_bitrate_kbps,
+    int compute_gpu,
+    int prefer_storage_gpu,
+    VidcleanProgressCb progress_cb,
+    void* user_data
+) {
     auto src = vidclean::TieredVideoStore::instance().get(src_handle);
     if (!src) {
         return dup_cstr(json({{"error", "invalid_src_handle"}}).dump());
@@ -244,6 +262,9 @@ char* vidclean_remaster_handle_chain(
         opts.enable_decomb = false;
         opts.enable_deblock = false;
         opts.plugin_chain_json = plugin_chain_json ? std::string(plugin_chain_json) : std::string("[]");
+        if (metadata_json && metadata_json[0]) {
+            opts.metadata_json = std::string(metadata_json);
+        }
         opts.target_bitrate_kbps = target_bitrate_kbps;
         opts.compute_gpu = compute_gpu;
         opts.prefer_storage_gpu = prefer_storage_gpu;
@@ -317,6 +338,18 @@ int vidclean_extract_video_bgr24(
     auto buf = vidclean::TieredVideoStore::instance().get(handle);
     if (!buf) return 0;
     return vidclean::extract_video_bgr24_tiered(*buf, start_sec, duration_sec, target_fps, dst_w, dst_h, compute_gpu, out_bgr_buf, max_frames);
+}
+
+char* vidclean_scan_syntax_handle(int64_t handle) {
+    auto buf = vidclean::TieredVideoStore::instance().get(handle);
+    if (!buf) {
+        return dup_cstr(json({{"error", "invalid_handle"}}).dump());
+    }
+    try {
+        return dup_cstr(vidclean::scan_bitstream_syntax_tiered(*buf));
+    } catch (const std::exception& e) {
+        return dup_cstr(json({{"error", e.what()}}).dump());
+    }
 }
 
 void vidclean_request_cancel(void) {
