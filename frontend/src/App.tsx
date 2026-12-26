@@ -241,9 +241,12 @@ function parseMMSS(val: string): number | null {
 interface StripFrame {
   offset: number;
   ts: number;
+  tier?: 'wide' | 'fine';
   weight: number;
   img_b64: string;
 }
+
+const CUT_NUDGE_OFFSETS = [-30, -15, -10, -5, -2, -1, -0.5, -0.1, 0.1, 0.5, 1, 2, 5, 10, 15, 30];
 
 function CutFilmstripRow({
   groupId,
@@ -265,25 +268,42 @@ function CutFilmstripRow({
   const [jumpVal, setJumpVal] = useState('');
 
   useEffect(() => {
-    let cancelled = false;
+    const abortCtrl = new AbortController();
     const timer = setTimeout(async () => {
       setLoading(true);
       try {
-        const r = await fetch(`/api/groups/${encodeURIComponent(groupId)}/frame-strip?ts=${ts.toFixed(2)}`);
-        if (!r.ok || cancelled) return;
+        const r = await fetch(
+          `/api/groups/${encodeURIComponent(groupId)}/frame-strip?ts=${ts.toFixed(2)}`,
+          { signal: abortCtrl.signal }
+        );
+        if (!r.ok || abortCtrl.signal.aborted) return;
         const d = await r.json();
-        if (!cancelled) setFrames(d.frames || []);
+        if (!abortCtrl.signal.aborted) setFrames(d.frames || []);
       } catch {
-        /* ignore */
+        /* ignore abort or transient error */
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!abortCtrl.signal.aborted) setLoading(false);
       }
-    }, 120);
+    }, 55);
     return () => {
-      cancelled = true;
       clearTimeout(timer);
+      abortCtrl.abort();
     };
   }, [groupId, ts]);
+
+  const jumpToThumb = (fr: StripFrame) => {
+    if (fr.offset === 0) return;
+    if (fr.img_b64) {
+      setFrames((prev) =>
+        prev.map((x) => (x.offset === 0 ? { ...x, ts: fr.ts, img_b64: fr.img_b64 } : x))
+      );
+    }
+    onChangeTs(fr.ts);
+  };
+
+  const wideNeg = frames.filter((f) => f.offset < -2.0);
+  const widePos = frames.filter((f) => f.offset > 2.0);
+  const fineFrames = frames.filter((f) => Math.abs(f.offset) <= 2.0);
 
   return (
     <div
@@ -294,34 +314,40 @@ function CutFilmstripRow({
         border: `1px solid ${accentColor}55`,
         display: 'flex',
         flexDirection: 'column',
-        gap: 10,
+        gap: 9,
       }}
     >
-      {/* Controls Row — identical for START and END */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+      {/* Controls Row — full -30..-0.1 and +0.1..+30 nudges + MM:SS jump */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4 }}>
         <span
           className="mono"
           style={{
             fontWeight: 800,
-            fontSize: 12.5,
-            padding: '4px 10px',
+            fontSize: 12,
+            padding: '4px 9px',
             borderRadius: 6,
             background: `${accentColor}22`,
             border: `1px solid ${accentColor}`,
             color: accentColor,
+            marginRight: 4,
           }}
         >
           {label}: {fmtTime(ts)}
         </span>
 
-        {[-2.0, -0.5, -0.1, 0.1, 0.5, 2.0].map((delta) => (
+        {CUT_NUDGE_OFFSETS.map((delta) => (
           <button
             key={delta}
             className="btn btn-ghost mono"
-            style={{ fontSize: 11.5, padding: '4px 8px' }}
+            style={{
+              fontSize: 10.5,
+              padding: '3px 6px',
+              borderColor: Math.abs(delta) >= 5 ? 'rgba(148,163,184,0.22)' : 'rgba(56,189,248,0.34)',
+              color: delta < 0 ? '#cbd5e1' : '#e2e8f0',
+            }}
             onClick={() => onChangeTs(Math.max(0, Math.min(durationSec, Number((ts + delta).toFixed(2)))))}
           >
-            {delta > 0 ? `+${delta}s` : `${delta}s`}
+            {delta > 0 ? `+${delta}` : `${delta}`}
           </button>
         ))}
 
@@ -337,18 +363,19 @@ function CutFilmstripRow({
             }
           }}
           style={{
-            width: 76,
-            padding: '4px 7px',
+            width: 68,
+            padding: '3px 6px',
             borderRadius: 6,
             background: '#090d16',
             border: '1px solid rgba(148,163,184,0.28)',
             color: '#f8fafc',
-            fontSize: 11.5,
+            fontSize: 11,
+            marginLeft: 4,
           }}
         />
         <button
           className="btn btn-ghost"
-          style={{ fontSize: 11.5, padding: '4px 9px' }}
+          style={{ fontSize: 11, padding: '3px 8px' }}
           onClick={() => {
             const p = parseMMSS(jumpVal);
             if (p != null) onChangeTs(Math.max(0, Math.min(durationSec, p)));
@@ -358,77 +385,236 @@ function CutFilmstripRow({
         </button>
 
         {loading && (
-          <span style={{ marginLeft: 'auto', fontSize: 11, color: '#38bdf8', display: 'flex', alignItems: 'center', gap: 5 }}>
-            <Loader2 size={12} className="spin" /> GPU VRAM decode...
+          <span style={{ marginLeft: 'auto', fontSize: 11, color: '#38bdf8', display: 'flex', alignItems: 'center', gap: 4 }}>
+            <Loader2 size={12} className="spin" /> GPU
           </span>
         )}
       </div>
 
-      {/* Tapered Multi-Scale Filmstrip: 1/5, 1/4, 1/3, 1/2, [1 FULL], 1/2, 1/3, 1/4, 1/5 */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 5,
-          width: '100%',
-          minHeight: 140,
-        }}
-      >
-        {frames.length === 0 ? (
-          <div style={{ width: '100%', textAlign: 'center', padding: 28, color: '#64748b', fontSize: 12 }}>
-            Loading multi-scale GPU VRAM filmstrip...
-          </div>
-        ) : (
-          frames.map((fr) => {
-            const isCenter = fr.offset === 0;
-            const offsetLabel = isCenter ? 'CUT' : fr.offset > 0 ? `+${fr.offset}s` : `${fr.offset}s`;
-            return (
-              <div
-                key={fr.offset}
-                onClick={() => !isCenter && onChangeTs(fr.ts)}
-                title={`${offsetLabel} (${fmtTime(fr.ts)}) — click to jump here`}
-                style={{
-                  flex: `${fr.weight} 1 0%`,
-                  minWidth: 0,
-                  cursor: isCenter ? 'default' : 'pointer',
-                  borderRadius: 6,
-                  overflow: 'hidden',
-                  background: '#020617',
-                  border: isCenter ? `2px solid ${accentColor}` : '1px solid rgba(148,163,184,0.24)',
-                  boxShadow: isCenter ? `0 0 12px ${accentColor}44` : 'none',
-                  display: 'flex',
-                  flexDirection: 'column',
-                }}
-              >
-                <div style={{ width: '100%', aspectRatio: '16 / 9', background: '#020617', overflow: 'hidden' }}>
-                  {fr.img_b64 ? (
-                    <img
-                      src={fr.img_b64}
-                      alt={offsetLabel}
-                      style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
-                    />
-                  ) : null}
-                </div>
+      {frames.length === 0 ? (
+        <div style={{ width: '100%', textAlign: 'center', padding: 26, color: '#64748b', fontSize: 12 }}>
+          Loading multi-scale GPU VRAM filmstrip...
+        </div>
+      ) : (
+        <>
+          {/* Row 1: Wide Context Offsets (-30, -15, -10, -5 | +5, +10, +15, +30) */}
+          {(wideNeg.length > 0 || widePos.length > 0) && (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr) 10px repeat(4, 1fr)', gap: 5, alignItems: 'center' }}>
+              {wideNeg.map((fr) => (
                 <div
-                  className="mono"
+                  key={fr.offset}
+                  onClick={() => jumpToThumb(fr)}
+                  title={`${fr.offset}s (${fmtTime(fr.ts)}) — click to jump here`}
                   style={{
-                    fontSize: isCenter ? 10.5 : 9,
-                    fontWeight: isCenter ? 800 : 500,
-                    textAlign: 'center',
-                    padding: '2px 2px',
-                    background: isCenter ? `${accentColor}28` : 'rgba(2,6,23,0.9)',
-                    color: isCenter ? accentColor : '#94a3b8',
-                    whiteSpace: 'nowrap',
+                    cursor: 'pointer',
+                    borderRadius: 5,
                     overflow: 'hidden',
-                    textOverflow: 'ellipsis',
+                    background: '#020617',
+                    border: '1px solid rgba(148,163,184,0.24)',
                   }}
                 >
-                  {offsetLabel}
+                  <div style={{ width: '100%', aspectRatio: '16 / 9', background: '#020617', overflow: 'hidden' }}>
+                    {fr.img_b64 ? <img src={fr.img_b64} alt={`${fr.offset}s`} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} /> : null}
+                  </div>
+                  <div className="mono" style={{ fontSize: 9.5, textAlign: 'center', padding: '2px 0', background: 'rgba(2,6,23,0.9)', color: '#94a3b8' }}>
+                    {fr.offset}s
+                  </div>
                 </div>
+              ))}
+              <div style={{ textAlign: 'center', color: '#475569', fontSize: 11 }}>│</div>
+              {widePos.map((fr) => (
+                <div
+                  key={fr.offset}
+                  onClick={() => jumpToThumb(fr)}
+                  title={`+${fr.offset}s (${fmtTime(fr.ts)}) — click to jump here`}
+                  style={{
+                    cursor: 'pointer',
+                    borderRadius: 5,
+                    overflow: 'hidden',
+                    background: '#020617',
+                    border: '1px solid rgba(148,163,184,0.24)',
+                  }}
+                >
+                  <div style={{ width: '100%', aspectRatio: '16 / 9', background: '#020617', overflow: 'hidden' }}>
+                    {fr.img_b64 ? <img src={fr.img_b64} alt={`+${fr.offset}s`} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} /> : null}
+                  </div>
+                  <div className="mono" style={{ fontSize: 9.5, textAlign: 'center', padding: '2px 0', background: 'rgba(2,6,23,0.9)', color: '#94a3b8' }}>
+                    +{fr.offset}s
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Row 2: Precision Fine Strip (-2, -1, -0.5, -0.1, [FULL CUT], +0.1, +0.5, +1, +2) */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, width: '100%', minHeight: 132 }}>
+            {fineFrames.map((fr) => {
+              const isCenter = fr.offset === 0;
+              const offsetLabel = isCenter ? 'CUT' : fr.offset > 0 ? `+${fr.offset}s` : `${fr.offset}s`;
+              return (
+                <div
+                  key={fr.offset}
+                  onClick={() => jumpToThumb(fr)}
+                  title={`${offsetLabel} (${fmtTime(fr.ts)}) — click to jump here`}
+                  style={{
+                    flex: `${fr.weight} 1 0%`,
+                    minWidth: 0,
+                    cursor: isCenter ? 'default' : 'pointer',
+                    borderRadius: 6,
+                    overflow: 'hidden',
+                    background: '#020617',
+                    border: isCenter ? `2px solid ${accentColor}` : '1px solid rgba(148,163,184,0.28)',
+                    boxShadow: isCenter ? `0 0 12px ${accentColor}44` : 'none',
+                    display: 'flex',
+                    flexDirection: 'column',
+                  }}
+                >
+                  <div style={{ width: '100%', aspectRatio: '16 / 9', background: '#020617', overflow: 'hidden' }}>
+                    {fr.img_b64 ? (
+                      <img
+                        src={fr.img_b64}
+                        alt={offsetLabel}
+                        style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                      />
+                    ) : null}
+                  </div>
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: isCenter ? 10.5 : 9,
+                      fontWeight: isCenter ? 800 : 500,
+                      textAlign: 'center',
+                      padding: '2px 2px',
+                      background: isCenter ? `${accentColor}28` : 'rgba(2,6,23,0.9)',
+                      color: isCenter ? accentColor : '#94a3b8',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {offsetLabel}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function TimelineScrubPreview({
+  groupId,
+  ts,
+  hasActiveBreak,
+  onScrubTs,
+  onAddBreakHere,
+  onMoveStartHere,
+  onMoveEndHere,
+  onClose,
+}: {
+  groupId: string;
+  ts: number;
+  hasActiveBreak: boolean;
+  onScrubTs: (t: number) => void;
+  onAddBreakHere: (t: number) => void;
+  onMoveStartHere: (t: number) => void;
+  onMoveEndHere: (t: number) => void;
+  onClose: () => void;
+}) {
+  const [frames, setFrames] = useState<StripFrame[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    const abortCtrl = new AbortController();
+    const timer = setTimeout(async () => {
+      setLoading(true);
+      try {
+        const r = await fetch(
+          `/api/groups/${encodeURIComponent(groupId)}/frame-strip?ts=${ts.toFixed(2)}&mode=scrub`,
+          { signal: abortCtrl.signal }
+        );
+        if (!r.ok || abortCtrl.signal.aborted) return;
+        const d = await r.json();
+        if (!abortCtrl.signal.aborted) setFrames(d.frames || []);
+      } catch {
+        /* ignore */
+      } finally {
+        if (!abortCtrl.signal.aborted) setLoading(false);
+      }
+    }, 40);
+    return () => {
+      clearTimeout(timer);
+      abortCtrl.abort();
+    };
+  }, [groupId, ts]);
+
+  return (
+    <div
+      style={{
+        marginTop: 10,
+        padding: 10,
+        borderRadius: 8,
+        background: 'rgba(14, 165, 233, 0.08)',
+        border: '1px solid rgba(56, 189, 248, 0.4)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+      }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span className="mono" style={{ fontSize: 12, fontWeight: 700, color: '#38bdf8' }}>
+            Timeline Preview @ {fmtTime(ts)}
+          </span>
+          {loading && <Loader2 size={12} className="spin" color="#38bdf8" />}
+        </div>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <button className="btn btn-ghost" style={{ fontSize: 11, padding: '3px 8px', borderColor: 'rgba(16,185,129,0.5)', color: '#6ee7b7' }} onClick={() => onAddBreakHere(ts)}>
+            <Plus size={11} /> Add Break Here
+          </button>
+          {hasActiveBreak && (
+            <>
+              <button className="btn btn-ghost" style={{ fontSize: 11, padding: '3px 8px', color: '#f87171' }} onClick={() => onMoveStartHere(ts)}>
+                Set START Here
+              </button>
+              <button className="btn btn-ghost" style={{ fontSize: 11, padding: '3px 8px', color: '#34d399' }} onClick={() => onMoveEndHere(ts)}>
+                Set END Here
+              </button>
+            </>
+          )}
+          <button className="btn btn-ghost" style={{ fontSize: 11, padding: '3px 8px' }} onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: 5 }}>
+        {frames.map((fr) => {
+          const isCenter = fr.offset === 0;
+          const lbl = isCenter ? fmtTime(fr.ts) : fr.offset > 0 ? `+${fr.offset}s` : `${fr.offset}s`;
+          return (
+            <div
+              key={fr.offset}
+              onClick={() => onScrubTs(fr.ts)}
+              style={{
+                cursor: 'pointer',
+                borderRadius: 5,
+                overflow: 'hidden',
+                background: '#020617',
+                border: isCenter ? '2px solid #38bdf8' : '1px solid rgba(148,163,184,0.22)',
+              }}
+            >
+              <div style={{ width: '100%', aspectRatio: '16 / 9', background: '#020617', overflow: 'hidden' }}>
+                {fr.img_b64 ? <img src={fr.img_b64} alt={lbl} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} /> : null}
               </div>
-            );
-          })
-        )}
+              <div className="mono" style={{ fontSize: 9.5, textAlign: 'center', padding: '2px 0', color: isCenter ? '#38bdf8' : '#94a3b8', fontWeight: isCenter ? 700 : 400 }}>
+                {lbl}
+              </div>
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -447,6 +633,13 @@ export default function App() {
   const [draftEnd, setDraftEnd] = useState<number>(0);
   const [draggingEdge, setDraggingEdge] = useState<{ idx: number; edge: 'start' | 'end' } | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
+  const [scrubTs, setScrubTs] = useState<number | null>(null);
+  const [timelineMenu, setTimelineMenu] = useState<{
+    x: number;
+    y: number;
+    ts: number;
+    hitBreakIdx: number | null;
+  } | null>(null);
   const [recheckLoading, setRecheckLoading] = useState(false);
   const [recheckReport, setRecheckReport] = useState<CommercialRecheckReport | null>(null);
 
@@ -577,6 +770,8 @@ export default function App() {
     setLabData(null);
     setSkipAbOverride(false);
     setRecheckReport(null);
+    setScrubTs(null);
+    setTimelineMenu(null);
     fetchGroupDetail(selectedId);
     const t = setInterval(() => {
       fetchGroupDetail(selectedId);
@@ -690,21 +885,59 @@ export default function App() {
 
   const addNewBreak = async () => {
     if (!group) return;
-    const s = Math.max(10, Math.min(durationSec - 120, activePreviewTs || 300));
-    await fetch(`/api/groups/${group.group_id}/commercials`, {
+    const s = Math.max(10, Math.min(durationSec - 120, scrubTs ?? activePreviewTs ?? 300));
+    await addBreakAt(s);
+  };
+
+  const addBreakAt = async (startTs: number) => {
+    if (!group) return;
+    const s = Math.max(0, Math.min(Math.max(0, durationSec - 15), Number(startTs.toFixed(2))));
+    const e = Math.min(durationSec, Number((s + 180).toFixed(2)));
+    await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/commercials`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ start_sec: s, end_sec: s + 120 }),
+      body: JSON.stringify({ start_sec: s, end_sec: Math.max(s + 5, e) }),
     });
+    await fetchGroupDetail(group.group_id);
+    setBusyMsg(`Added commercial break at ${fmtTime(s)} → ${fmtTime(Math.max(s + 5, e))}`);
+    setTimeout(() => setBusyMsg((prev) => (prev?.startsWith('Added commercial break') ? null : prev)), 3000);
+  };
+
+  const removeBreakById = async (breakId: string) => {
+    if (!group) return;
+    await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/commercials/${encodeURIComponent(breakId)}`, {
+      method: 'DELETE',
+    });
+    setSelectedBreakIdx(0);
     await fetchGroupDetail(group.group_id);
   };
 
   const removeActiveBreak = async () => {
     if (!group || !activeBreak) return;
-    await fetch(`/api/groups/${group.group_id}/commercials/${activeBreak.id}`, { method: 'DELETE' });
-    setSelectedBreakIdx(0);
-    await fetchGroupDetail(group.group_id);
+    await removeBreakById(activeBreak.id);
   };
+
+  const timelineTsFromEvent = (clientX: number): number => {
+    const el = timelineRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    return Number((frac * durationSec).toFixed(2));
+  };
+
+  useEffect(() => {
+    if (!timelineMenu) return;
+    const close = () => setTimelineMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTimelineMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [timelineMenu]);
 
   const runCommercialRecheck = async (replaceCuts = false) => {
     if (!group || recheckLoading) return;
@@ -1349,7 +1582,7 @@ export default function App() {
                 <div className="card" style={{ padding: 16 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
                     <div style={{ fontWeight: 700, fontSize: 14 }}>
-                      Interactive Commercial Timeline — Click any red break &amp; drag edges with mouse
+                      Interactive Commercial Timeline — Left-click to preview · Right-click for menu (Add / Move / Remove) · Drag edges
                     </div>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       <button
@@ -1391,6 +1624,27 @@ export default function App() {
 
                   <div
                     ref={timelineRef}
+                    onClick={(ev) => {
+                      if (draggingEdge) return;
+                      const t = timelineTsFromEvent(ev.clientX);
+                      setScrubTs(t);
+                    }}
+                    onContextMenu={(ev) => {
+                      ev.preventDefault();
+                      const t = timelineTsFromEvent(ev.clientX);
+                      const hitIdx = commercials.findIndex((c, idx) => {
+                        const s = idx === selectedBreakIdx ? draftStart : c.start_sec;
+                        const e = idx === selectedBreakIdx ? draftEnd : c.end_sec;
+                        return t >= s && t <= e;
+                      });
+                      setTimelineMenu({
+                        x: ev.clientX,
+                        y: ev.clientY,
+                        ts: t,
+                        hitBreakIdx: hitIdx >= 0 ? hitIdx : null,
+                      });
+                    }}
+                    title="Left-click to preview video · Right-click to Add / Move / Remove cuts"
                     style={{
                       position: 'relative',
                       height: 48,
@@ -1399,8 +1653,24 @@ export default function App() {
                       border: '1px solid rgba(16,185,129,0.4)',
                       userSelect: 'none',
                       overflow: 'hidden',
+                      cursor: 'crosshair',
                     }}
                   >
+                    {scrubTs != null && (
+                      <div
+                        style={{
+                          position: 'absolute',
+                          top: 0,
+                          bottom: 0,
+                          left: `${(100 * scrubTs) / Math.max(1, durationSec)}%`,
+                          width: 2,
+                          background: '#38bdf8',
+                          boxShadow: '0 0 8px #38bdf8',
+                          zIndex: 5,
+                          pointerEvents: 'none',
+                        }}
+                      />
+                    )}
                     {commercials.map((c, idx) => {
                       const isSel = idx === selectedBreakIdx;
                       const s = isSel ? draftStart : c.start_sec;
@@ -1410,10 +1680,12 @@ export default function App() {
                       return (
                         <div
                           key={c.id || idx}
-                          onClick={() => {
+                          onClick={(ev) => {
+                            ev.stopPropagation();
                             setSelectedBreakIdx(idx);
                             setDraftStart(c.start_sec);
                             setDraftEnd(c.end_sec);
+                            setScrubTs(timelineTsFromEvent(ev.clientX));
                           }}
                           title={`Break #${idx + 1}: ${fmtTime(s)} → ${fmtTime(e)} (${(e - s).toFixed(1)}s)`}
                           style={{
@@ -1474,6 +1746,134 @@ export default function App() {
                       );
                     })}
                   </div>
+
+                  {/* Left-Click Live Timeline Video Preview */}
+                  {scrubTs != null && (
+                    <TimelineScrubPreview
+                      groupId={group.group_id}
+                      ts={scrubTs}
+                      hasActiveBreak={Boolean(activeBreak)}
+                      onScrubTs={(t) => setScrubTs(t)}
+                      onAddBreakHere={(t) => addBreakAt(t)}
+                      onMoveStartHere={(t) => setDraftStart(Math.min(draftEnd - 1, t))}
+                      onMoveEndHere={(t) => setDraftEnd(Math.max(draftStart + 1, t))}
+                      onClose={() => setScrubTs(null)}
+                    />
+                  )}
+
+                  {/* Right-Click Timeline Context Menu */}
+                  {timelineMenu && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      style={{
+                        position: 'fixed',
+                        left: Math.min(window.innerWidth - 260, timelineMenu.x),
+                        top: Math.min(window.innerHeight - 260, timelineMenu.y),
+                        zIndex: 2000,
+                        minWidth: 235,
+                        borderRadius: 8,
+                        background: '#0f172a',
+                        border: '1px solid rgba(56, 189, 248, 0.5)',
+                        boxShadow: '0 12px 30px rgba(0, 0, 0, 0.65)',
+                        padding: 6,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 3,
+                      }}
+                    >
+                      <div className="mono" style={{ fontSize: 10.5, color: '#38bdf8', padding: '4px 8px', borderBottom: '1px solid rgba(148,163,184,0.16)', marginBottom: 2 }}>
+                        Timeline @ {fmtTime(timelineMenu.ts)}
+                        {timelineMenu.hitBreakIdx != null ? ` (Break #${timelineMenu.hitBreakIdx + 1})` : ''}
+                      </div>
+                      <button
+                        className="btn btn-ghost"
+                        style={{ justifyContent: 'flex-start', fontSize: 12, padding: '6px 8px', color: '#6ee7b7' }}
+                        onClick={() => {
+                          const t = timelineMenu.ts;
+                          setTimelineMenu(null);
+                          addBreakAt(t);
+                        }}
+                      >
+                        <Plus size={13} /> Add Commercial Break Here
+                      </button>
+                      <button
+                        className="btn btn-ghost"
+                        style={{ justifyContent: 'flex-start', fontSize: 12, padding: '6px 8px', color: '#7dd3fc' }}
+                        onClick={() => {
+                          setScrubTs(timelineMenu.ts);
+                          setTimelineMenu(null);
+                        }}
+                      >
+                        <Film size={13} /> Preview Video Around Here
+                      </button>
+                      {activeBreak && (
+                        <>
+                          <button
+                            className="btn btn-ghost"
+                            style={{ justifyContent: 'flex-start', fontSize: 12, padding: '6px 8px' }}
+                            onClick={() => {
+                              setDraftStart(Math.max(0, Math.min(draftEnd - 1, timelineMenu.ts)));
+                              setTimelineMenu(null);
+                            }}
+                          >
+                            Move Break #{selectedBreakIdx + 1} START Here
+                          </button>
+                          <button
+                            className="btn btn-ghost"
+                            style={{ justifyContent: 'flex-start', fontSize: 12, padding: '6px 8px' }}
+                            onClick={() => {
+                              setDraftEnd(Math.min(durationSec, Math.max(draftStart + 1, timelineMenu.ts)));
+                              setTimelineMenu(null);
+                            }}
+                          >
+                            Move Break #{selectedBreakIdx + 1} END Here
+                          </button>
+                          <button
+                            className="btn btn-ghost"
+                            style={{ justifyContent: 'flex-start', fontSize: 12, padding: '6px 8px' }}
+                            onClick={() => {
+                              const half = Math.max(10, (draftEnd - draftStart) / 2);
+                              const ns = Math.max(0, Math.min(durationSec - half * 2, timelineMenu.ts - half));
+                              setDraftStart(Number(ns.toFixed(2)));
+                              setDraftEnd(Number(Math.min(durationSec, ns + half * 2).toFixed(2)));
+                              setTimelineMenu(null);
+                            }}
+                          >
+                            Move Entire Break #{selectedBreakIdx + 1} Here
+                          </button>
+                        </>
+                      )}
+                      {timelineMenu.hitBreakIdx != null && commercials[timelineMenu.hitBreakIdx] && (
+                        <>
+                          <button
+                            className="btn btn-ghost"
+                            style={{ justifyContent: 'flex-start', fontSize: 12, padding: '6px 8px' }}
+                            onClick={() => {
+                              const bi = timelineMenu.hitBreakIdx!;
+                              const c = commercials[bi];
+                              setSelectedBreakIdx(bi);
+                              setDraftStart(c.start_sec);
+                              setDraftEnd(c.end_sec);
+                              setTimelineMenu(null);
+                            }}
+                          >
+                            Select Break #{timelineMenu.hitBreakIdx + 1}
+                          </button>
+                          <button
+                            className="btn btn-ghost"
+                            style={{ justifyContent: 'flex-start', fontSize: 12, padding: '6px 8px', color: '#f87171' }}
+                            onClick={() => {
+                              const target = commercials[timelineMenu.hitBreakIdx!];
+                              setTimelineMenu(null);
+                              removeBreakById(target.id);
+                            }}
+                          >
+                            <Trash2 size={13} /> Remove Break #{timelineMenu.hitBreakIdx + 1}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Commercial Check & Validation Report Panel */}

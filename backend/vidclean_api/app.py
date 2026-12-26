@@ -1009,79 +1009,178 @@ def get_frame_at_timestamp(group_id: str, ts: float, version_id: str | None = No
     return Response(content=res.stdout, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
+_FRAME_JPEG_CACHE_LOCK = threading.Lock()
+_FRAME_JPEG_CACHE: dict[tuple[str, int, int], str] = {}
+_FRAME_JPEG_CACHE_MAX = 800
+
+
+def _cache_get_jpeg(group_id: str, ts_tenth: int, width: int) -> str | None:
+    with _FRAME_JPEG_CACHE_LOCK:
+        return _FRAME_JPEG_CACHE.get((group_id, ts_tenth, width))
+
+
+def _cache_put_jpeg(group_id: str, ts_tenth: int, width: int, b64: str) -> None:
+    if not b64:
+        return
+    with _FRAME_JPEG_CACHE_LOCK:
+        if len(_FRAME_JPEG_CACHE) >= _FRAME_JPEG_CACHE_MAX:
+            # Evict oldest ~25% (insertion-ordered dict in Python 3.7+)
+            for k in list(_FRAME_JPEG_CACHE.keys())[: _FRAME_JPEG_CACHE_MAX // 4]:
+                _FRAME_JPEG_CACHE.pop(k, None)
+        _FRAME_JPEG_CACHE[(group_id, ts_tenth, width)] = b64
+
+
 @app.get("/api/groups/{group_id}/frame-strip")
-def get_tapered_frame_strip(group_id: str, ts: float):
+def get_tapered_frame_strip(group_id: str, ts: float, mode: str = "full"):
     """
-    Decode a single 4.2s window [ts - 2.1, ts + 2.1] ONCE from GPU VRAM (via NVDEC + CUDA)
-    and return a 9-frame multi-scale tapered filmstrip around `ts`:
-      offsets = [-2.0, -0.5, -0.1, -0.05, 0.0, +0.05, +0.1, +0.5, +2.0]
-    with width weights [1/5, 1/4, 1/3, 1/2, 1, 1/2, 1/3, 1/4, 1/5].
+    Fast GPU-VRAM multi-scale filmstrip around `ts` with in-memory LRU JPEG caching.
+    - mode='full' (default): 17 offsets covering both wide context and fine cut precision:
+        wide: [-30, -15, -10, -5, +5, +10, +15, +30]
+        fine: [-2.0, -1.0, -0.5, -0.1, 0.0, +0.1, +0.5, +1.0, +2.0]
+    - mode='scrub': compact 7-frame timeline preview [-15, -5, -1, 0, +1, +5, +15]
+    Uses a single compact 10fps NVDEC pass for the fine [-2..+2s] window and parallel
+    single-frame NVDEC seeks for wide offsets, with LRU caching for near-instant scrubbing.
     """
     import base64 as _b64
+    from concurrent.futures import ThreadPoolExecutor
     import cv2 as _cv2
+    import numpy as _np
 
     g = db.load_full_group_state(group_id)
     if not g:
         raise HTTPException(status_code=404, detail="Group not found")
     versions = g.get("versions") or []
-    if not versions or not Path(versions[0]["path"]).exists():
+    src_path = str(versions[0]["path"]) if versions else ""
+    if not src_path or not os.path.exists(src_path):
         raise HTTPException(status_code=404, detail="Source video not found")
 
-    src_path = str(versions[0]["path"])
+    dur_sec = float((versions[0].get("stream") or {}).get("duration_sec") or 0.0)
     center_ts = max(0.0, float(ts))
-    offsets = [-2.0, -0.5, -0.1, -0.05, 0.0, 0.05, 0.1, 0.5, 2.0]
-    weights = [0.20, 0.25, 0.333, 0.50, 1.00, 0.50, 0.333, 0.25, 0.20]
+    if dur_sec > 0:
+        center_ts = min(dur_sec, center_ts)
 
-    win_start = max(0.0, center_ts - 2.1)
-    win_dur = (center_ts + 2.15) - win_start
-    fps = 20.0
-    tw, th = 480, 270
+    if mode == "scrub":
+        fine_offsets = [-1.0, 0.0, 1.0]
+        wide_offsets = [-15.0, -5.0, 5.0, 15.0]
+        all_offsets = [-15.0, -5.0, -1.0, 0.0, 1.0, 5.0, 15.0]
+    else:
+        fine_offsets = [-2.0, -1.0, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0, 2.0]
+        wide_offsets = [-30.0, -15.0, -10.0, -5.0, 5.0, 10.0, 15.0, 30.0]
+        all_offsets = [-30.0, -15.0, -10.0, -5.0, -2.0, -1.0, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0]
 
-    frames = None
-    try:
-        from vidclean_ai.gpu_store import GpuVideoStore
-        store = GpuVideoStore.instance()
-        if store.available:
-            info = store.ingest_file(src_path)
-            handle = int(info["handle"])
-            frames = store.extract_video_bgr24(
-                handle, win_start, win_dur, target_fps=fps, width=tw, height=th, compute_gpu=0
-            )
-    except Exception:
+    def _clamp_t(off: float) -> float:
+        t = max(0.0, center_ts + off)
+        return min(dur_sec, t) if dur_sec > 0 else t
+
+    def _encode_bgr(fr: Any, quality: int) -> str:
+        ok, enc = _cv2.imencode(".jpg", fr, [int(_cv2.IMWRITE_JPEG_QUALITY), quality])
+        return ("data:image/jpeg;base64," + _b64.b64encode(bytes(enc)).decode("ascii")) if ok else ""
+
+    from vidclean_ai.gpu_store import GpuVideoStore
+    store = GpuVideoStore.instance()
+    handle = -1
+    if store.available:
+        try:
+            handle = int(store.ingest_file(src_path)["handle"])
+        except Exception:
+            handle = -1
+
+    results: dict[float, str] = {}
+
+    # 1. Serve any already-cached offsets immediately (0ms!)
+    fine_missing: list[float] = []
+    for off in fine_offsets:
+        tt = _clamp_t(off)
+        w_key = 448 if off == 0.0 else 320
+        hit = _cache_get_jpeg(group_id, int(round(tt * 10)), w_key)
+        if hit:
+            results[off] = hit
+        else:
+            fine_missing.append(off)
+
+    wide_missing: list[float] = []
+    for off in wide_offsets:
+        tt = _clamp_t(off)
+        hit = _cache_get_jpeg(group_id, int(round(tt * 10)), 256)
+        if hit:
+            results[off] = hit
+        else:
+            wide_missing.append(off)
+
+    # 2. Decode missing fine offsets in ONE compact 10fps NVDEC pass (~40 frames, <100ms!)
+    if fine_missing:
+        min_t = min(_clamp_t(o) for o in fine_missing)
+        max_t = max(_clamp_t(o) for o in fine_missing)
+        win_start = max(0.0, min_t - 0.1)
+        win_dur = max(0.25, (max_t - win_start) + 0.15)
+        fps = 10.0
+        tw, th = 384, 216
         frames = None
+        if handle > 0:
+            try:
+                frames = store.extract_video_bgr24(handle, win_start, win_dur, target_fps=fps, width=tw, height=th, compute_gpu=0)
+            except Exception:
+                frames = None
+        if frames is None or len(frames) == 0:
+            cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-ss", f"{win_start:.3f}", "-t", f"{win_dur:.3f}",
+                "-i", src_path,
+                "-vf", f"fps={fps},scale={tw}:{th}",
+                "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+            ]
+            raw = subprocess.run(cmd, capture_output=True, timeout=15).stdout
+            n_f = len(raw) // (tw * th * 3)
+            frames = _np.frombuffer(raw[: n_f * tw * th * 3], dtype=_np.uint8).reshape((n_f, th, tw, 3)) if n_f > 0 else _np.zeros((0, th, tw, 3), dtype=_np.uint8)
+        n_avail = len(frames)
+        for off in fine_missing:
+            tt = _clamp_t(off)
+            idx = max(0, min(n_avail - 1, int(round((tt - win_start) * fps)))) if n_avail > 0 else -1
+            b64 = _encode_bgr(frames[idx], 84 if off == 0.0 else 72) if idx >= 0 else ""
+            results[off] = b64
+            _cache_put_jpeg(group_id, int(round(tt * 10)), 448 if off == 0.0 else 320, b64)
 
-    if frames is None or len(frames) == 0:
-        # Fallback if GPU store unavailable
-        cmd = [
-            "ffmpeg", "-y", "-v", "error",
-            "-ss", f"{win_start:.3f}", "-t", f"{win_dur:.3f}",
-            "-i", src_path,
-            "-vf", f"fps={fps},scale={tw}:{th}",
-            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
-        ]
-        raw = subprocess.run(cmd, capture_output=True, timeout=15).stdout
-        import numpy as _np
-        n_f = len(raw) // (tw * th * 3)
-        frames = _np.frombuffer(raw[: n_f * tw * th * 3], dtype=_np.uint8).reshape((n_f, th, tw, 3)) if n_f > 0 else _np.zeros((0, th, tw, 3), dtype=_np.uint8)
+    # 3. Decode missing wide offsets in parallel (single-frame fast seeks, 256x144!)
+    if wide_missing:
+        def _fetch_one_wide(off: float) -> tuple[float, str]:
+            tt = _clamp_t(off)
+            ww, wh = 256, 144
+            fr = None
+            if handle > 0:
+                try:
+                    arr = store.extract_video_bgr24(handle, max(0.0, tt - 0.02), 0.12, target_fps=10.0, width=ww, height=wh, compute_gpu=0)
+                    if arr is not None and len(arr) > 0:
+                        fr = arr[0]
+                except Exception:
+                    fr = None
+            if fr is None:
+                cmd = [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-ss", f"{tt:.3f}", "-i", src_path,
+                    "-frames:v", "1", "-vf", f"scale={ww}:{wh}",
+                    "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+                ]
+                raw = subprocess.run(cmd, capture_output=True, timeout=8).stdout
+                if len(raw) >= ww * wh * 3:
+                    fr = _np.frombuffer(raw[: ww * wh * 3], dtype=_np.uint8).reshape((wh, ww, 3))
+            b64 = _encode_bgr(fr, 70) if fr is not None else ""
+            _cache_put_jpeg(group_id, int(round(tt * 10)), 256, b64)
+            return off, b64
 
-    n_avail = len(frames)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for off, b64 in ex.map(_fetch_one_wide, wide_missing):
+                results[off] = b64
+
+    weight_map = {0.0: 1.0, 0.1: 0.56, 0.5: 0.44, 1.0: 0.36, 2.0: 0.30}
     out_frames = []
-    for off, w_scale in zip(offsets, weights):
-        target_t = max(0.0, center_ts + off)
-        idx = int(round((target_t - win_start) * fps))
-        idx = max(0, min(n_avail - 1, idx)) if n_avail > 0 else -1
-        img_b64 = ""
-        if idx >= 0:
-            fr = frames[idx]
-            q = 86 if off == 0.0 else 74
-            ok, enc = _cv2.imencode(".jpg", fr, [int(_cv2.IMWRITE_JPEG_QUALITY), q])
-            if ok:
-                img_b64 = "data:image/jpeg;base64," + _b64.b64encode(bytes(enc)).decode("ascii")
+    for off in all_offsets:
+        tt = _clamp_t(off)
         out_frames.append({
             "offset": off,
-            "ts": round(target_t, 2),
-            "weight": w_scale,
-            "img_b64": img_b64,
+            "ts": round(tt, 2),
+            "tier": "fine" if abs(off) <= 2.0 else "wide",
+            "weight": weight_map.get(abs(off), 0.25),
+            "img_b64": results.get(off, ""),
         })
 
     return {"center_ts": round(center_ts, 2), "frames": out_frames}
