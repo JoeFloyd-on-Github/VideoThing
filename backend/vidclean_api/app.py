@@ -1295,8 +1295,16 @@ def recheck_group_commercials(group_id: str, body: dict[str, Any] | None = None)
                 "confidence": float(dbk.get("confidence", 0.9)),
                 "signals": dbk,
             })
-        v0["commercials"] = new_comms
-        db.save_version_metadata(group_id, v0["version_id"], v0)
+        dur_ref = det_dur or float((v0.get("stream") or {}).get("duration_sec") or 0.0)
+        segs = []
+        cur_t = 0.0
+        for c in sorted(new_comms, key=lambda x: x["start_sec"]):
+            if c["start_sec"] > cur_t + 0.5:
+                segs.append({"start_sec": round(cur_t, 3), "end_sec": round(c["start_sec"], 3)})
+            cur_t = max(cur_t, c["end_sec"])
+        if dur_ref > cur_t + 0.5:
+            segs.append({"start_sec": round(cur_t, 3), "end_sec": round(dur_ref, 3)})
+        db.update_version_commercials(group_id, v0["version_id"], new_comms, segs)
 
     all_ok = (warning_cnt == 0 and unconfirmed_cnt == 0 and len(missed_breaks) == 0)
     if len(saved_cuts) == 0 and len(detected_breaks) == 0:
@@ -1390,10 +1398,30 @@ def create_batch_jobs(body: dict[str, Any]):
     files = body.get("files") or []
     mode = str(body.get("mode") or "review_then_auto")
     processing_method = str(body.get("processing_method") or "auto")
+    plugin_chain = body.get("plugin_chain")
     if not files:
         raise HTTPException(status_code=400, detail="Provide at least one file path")
     if mode not in ("auto_conservative", "review_then_auto"):
         raise HTTPException(status_code=400, detail=f"Invalid batch mode: {mode}")
+
+    # Validate & resolve versioned GPU processor plugin chain if supplied for the batch
+    batch_processing_choice: dict[str, Any] | None = None
+    if isinstance(plugin_chain, list):
+        from vidclean_ai.gpu_store import GpuVideoStore
+        store = GpuVideoStore.instance()
+        val = store.validate_plugin_chain(plugin_chain)
+        if not val.get("valid", False):
+            errs = "; ".join(val.get("errors") or ["Incompatible processor plugin chain"])
+            raise HTTPException(status_code=400, detail=errs)
+        resolved = val.get("resolved_chain") or plugin_chain
+        chain_label = (
+            "passthrough"
+            if not resolved
+            else " -> ".join(f"{c['id']}@{c.get('version', 'latest')}" for c in resolved)
+        )
+        batch_processing_choice = {"method": chain_label, "plugin_chain": resolved}
+    elif processing_method in ("passthrough", "cuda_deblock_only", "cuda_ela_decomb_deblock"):
+        batch_processing_choice = {"method": processing_method}
 
     valid_files = [str(Path(f).expanduser().resolve()) for f in files if Path(f).expanduser().exists()]
     if not valid_files:
@@ -1410,8 +1438,8 @@ def create_batch_jobs(body: dict[str, Any]):
             suffix += 1
         db.upsert_group(gid, p.stem, str(ROOT_DIR / "data" / "groups" / gid), assembly_mode="edl_direct_render")
         db.update_group_status(gid, "QUEUED", "queued", 0.0)
-        if processing_method in ("passthrough", "cuda_deblock_only", "cuda_ela_decomb_deblock"):
-            db.save_artifact(gid, "processing_choice", {"method": processing_method})
+        if batch_processing_choice is not None:
+            db.save_artifact(gid, "processing_choice", batch_processing_choice)
         db.save_artifact(gid, "batch_meta", {"mode": mode, "source_path": fpath})
         created_ids.append(gid)
 
@@ -1436,13 +1464,22 @@ def create_batch_jobs(body: dict[str, Any]):
                     gstate = db.load_full_group_state(gid)
                     if gstate and gstate.get("versions"):
                         v0 = gstate["versions"][0]
-                        an = v0.get("analysis") or {}
+                        dur_s = float((v0.get("stream") or {}).get("duration_sec") or 0.0)
                         from vidclean_ai.commercial_detector import apply_conservative_commercial_shrink
-                        an["commercials"] = apply_conservative_commercial_shrink(
-                            an.get("commercials") or [],
-                            float((an.get("stream") or {}).get("duration_sec") or 0.0),
+                        shrunk_ads = apply_conservative_commercial_shrink(
+                            list(v0.get("commercials") or []),
+                            dur_s,
                         )
-                        db.save_version_stage1(gid, v0["version_id"], v0["path"], an)
+                        segs = []
+                        cur_t = 0.0
+                        for c in sorted(shrunk_ads, key=lambda x: float(x.get("start_sec", 0.0))):
+                            cs, ce = float(c["start_sec"]), float(c["end_sec"])
+                            if cs > cur_t + 0.5:
+                                segs.append({"start_sec": round(cur_t, 3), "end_sec": round(cs, 3)})
+                            cur_t = max(cur_t, ce)
+                        if dur_s > cur_t + 0.5:
+                            segs.append({"start_sec": round(cur_t, 3), "end_sec": round(dur_s, 3)})
+                        db.update_version_commercials(gid, v0["version_id"], shrunk_ads, segs)
                     run_group_pipeline(
                         group_id=gid,
                         title=p.stem,
@@ -1458,7 +1495,12 @@ def create_batch_jobs(body: dict[str, Any]):
                 db.update_group_status(gid, "FAILED", "failed", 0.0, last_error=str(exc))
 
     threading.Thread(target=_batch_worker, daemon=True, name=f"vidclean-batch-{mode}").start()
-    return {"batch_mode": mode, "group_ids": created_ids, "count": len(created_ids)}
+    return {
+        "batch_mode": mode,
+        "group_ids": created_ids,
+        "count": len(created_ids),
+        "processing_choice": batch_processing_choice,
+    }
 
 
 # === Engineering Lab & Challenge-Clip Test Bench APIs ===

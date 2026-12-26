@@ -15,6 +15,11 @@ import {
   Circle,
   Loader2,
 } from 'lucide-react';
+import PluginChainBuilder, {
+  type ChainValidation,
+  type PluginChainStep,
+  type PluginInfo,
+} from './PluginChainBuilder';
 
 interface FsDir {
   name: string;
@@ -44,7 +49,15 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
   const [bookmarks, setBookmarks] = useState<{ label: string; path: string }[]>([]);
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
   const [workflowMode, setWorkflowMode] = useState<WorkflowMode>('single_file');
-  const [batchAutoProc, setBatchAutoProc] = useState<boolean>(true);
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  const [batchPluginChain, setBatchPluginChain] = useState<PluginChainStep[]>([
+    { id: 'deinterlace', version: '7.0.0', params: {} },
+  ]);
+  const [batchChainValidation, setBatchChainValidation] = useState<ChainValidation>({
+    valid: true,
+    errors: [],
+    warnings: [],
+  });
   const [loadingDir, setLoadingDir] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -73,8 +86,28 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
       loadDir(cwd);
       setSelectedFiles([]);
       setError(null);
+      fetch('/api/lab/plugins')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d?.plugins) setPlugins(d.plugins);
+        })
+        .catch(() => {});
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    fetch('/api/lab/plugins/validate-chain', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plugin_chain: batchPluginChain }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setBatchChainValidation(d);
+      })
+      .catch(() => {});
+  }, [open, batchPluginChain, plugins]);
 
   // When switching back to single_file mode, keep at most 1 selected file
   useEffect(() => {
@@ -106,14 +139,18 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
     setError(null);
     try {
       const backendMode = workflowMode === 'batch_auto' ? 'auto_conservative' : 'review_then_auto';
+      const payload: Record<string, unknown> = {
+        files: selectedFiles,
+        mode: backendMode,
+        processing_method: 'auto',
+      };
+      if (isBatch) {
+        payload.plugin_chain = batchPluginChain;
+      }
       const r = await fetch('/api/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          files: selectedFiles,
-          mode: backendMode,
-          processing_method: 'auto',
-        }),
+        body: JSON.stringify(payload),
       });
       if (!r.ok) throw new Error(await r.text());
       const d = await r.json();
@@ -235,15 +272,30 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
             </button>
           </div>
 
-          {workflowMode === 'batch_review' && (
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: '#cbd5e1', cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={batchAutoProc}
-                onChange={(e) => setBatchAutoProc(e.target.checked)}
+          {isBatch && (
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 10,
+                background: 'rgba(15, 23, 42, 0.72)',
+                border: '1px solid rgba(56, 189, 248, 0.28)',
+              }}
+            >
+              <div style={{ fontSize: 12.5, fontWeight: 700, color: '#e2e8f0', marginBottom: 4 }}>
+                Batch GPU Processor Plugin Chain (applied to all {selectedFiles.length || 'selected'} batch files)
+              </div>
+              <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 10 }}>
+                {workflowMode === 'batch_auto'
+                  ? 'Every file in this fully automatic batch will be rendered in GPU VRAM using this exact plugin chain & parameter settings.'
+                  : 'Pre-configured for every file in this batch (you can still override individual files in Tab 2 before releasing them).'}
+              </div>
+              <PluginChainBuilder
+                plugins={plugins}
+                chain={batchPluginChain}
+                validation={batchChainValidation}
+                onChange={setBatchPluginChain}
               />
-              Auto-select recommended GPU processing method when releasing files (you can still override in the A/B Processing Lab).
-            </label>
+            </div>
           )}
 
           {/* Bookmarks & Path Bar */}
@@ -374,7 +426,7 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
           </button>
           <button
             className="btn btn-primary"
-            disabled={selectedFiles.length === 0 || submitting}
+            disabled={selectedFiles.length === 0 || submitting || (isBatch && !batchChainValidation.valid)}
             onClick={handleStart}
             style={{ display: 'flex', alignItems: 'center', gap: 8 }}
           >

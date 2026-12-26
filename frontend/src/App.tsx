@@ -459,6 +459,7 @@ export default function App() {
   });
   const [chainEvalLoading, setChainEvalLoading] = useState(false);
   const [chainEvalRes, setChainEvalRes] = useState<any>(null);
+  const hydratedChainForGroupRef = useRef<string>('');
 
   // Live stream preview tick & fullscreen live monitor
   const [liveTick, setLiveTick] = useState<number>(0);
@@ -498,6 +499,13 @@ export default function App() {
       setGroup(d);
       if (d.processing_choice?.method) {
         setSelectedMethod(d.processing_choice.method);
+      }
+      if (
+        hydratedChainForGroupRef.current !== gid &&
+        Array.isArray(d.processing_choice?.plugin_chain)
+      ) {
+        hydratedChainForGroupRef.current = gid;
+        setPluginChain(d.processing_choice.plugin_chain);
       }
     } catch {
       /* ignore */
@@ -1198,7 +1206,11 @@ export default function App() {
                           onClick={releaseForAutoRemaster}
                           style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}
                         >
-                          <Play size={13} /> Approve Cuts &amp; Auto-Finish ({selectedMethod})
+                          <Play size={13} /> Approve Cuts &amp; Auto-Finish (
+                          {pluginChain.length > 0
+                            ? pluginChain.map((s) => `${s.id}@${s.version}`).join(' → ')
+                            : 'passthrough'}
+                          )
                         </button>
                       )}
                     </div>
