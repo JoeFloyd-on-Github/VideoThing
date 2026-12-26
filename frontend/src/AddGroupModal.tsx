@@ -182,8 +182,8 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
         className="card"
         style={{
           width: '100%',
-          maxWidth: 860,
-          maxHeight: '88vh',
+          maxWidth: isBatch ? 1140 : 860,
+          maxHeight: '90vh',
           display: 'flex',
           flexDirection: 'column',
           overflow: 'hidden',
@@ -202,7 +202,7 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
           </button>
         </div>
 
-        <div style={{ padding: 16, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div style={{ padding: 16, flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
           {/* Primary Mode (Single File) + Optional Batch Modes */}
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
             <button
@@ -272,67 +272,54 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
             </button>
           </div>
 
-          {isBatch && (
-            <div
-              style={{
-                padding: 12,
-                borderRadius: 10,
-                background: 'rgba(15, 23, 42, 0.72)',
-                border: '1px solid rgba(56, 189, 248, 0.28)',
-              }}
-            >
-              <div style={{ fontSize: 12.5, fontWeight: 700, color: '#e2e8f0', marginBottom: 4 }}>
-                Batch GPU Processor Plugin Chain (applied to all {selectedFiles.length || 'selected'} batch files)
-              </div>
-              <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 10 }}>
-                {workflowMode === 'batch_auto'
-                  ? 'Every file in this fully automatic batch will be rendered in GPU VRAM using this exact plugin chain & parameter settings.'
-                  : 'Pre-configured for every file in this batch (you can still override individual files in Tab 2 before releasing them).'}
-              </div>
-              <PluginChainBuilder
-                plugins={plugins}
-                chain={batchPluginChain}
-                validation={batchChainValidation}
-                onChange={setBatchPluginChain}
-              />
-            </div>
-          )}
-
-          {/* Bookmarks & Path Bar */}
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-            <button className="btn btn-ghost" onClick={() => loadDir(parentPath)} style={{ padding: '4px 10px', fontSize: 12 }}>
-              <ArrowUp size={13} /> Up
-            </button>
-            {bookmarks.map((b) => (
-              <button
-                key={b.path}
-                className="btn btn-ghost"
-                onClick={() => loadDir(b.path)}
-                style={{ padding: '4px 10px', fontSize: 12 }}
-              >
-                {b.label}
-              </button>
-            ))}
-            {isBatch && files.length > 0 && (
-              <button className="btn btn-ghost" onClick={selectAllInFolder} style={{ padding: '4px 10px', fontSize: 12, color: '#38bdf8' }}>
-                Select All ({files.length})
-              </button>
-            )}
-            <span className="mono" style={{ fontSize: 11.5, color: '#94a3b8', marginLeft: 'auto' }}>
-              {cwd}
-            </span>
-          </div>
-
-          {/* File Browser List */}
+          {/* Side-by-side layout in Batch Mode: Files on Left, GPU Plugin Chain on Right */}
           <div
             style={{
-              border: '1px solid rgba(148,163,184,0.2)',
-              borderRadius: 8,
-              maxHeight: 300,
-              overflowY: 'auto',
-              background: 'rgba(10, 14, 24, 0.75)',
+              display: 'grid',
+              gridTemplateColumns: isBatch ? 'minmax(0, 1fr) 390px' : '1fr',
+              gap: 14,
+              alignItems: 'start',
+              minHeight: 0,
             }}
           >
+            {/* Left Column: File Browser */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
+              {/* Bookmarks & Path Bar */}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                <button className="btn btn-ghost" onClick={() => loadDir(parentPath)} style={{ padding: '4px 10px', fontSize: 12 }}>
+                  <ArrowUp size={13} /> Up
+                </button>
+                {bookmarks.map((b) => (
+                  <button
+                    key={b.path}
+                    className="btn btn-ghost"
+                    onClick={() => loadDir(b.path)}
+                    style={{ padding: '4px 10px', fontSize: 12 }}
+                  >
+                    {b.label}
+                  </button>
+                ))}
+                {isBatch && files.length > 0 && (
+                  <button className="btn btn-ghost" onClick={selectAllInFolder} style={{ padding: '4px 10px', fontSize: 12, color: '#38bdf8' }}>
+                    Select All ({files.length})
+                  </button>
+                )}
+                <span className="mono" style={{ fontSize: 11.5, color: '#94a3b8', marginLeft: 'auto' }}>
+                  {cwd}
+                </span>
+              </div>
+
+              {/* File Browser List */}
+              <div
+                style={{
+                  border: '1px solid rgba(148,163,184,0.2)',
+                  borderRadius: 8,
+                  minHeight: 280,
+                  maxHeight: '48vh',
+                  overflowY: 'auto',
+                  background: 'rgba(10, 14, 24, 0.75)',
+                }}
+              >
             {loadingDir ? (
               <div style={{ padding: 24, textAlign: 'center', color: '#94a3b8' }}>
                 <Loader2 size={18} className="spin" /> Loading directory...
@@ -396,6 +383,37 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
                   );
                 })}
               </>
+            )}
+              </div>
+            </div>
+
+            {/* Right Column: Batch GPU Processor Plugin Chain (independently scrollable) */}
+            {isBatch && (
+              <div
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  background: 'rgba(15, 23, 42, 0.72)',
+                  border: '1px solid rgba(56, 189, 248, 0.28)',
+                  maxHeight: '54vh',
+                  overflowY: 'auto',
+                }}
+              >
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: '#e2e8f0', marginBottom: 4 }}>
+                  Batch GPU Plugin Chain ({selectedFiles.length || 'selected'} files)
+                </div>
+                <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 10 }}>
+                  {workflowMode === 'batch_auto'
+                    ? 'Every file in this automatic batch renders in GPU VRAM with this exact chain.'
+                    : 'Pre-configured for every batch file (still overridable per file in Tab 2).'}
+                </div>
+                <PluginChainBuilder
+                  plugins={plugins}
+                  chain={batchPluginChain}
+                  validation={batchChainValidation}
+                  onChange={setBatchPluginChain}
+                />
+              </div>
             )}
           </div>
 
