@@ -1,0 +1,39 @@
+[Unit]
+Description=VidClean GPU Video Restoration Console & Engineering Lab
+Documentation=https://github.com/JoeFloyd-on-Github/VideoThing
+After=network-online.target ollama.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+Group=__GROUP__
+WorkingDirectory=__REPO_DIR__
+
+# Default environment (overridable in /etc/vidclean/vidclean.env)
+Environment=VIDCLEAN_ROOT=__REPO_DIR__
+Environment=PYTHONPATH=__REPO_DIR__/backend:__REPO_DIR__/ai-workers
+Environment=VIDCLEAN_HOST=0.0.0.0
+Environment=VIDCLEAN_PORT=8787
+Environment=CUDA_VISIBLE_DEVICES=0,1
+Environment=OLLAMA_HOST=http://127.0.0.1:11434
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/vidclean/vidclean.env
+
+ExecStart=__REPO_DIR__/.venv/bin/uvicorn vidclean_api.app:app --host ${VIDCLEAN_HOST} --port ${VIDCLEAN_PORT}
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Allow large GPU VRAM / shared memory mappings and open file descriptors
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=vidclean
+
+[Install]
+WantedBy=multi-user.target
