@@ -666,6 +666,7 @@ export default function App() {
   const [chainEvalRes, setChainEvalRes] = useState<any>(null);
   const hydratedChainForGroupRef = useRef<string>('');
   const autoStreamedRef = useRef<Set<string>>(new Set());
+  const remoteOutputDirHandlesRef = useRef<Map<string, any>>(new Map());
 
   // Live stream preview tick & fullscreen live monitor
   const [liveTick, setLiveTick] = useState<number>(0);
@@ -681,6 +682,47 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [fullscreenLive]);
 
+  const saveMasterStreamToDisk = async (gid: string, streamUrl: string, dlName: string, allowPicker: boolean) => {
+    const dirHandle = remoteOutputDirHandlesRef.current.get(gid);
+    try {
+      if (dirHandle) {
+        setBusyMsg(`Streaming ${dlName} directly into "${dirHandle.name}/" from GPU VRAM...`);
+        const fileHandle = await dirHandle.getFileHandle(dlName, { create: true });
+        const writable = await fileHandle.createWritable();
+        const resp = await fetch(streamUrl);
+        if (!resp.ok || !resp.body) throw new Error(`Stream failed (HTTP ${resp.status})`);
+        await resp.body.pipeTo(writable);
+        setBusyMsg(`Saved ${dlName} directly to "${dirHandle.name}/"!`);
+        setTimeout(() => setBusyMsg((prev) => (prev?.startsWith('Saved ') ? null : prev)), 5000);
+        return;
+      }
+      if (allowPicker && typeof (window as any).showSaveFilePicker === 'function') {
+        const fileHandle = await (window as any).showSaveFilePicker({
+          suggestedName: dlName,
+          types: [{ description: 'MP4 Video', accept: { 'video/mp4': ['.mp4'] } }],
+        });
+        setBusyMsg(`Streaming ${fileHandle.name} directly from GPU VRAM...`);
+        const writable = await fileHandle.createWritable();
+        const resp = await fetch(streamUrl);
+        if (!resp.ok || !resp.body) throw new Error(`Stream failed (HTTP ${resp.status})`);
+        await resp.body.pipeTo(writable);
+        setBusyMsg(`Saved ${fileHandle.name}!`);
+        setTimeout(() => setBusyMsg((prev) => (prev?.startsWith('Saved ') ? null : prev)), 5000);
+        return;
+      }
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      // Fall through to standard browser download if File System Access permission failed
+    }
+    const a = document.createElement('a');
+    a.href = streamUrl;
+    a.download = dlName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setBusyMsg(`Streaming ${dlName} directly from GPU VRAM while lip-sync analysis runs...`);
+  };
+
   // Online streaming mode: automatically start streaming the rendered master from GPU VRAM
   // to the remote client AS SOON AS rendering finishes (concurrently while lip-sync runs!)
   useEffect(() => {
@@ -694,13 +736,7 @@ export default function App() {
     const key = `${gid}:${lm?.path || streamUrl}`;
     if (autoStreamedRef.current.has(key)) return;
     autoStreamedRef.current.add(key);
-    const a = document.createElement('a');
-    a.href = streamUrl;
-    a.download = dlName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setBusyMsg(`Streaming ${dlName} directly from GPU VRAM while lip-sync analysis runs...`);
+    void saveMasterStreamToDisk(gid, streamUrl, dlName, false);
   }, [group?.group_id, group?.lossless_master?.stream_ready, group?.lossless_master?.stream_url, group?.lossless_master?.path]);
 
   const fetchGroups = async () => {
@@ -2607,14 +2643,24 @@ export default function App() {
                         <div style={{ marginTop: 4 }}><strong>Portable Cutsheet:</strong> {group.lossless_master.assembly_report.cutsheet_path}</div>
                       )}
                     </div>
-                    <a
-                      href={group.lossless_master.stream_url || `/api/groups/${encodeURIComponent(group.group_id)}/stream-master`}
-                      download={group.lossless_master.download_filename || `${group.title}_vidclean.mp4`}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const sUrl =
+                          group.lossless_master?.stream_url ||
+                          `/api/groups/${encodeURIComponent(group.group_id)}/stream-master`;
+                        const dName =
+                          group.lossless_master?.download_filename || `${group.title}_vidclean.mp4`;
+                        void saveMasterStreamToDisk(group.group_id, sUrl, dName, true);
+                      }}
                       className="btn btn-primary"
-                      style={{ textDecoration: 'none', fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}
+                      style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}
                     >
-                      <Play size={13} /> Stream / Download Master
-                    </a>
+                      <Play size={13} />{' '}
+                      {remoteOutputDirHandlesRef.current.has(group.group_id)
+                        ? `Save to "${remoteOutputDirHandlesRef.current.get(group.group_id).name}/"`
+                        : 'Stream / Save Master'}
+                    </button>
                   </div>
                 )}
               </div>
@@ -2769,7 +2815,12 @@ export default function App() {
       <AddGroupModal
         open={addOpen}
         onClose={() => setAddOpen(false)}
-        onCreated={(gid) => {
+        onCreated={(gid, outputDirHandles) => {
+          if (outputDirHandles) {
+            for (const [id, handle] of Object.entries(outputDirHandles)) {
+              remoteOutputDirHandlesRef.current.set(id, handle);
+            }
+          }
           setTab('commercials');
           setSelectedBreakIdx(0);
           setBusyMsg(null);

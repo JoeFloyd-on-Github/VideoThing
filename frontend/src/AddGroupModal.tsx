@@ -40,7 +40,7 @@ type WorkflowMode = 'single_file' | 'batch_review' | 'batch_auto';
 interface AddGroupModalProps {
   open: boolean;
   onClose: () => void;
-  onCreated: (groupId: string) => void;
+  onCreated: (groupId: string, outputDirHandles?: Record<string, any>) => void;
 }
 
 export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModalProps) {
@@ -52,6 +52,8 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
   const [sourceOrigin, setSourceOrigin] = useState<'server' | 'remote'>('server');
   const [localUploadFiles, setLocalUploadFiles] = useState<File[]>([]);
+  const [localDirHandle, setLocalDirHandle] = useState<any>(null);
+  const [localDirFiles, setLocalDirFiles] = useState<File[]>([]);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const activeUploadAbortRef = useRef<AbortController | null>(null);
   const activeUploadIdsRef = useRef<string[]>([]);
@@ -287,8 +289,15 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
       });
       if (!r.ok) throw new Error(await r.text());
       const d = await r.json();
-      const firstId = (d.group_ids && d.group_ids[0]) || '';
-      onCreated(firstId);
+      const ids: string[] = Array.isArray(d.group_ids) ? d.group_ids : [];
+      const firstId = ids[0] || '';
+      const dirMap: Record<string, any> = {};
+      if (sourceOrigin === 'remote' && localDirHandle) {
+        for (const gid of ids) {
+          dirMap[gid] = localDirHandle;
+        }
+      }
+      onCreated(firstId, Object.keys(dirMap).length > 0 ? dirMap : undefined);
       onClose();
     } catch (e: unknown) {
       if (e instanceof DOMException && e.name === 'AbortError') {
@@ -483,37 +492,152 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
                     </div>
                   </div>
 
-                  <label
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: 8,
-                      padding: '10px 14px',
-                      borderRadius: 8,
-                      cursor: 'pointer',
-                      background: 'rgba(16,185,129,0.18)',
-                      border: '1px solid #10b981',
-                      color: '#6ee7b7',
-                      fontWeight: 600,
-                      fontSize: 13,
-                      width: 'fit-content',
-                    }}
-                  >
-                    <UploadCloud size={15} /> Choose Local Video File{isBatch ? 's' : ''}...
-                    <input
-                      type="file"
-                      multiple={isBatch}
-                      accept="video/*,.mp4,.mkv,.ts,.mpg,.mpeg,.mov,.avi,.m4v"
-                      style={{ display: 'none' }}
-                      onChange={(e) => {
-                        const list = Array.from(e.target.files || []);
-                        setLocalUploadFiles(isBatch ? list : list.slice(0, 1));
-                      }}
-                    />
-                  </label>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                    {typeof (window as any).showDirectoryPicker === 'function' && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const dirHandle = await (window as any).showDirectoryPicker({ mode: 'readwrite' });
+                            const vids: File[] = [];
+                            const videoExts = /\.(mp4|mkv|ts|mpg|mpeg|mov|avi|m4v)$/i;
+                            for await (const entry of dirHandle.values()) {
+                              if (entry.kind === 'file' && videoExts.test(entry.name)) {
+                                vids.push(await entry.getFile());
+                              }
+                            }
+                            vids.sort((a, b) => a.name.localeCompare(b.name));
+                            setLocalDirHandle(dirHandle);
+                            setLocalDirFiles(vids);
+                            setLocalUploadFiles(isBatch ? vids : vids.slice(0, 1));
+                            setError(vids.length === 0 ? `No video files found in "${dirHandle.name}".` : null);
+                          } catch (err: unknown) {
+                            if (!(err instanceof DOMException && err.name === 'AbortError')) {
+                              setError(err instanceof Error ? err.message : String(err));
+                            }
+                          }
+                        }}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          padding: '9px 13px',
+                          borderRadius: 8,
+                          cursor: 'pointer',
+                          background: 'rgba(16,185,129,0.22)',
+                          border: '1px solid #10b981',
+                          color: '#6ee7b7',
+                          fontWeight: 700,
+                          fontSize: 12.5,
+                        }}
+                      >
+                        <FolderOpen size={15} /> Choose Local Folder (Auto-Save Output Here)
+                      </button>
+                    )}
 
-                  {localUploadFiles.length > 0 && (
+                    <label
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 8,
+                        padding: '9px 13px',
+                        borderRadius: 8,
+                        cursor: 'pointer',
+                        background: 'rgba(56,189,248,0.14)',
+                        border: '1px solid rgba(56,189,248,0.45)',
+                        color: '#7dd3fc',
+                        fontWeight: 600,
+                        fontSize: 12.5,
+                        width: 'fit-content',
+                      }}
+                    >
+                      <UploadCloud size={15} /> Choose Local Video File{isBatch ? 's' : ''}...
+                      <input
+                        type="file"
+                        multiple={isBatch}
+                        accept="video/*,.mp4,.mkv,.ts,.mpg,.mpeg,.mov,.avi,.m4v"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          const list = Array.from(e.target.files || []);
+                          setLocalDirHandle(null);
+                          setLocalDirFiles([]);
+                          setLocalUploadFiles(isBatch ? list : list.slice(0, 1));
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  {typeof (window as any).showDirectoryPicker !== 'function' && (
+                    <div style={{ fontSize: 11, color: '#94a3b8', lineHeight: 1.4 }}>
+                      Tip: Browsers block saving outside <code className="mono">Downloads/</code> on plain HTTP LAN IPs unless you add{' '}
+                      <code className="mono">{window.location.origin}</code> to{' '}
+                      <code className="mono">chrome://flags/#unsafely-treat-insecure-origin-as-secure</code> (enables direct save back into the original folder).
+                    </div>
+                  )}
+
+                  {localDirHandle && localDirFiles.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5, color: '#6ee7b7' }}>
+                        <span>
+                          Folder: <strong>{localDirHandle.name}/</strong> — rendered <code className="mono">*_vidclean.mp4</code> will auto-save directly into this folder
+                        </span>
+                        {isBatch && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            style={{ fontSize: 11, padding: '2px 7px' }}
+                            onClick={() => setLocalUploadFiles(localUploadFiles.length === localDirFiles.length ? [] : [...localDirFiles])}
+                          >
+                            {localUploadFiles.length === localDirFiles.length ? 'Unselect All' : `Select All (${localDirFiles.length})`}
+                          </button>
+                        )}
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 190, overflowY: 'auto' }}>
+                        {localDirFiles.map((f, i) => {
+                          const isSel = localUploadFiles.includes(f);
+                          return (
+                            <div
+                              key={`${f.name}-${i}`}
+                              onClick={() => {
+                                if (!isBatch) {
+                                  setLocalUploadFiles(isSel ? [] : [f]);
+                                } else {
+                                  setLocalUploadFiles((prev) => (prev.includes(f) ? prev.filter((x) => x !== f) : [...prev, f]));
+                                }
+                              }}
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                padding: '6px 10px',
+                                borderRadius: 6,
+                                cursor: 'pointer',
+                                background: isSel ? 'rgba(16,185,129,0.18)' : 'rgba(15,23,42,0.65)',
+                                border: isSel ? '1px solid #10b981' : '1px solid rgba(148,163,184,0.16)',
+                                fontSize: 12,
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                                {isBatch ? (
+                                  isSel ? <CheckSquare size={14} color="#34d399" /> : <Square size={14} color="#64748b" />
+                                ) : (
+                                  isSel ? <CheckCircle2 size={14} color="#34d399" /> : <Circle size={14} color="#64748b" />
+                                )}
+                                <Film size={13} color="#34d399" />
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.name}</span>
+                              </div>
+                              <span className="mono" style={{ fontSize: 11, color: '#94a3b8', flexShrink: 0 }}>
+                                {(f.size / 1e9).toFixed(2)} GB
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {!localDirHandle && localUploadFiles.length > 0 && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 200, overflowY: 'auto' }}>
                       {localUploadFiles.map((f, i) => (
                         <div
