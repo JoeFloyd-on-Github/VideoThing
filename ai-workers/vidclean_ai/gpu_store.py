@@ -327,7 +327,25 @@ class GpuVideoStore:
         info = self.ingest_file(video_path, prefer_storage_gpu=prefer_storage_gpu)
         src_handle = int(info["handle"])
         seg_json = json.dumps([[float(s), float(e)] for s, e in keep_segments]).encode("utf-8")
-        chain_json = json.dumps(plugin_chain).encode("utf-8")
+
+        # Auto-enrich `bug_removal` plugin step with cached full-res VRAM BUG hints (using any approved report as hints)
+        effective_chain = []
+        for step in plugin_chain:
+            st_copy = dict(step)
+            if st_copy.get("id") == "bug_removal":
+                params = dict(st_copy.get("params") or {})
+                if not params.get("bug_hints"):
+                    try:
+                        from .diagnostics import prepare_bug_hints_for_video
+                        hints = prepare_bug_hints_for_video(video_path, compute_gpu=compute_gpu)
+                        if hints:
+                            params["bug_hints"] = hints
+                    except Exception:
+                        pass
+                st_copy["params"] = params
+            effective_chain.append(st_copy)
+
+        chain_json = json.dumps(effective_chain).encode("utf-8")
         meta_json = json.dumps(metadata).encode("utf-8") if metadata else None
         use_meta = bool(meta_json and hasattr(self._lib, "vidclean_remaster_handle_chain_meta"))
         if progress_cb is not None:

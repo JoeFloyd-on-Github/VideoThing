@@ -612,3 +612,224 @@ def run_diagnostics_suite(
         "elapsed_sec": round(time.perf_counter() - t_all0, 3),
         "reports": db.get_diagnostic_reports(group_id),
     }
+
+
+def prepare_bug_hints_for_video(
+    video_path: str,
+    bug_blueprint: dict[str, Any] | None = None,
+    compute_gpu: int = 0,
+) -> list[dict[str, Any]]:
+    """
+    Build (and cache) full-native-resolution pixel-exact stroke priors & signed-gradient
+    templates for `bug_removal@1.0.0` purely from GPU VRAM frames.
+
+    Approved BUGs from `bug_blueprint` act as hints (expanded slightly), AND all 4 perimeter
+    corners are also checked so unhinted BUGs are caught automatically.
+    """
+    store = GpuVideoStore.instance()
+    if not store.available:
+        return []
+
+    info = store.ingest_file(video_path)
+    handle = int(info["handle"])
+    size_bytes = int(info.get("size_bytes") or 0)
+
+    # Pull approved hint boxes (if any) from bug_blueprint
+    approved_boxes: list[tuple[int, int, int, int]] = []
+    if isinstance(bug_blueprint, dict):
+        for b in (bug_blueprint.get("bugs") or []):
+            if str(b.get("review_status") or "pending") == "rejected":
+                continue
+            bb = b.get("bbox_px")
+            if isinstance(bb, list) and len(bb) == 4:
+                approved_boxes.append((int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])))
+
+    cache_key_src = f"v1|{video_path}|{size_bytes}|{approved_boxes}"
+    cache_key = hashlib.sha256(cache_key_src.encode("utf-8")).hexdigest()[:20]
+    cache_dir = Path("/tmp/vidclean_bug_priors") / cache_key
+    hints_json_path = cache_dir / "hints.json"
+
+    if hints_json_path.exists():
+        try:
+            cached = json.loads(hints_json_path.read_text())
+            if isinstance(cached, list) and all(
+                Path(h["mask_path"]).exists() and Path(h["gx_path"]).exists() and Path(h["gy_path"]).exists()
+                for h in cached
+            ):
+                return cached
+        except Exception:
+            pass
+
+    # Probe stream dimensions & duration from VRAM via fast syntax scan header
+    syn = store.scan_syntax_from_vram(video_path)
+    sinfo = syn.get("stream_info") or {}
+    duration_sec = float(sinfo.get("duration_sec") or 0.0)
+    src_w = int(sinfo.get("width") or 1920)
+    src_h = int(sinfo.get("height") or 1080)
+    if duration_sec < 2.0 or src_w < 64 or src_h < 64:
+        return []
+
+    # Sample 36 diverse native-resolution frames across the video using 4-way parallel NVDEC in VRAM
+    from concurrent.futures import ThreadPoolExecutor
+
+    margin = min(30.0, duration_sec * 0.04)
+    sample_ts = [float(t) for t in np.linspace(margin, max(margin + 1.0, duration_sec - margin), 36)]
+
+    def _grab_native(ts: float) -> np.ndarray | None:
+        try:
+            arr = store.extract_video_bgr24(
+                handle, max(0.0, ts - 0.02), 0.12,
+                target_fps=10.0, width=src_w, height=src_h, compute_gpu=compute_gpu,
+            )
+            if arr is not None and len(arr) > 0:
+                fr = arr[0]
+                if float(np.mean(fr)) >= 16.0:
+                    return fr
+        except Exception:
+            pass
+        return None
+
+    frames: list[np.ndarray] = []
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for fr in ex.map(_grab_native, sample_ts):
+            if fr is not None:
+                frames.append(fr)
+
+    if len(frames) < 8:
+        return []
+
+    # Candidate ROIs: approved hint boxes (padded) + 4 standard perimeter corners (deduplicated)
+    cand_rois: list[tuple[int, int, int, int]] = []
+    for bx, by, bw, bh in approved_boxes:
+        x0 = max(0, bx - 24)
+        y0 = max(0, by - 24)
+        x1 = min(src_w, bx + bw + 24)
+        y1 = min(src_h, by + bh + 24)
+        if x1 - x0 >= 24 and y1 - y0 >= 16:
+            cand_rois.append((x0, y0, x1 - x0, y1 - y0))
+
+    cw = max(120, int(src_w * 0.25))
+    ch = max(80, int(src_h * 0.23))
+    corners = [
+        (src_w - cw, src_h - ch, cw, ch),  # BR
+        (0,          src_h - ch, cw, ch),  # BL
+        (0,          0,          cw, ch),  # TL
+        (src_w - cw, 0,          cw, ch),  # TR
+    ]
+    for cx, cy, crw, crh in corners:
+        # Check if already mostly covered by an approved hint box
+        covered = False
+        for ax, ay, aw, ah in cand_rois:
+            ox0, oy0 = max(cx, ax), max(cy, ay)
+            ox1, oy1 = min(cx + crw, ax + aw), min(cy + crh, ay + ah)
+            if ox1 > ox0 and oy1 > oy0 and (ox1 - ox0) * (oy1 - oy0) > (aw * ah) // 2:
+                covered = True
+                break
+        if not covered:
+            cand_rois.append((cx, cy, crw, crh))
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    hints_out: list[dict[str, Any]] = []
+    n_fr = len(frames)
+
+    for idx_r, (rx, ry, rw, rh) in enumerate(cand_rois):
+        gx_s = np.zeros((rh, rw), np.float32)
+        gy_s = np.zeros((rh, rw), np.float32)
+        mag_s = np.zeros((rh, rw), np.float32)
+        grays: list[np.ndarray] = []
+
+        for fr in frames:
+            roi_g = cv2.cvtColor(fr[ry : ry + rh, rx : rx + rw], cv2.COLOR_BGR2GRAY).astype(np.float32)
+            grays.append(roi_g)
+            gx = cv2.Sobel(roi_g, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(roi_g, cv2.CV_32F, 0, 1, ksize=3)
+            gx_s += gx
+            gy_s += gy
+            mag_s += np.sqrt(gx * gx + gy * gy)
+
+        mgx = gx_s / n_fr
+        mgy = gy_s / n_fr
+        mmag = mag_s / n_fr
+        smag = np.sqrt(mgx * mgx + mgy * mgy)
+        cons = smag / (mmag + 6.0)
+        persist = smag * cons
+
+        edge_bin = ((persist >= 18.0) & (cons >= 0.45)).astype(np.uint8)
+        # Mask out 6px outer frame borders (overscan/letterbox seams)
+        if ry == 0:
+            edge_bin[:6, :] = 0
+        if ry + rh >= src_h:
+            edge_bin[-6:, :] = 0
+        if rx == 0:
+            edge_bin[:, :6] = 0
+        if rx + rw >= src_w:
+            edge_bin[:, -6:] = 0
+
+        if int(edge_bin.sum()) < 60:
+            continue
+
+        # Close thin letter interiors (7x7) and dilate 2px (5x5) for anti-aliasing halo
+        stroke = cv2.morphologyEx(edge_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+        stroke = cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=1)
+        n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(stroke, connectivity=8)
+        clean_mask = np.zeros_like(stroke)
+        for l in range(1, n_lbl):
+            if stats[l, cv2.CC_STAT_AREA] >= 24:
+                clean_mask[lbls == l] = 255
+
+        ys, xs = np.where(clean_mask > 0)
+        if len(xs) < 120:
+            continue
+
+        # Tighten ROI around actual detected strokes (+12px margin)
+        tx0 = max(0, int(xs.min()) - 12)
+        ty0 = max(0, int(ys.min()) - 12)
+        tx1 = min(rw, int(xs.max()) + 13)
+        ty1 = min(rh, int(ys.max()) + 13)
+        tw, th = tx1 - tx0, ty1 - ty0
+
+        sub_mask = np.ascontiguousarray(clean_mask[ty0:ty1, tx0:tx1], dtype=np.uint8)
+        sub_gx = np.ascontiguousarray(mgx[ty0:ty1, tx0:tx1], dtype=np.float32)
+        sub_gy = np.ascontiguousarray(mgy[ty0:ty1, tx0:tx1], dtype=np.float32)
+
+        # Estimate average opacity (alpha) inside strokes via local-surround correlation
+        clean_f = (sub_mask == 0).astype(np.float32)
+        w_blur = cv2.GaussianBlur(clean_f, (25, 25), 6.0) + 1e-5
+        i_list, b_list = [], []
+        for g in grays:
+            sg = g[ty0:ty1, tx0:tx1]
+            b_hat = cv2.GaussianBlur(sg * clean_f, (25, 25), 6.0) / w_blur
+            i_list.append(sg)
+            b_list.append(b_hat)
+        I_st = np.stack(i_list, axis=0)
+        B_st = np.stack(b_list, axis=0)
+        Ic = I_st - I_st.mean(axis=0, keepdims=True)
+        Bc = B_st - B_st.mean(axis=0, keepdims=True)
+        s_map = np.clip(np.sum(Ic * Bc, axis=0) / (np.sum(Bc * Bc, axis=0) + 12.0), 0.0, 1.0)
+        est_alpha = float(np.clip(np.percentile((1.0 - s_map)[sub_mask > 0], 75), 0.25, 0.98))
+
+        m_path = cache_dir / f"mask_{idx_r}.bin"
+        gx_path = cache_dir / f"gx_{idx_r}.bin"
+        gy_path = cache_dir / f"gy_{idx_r}.bin"
+        m_path.write_bytes(sub_mask.tobytes())
+        gx_path.write_bytes(sub_gx.tobytes())
+        gy_path.write_bytes(sub_gy.tobytes())
+
+        hints_out.append({
+            "x": int(rx + tx0),
+            "y": int(ry + ty0),
+            "w": int(tw),
+            "h": int(th),
+            "alpha": round(est_alpha, 3),
+            "mask_path": str(m_path),
+            "gx_path": str(gx_path),
+            "gy_path": str(gy_path),
+        })
+        if len(hints_out) >= 8:
+            break
+
+    try:
+        hints_json_path.write_text(json.dumps(hints_out, indent=2))
+    except Exception:
+        pass
+    return hints_out

@@ -2307,8 +2307,8 @@ export default function App() {
                           }}
                         >
                           {approvedBugs > 0
-                            ? `BUG Removal Unlocked: ${approvedBugs} approved BUG blueprint(s) attached (ready for bug_removal CUDA plugin).`
-                            : 'BUG Removal Locked: Enable optional Multi-BUG Blueprint scan at ingest or in Tab 2 to unlock BUG removal.'}
+                            ? `BUG Removal Ready: ${approvedBugs} approved BUG blueprint hint(s) attached — add "bug_removal" in the GPU Processor Chain above.`
+                            : 'BUG Removal Available (Auto-Discovery): Add "bug_removal" above, or run the optional Multi-BUG Blueprint scan in Tab 2 to supply guided hints.'}
                         </div>
                       );
                     })()}
