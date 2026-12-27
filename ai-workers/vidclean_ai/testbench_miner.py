@@ -550,11 +550,18 @@ def evaluate_video_with_params(
 
     t0 = time.perf_counter()
     dur, native_fps, src_w, src_h = _probe_stream_info(video_path)
-    # Preserve native vertical scanlines (zero vertical scaling!) so 1-px interlacing comb teeth
-    # are never blended away before Bad-Edge detection or A/B inspection!
-    eval_w = min(src_w, 1920)
-    eval_h = min(src_h, 1080)
-    win_dur = max(1.5, min(float(clip_duration_sec), 3.0))
+    win_dur = max(1.5, min(float(clip_duration_sec), 60.0))
+    # Preserve native vertical scanlines (zero vertical scaling!) for short inspection clips (<=10s)
+    # so 1-px interlacing comb teeth are never blended away; for extended clips (>10s, e.g. 30s)
+    # use 720p @ <=30fps for browser preview loops while GPU remastering still runs at full native res!
+    if win_dur > 10.0:
+        eval_w = min(src_w, 1280)
+        eval_h = min(src_h, 720)
+        preview_fps = 30.0 if native_fps > 35.0 else native_fps
+    else:
+        eval_w = min(src_w, 1920)
+        eval_h = min(src_h, 1080)
+        preview_fps = native_fps
     s0 = max(0.0, min(sample_sec, max(0.0, dur - win_dur - 0.5)))
     s1 = min(dur, s0 + win_dur)
     mid_offset = 0.5 * (s1 - s0)
@@ -565,10 +572,10 @@ def evaluate_video_with_params(
 
     info = store.ingest_file(video_path)
     src_handle = int(info["handle"])
-    # Decode slightly wider original window (+/-0.6s) at native FPS & native height
+    # Decode slightly wider original window (+/-0.6s) at preview_fps
     o_start = max(0.0, s0 - 0.6)
     o_dur = min(dur - o_start, (s1 - s0) + 1.2)
-    orig_seq = store.extract_video_bgr24(src_handle, o_start, o_dur, native_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
+    orig_seq = store.extract_video_bgr24(src_handle, o_start, o_dur, preview_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
     if orig_seq is None or len(orig_seq) == 0:
         raise RuntimeError(f"Failed to decode original video sequence at {s0:.2f}s")
 
@@ -587,8 +594,8 @@ def evaluate_video_with_params(
 
     if passthrough or not effective_chain:
         # Trim the +/-0.6s margin so passthrough loop matches requested window
-        pad_n = int(round((s0 - o_start) * native_fps))
-        end_n = min(len(orig_seq), pad_n + int(round((s1 - s0) * native_fps)))
+        pad_n = int(round((s0 - o_start) * preview_fps))
+        end_n = min(len(orig_seq), pad_n + int(round((s1 - s0) * preview_fps)))
         aligned_o = [orig_seq[i] for i in range(pad_n, max(pad_n + 1, end_n))]
         aligned_p = [f.copy() for f in aligned_o]
         frame_offset = 0
@@ -611,7 +618,7 @@ def evaluate_video_with_params(
         plugin_telemetry = rem.get("plugin_telemetry") or []
         total_pixels_modified = int(rem.get("total_pixels_modified", 0))
         try:
-            proc_seq = store.extract_video_bgr24(out_handle, 0.0, s1 - s0, native_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
+            proc_seq = store.extract_video_bgr24(out_handle, 0.0, s1 - s0, preview_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
         finally:
             store.release_handle(out_handle)
         if proc_seq is None or len(proc_seq) == 0:
@@ -622,8 +629,9 @@ def evaluate_video_with_params(
         chain_desc = " -> ".join(f"{c['id']}@{c.get('version','latest')}" for c in resolved_chain)
         mode_name = f"plugins({chain_desc}, br={bitrate_kbps}k)"
 
-    # Cap loop length to <= 90 frames (~3s at 30fps) for fast responsive encoding & playback
-    n_frames = min(len(aligned_o), len(aligned_p), 90)
+    # Honor the full requested clip window (up to 60s at preview_fps)
+    max_loop_frames = max(90, min(1800, int(round(win_dur * preview_fps)) + 4))
+    n_frames = min(len(aligned_o), len(aligned_p), max_loop_frames)
     aligned_o = aligned_o[:n_frames]
     aligned_p = aligned_p[:n_frames]
 
@@ -654,7 +662,7 @@ def evaluate_video_with_params(
             mse_i = float(np.mean(diff ** 2))
             per_frame.append({
                 "frame": i,
-                "t_sec": round(i / native_fps, 3),
+                "t_sec": round(i / preview_fps, 3),
                 "ssim": _ssim_metric(g_o, g_p),
                 "psnr_db": 99.0 if mse_i < 1e-6 else round(float(10.0 * np.log10((255.0 ** 2) / mse_i)), 2),
                 "sharpness_retention_pct": round(100.0 * sa / max(1e-3, sb), 2),
@@ -694,10 +702,10 @@ def evaluate_video_with_params(
     session_id = uuid.uuid4().hex[:16]
     sess_dir = _EVAL_SESSIONS_DIR / session_id
     sess_dir.mkdir(parents=True, exist_ok=True)
-    _encode_bgr_loop_mp4(aligned_o, native_fps, sess_dir / "orig.mp4")
-    _encode_bgr_loop_mp4(aligned_p, native_fps, sess_dir / "proc.mp4")
-    _encode_bgr_loop_mp4(diff_frames, native_fps, sess_dir / "diff.mp4")
-    _encode_bgr_loop_mp4(edge_frames, native_fps, sess_dir / "edges.mp4")
+    _encode_bgr_loop_mp4(aligned_o, preview_fps, sess_dir / "orig.mp4")
+    _encode_bgr_loop_mp4(aligned_p, preview_fps, sess_dir / "proc.mp4")
+    _encode_bgr_loop_mp4(diff_frames, preview_fps, sess_dir / "diff.mp4")
+    _encode_bgr_loop_mp4(edge_frames, preview_fps, sess_dir / "edges.mp4")
 
     # Per-phase heatmaps: End-of-Chain cumulative + isolated delta for every phase in the plugin chain
     stage_heatmaps: list[dict[str, Any]] = [
@@ -731,7 +739,7 @@ def evaluate_video_with_params(
             )
             hk = int(rem_k["output_handle"])
             try:
-                raw_k = store.extract_video_bgr24(hk, 0.0, s1 - s0, native_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
+                raw_k = store.extract_video_bgr24(hk, 0.0, s1 - s0, preview_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
             finally:
                 store.release_handle(hk)
             if raw_k is not None and len(raw_k) > 0:
@@ -758,7 +766,7 @@ def evaluate_video_with_params(
                 dg = np.clip(np.mean(d_k, axis=2) * 6.0, 0, 255).astype(np.uint8)
                 st_diff_frames.append(cv2.applyColorMap(dg, cv2.COLORMAP_INFERNO))
             fname = f"diff_stage_{k}.mp4"
-            _encode_bgr_loop_mp4(st_diff_frames, native_fps, sess_dir / fname)
+            _encode_bgr_loop_mp4(st_diff_frames, preview_fps, sess_dir / fname)
             stage_heatmaps.append({
                 "id": f"stage_{k}",
                 "label": f"Phase {k}: {step['id']}@{step.get('version', 'latest')}",
@@ -787,7 +795,7 @@ def evaluate_video_with_params(
         "video_path": video_path,
         "sample_sec": round(s0 + mid_offset, 3),
         "clip_window": [round(s0, 3), round(s1, 3)],
-        "loop_fps": round(native_fps, 3),
+        "loop_fps": round(preview_fps, 3),
         "loop_frames": n_frames,
         "aligned_frame_offset": frame_offset,
         "video_urls": {
