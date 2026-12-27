@@ -43,10 +43,12 @@ struct BugRemovalState {
     int width = 0;
     int height = 0;
     int frames_seen = 0;
+    int distinct_scenes_seen = 0;
+    int last_scene_frame = -1000;
 
     // User-tunable parameters (self-calibrating defaults)
     float strength        = 1.0f; // 0.0..1.5
-    float auto_discover   = 1.0f; // 0.0..1.0
+    float auto_discover   = 0.0f; // 0.0..1.0 (off by default: VRAM multi-scene hint probe already scans all 4 corners!)
     float temporal_weight = 1.0f; // 0.0..2.0
     float deblend_detail  = 1.0f; // 0.0..1.5
 
@@ -58,7 +60,8 @@ struct BugRemovalState {
     float*   d_hint_gy     = nullptr; // W*H: expected signed Sobel Y prior
     float*   d_hint_alpha  = nullptr; // W*H: per-pixel estimated alpha 0..1
 
-    float*   d_ema_gx      = nullptr; // W*H: online running signed Sobel X
+    uint8_t* d_last_scene_y = nullptr; // W*H: last distinct scene Y snapshot (for multi-scene cut gating!)
+    float*   d_ema_gx      = nullptr; // W*H: online running signed Sobel X (updated ONLY on distinct scene cuts!)
     float*   d_ema_gy      = nullptr; // W*H: online running signed Sobel Y
     float*   d_ema_mag     = nullptr; // W*H: online running gradient magnitude
 
@@ -256,7 +259,21 @@ __device__ __forceinline__ void sobel3x3(
     gy = (bl + 2.0f * bc + br) - (tl + 2.0f * tc + tr);
 }
 
-// Kernel 1: Update online perimeter signed-gradient EMA + detect active static strokes
+// Kernel 1a: Fast subsampled scene-change detector (16x16 stride -> <0.02ms)
+__global__ void scene_diff_kernel(
+    const uint8_t* __restrict__ cur_y, int cur_stride,
+    const uint8_t* __restrict__ ref_y, int w, int h,
+    float* __restrict__ out_acc // [0]=sad_sum, [1]=cnt
+) {
+    int x = (blockIdx.x * blockDim.x + threadIdx.x) * 16;
+    int y = (blockIdx.y * blockDim.y + threadIdx.y) * 16;
+    if (x >= w || y >= h) return;
+    float d = fabsf((float)cur_y[y * cur_stride + x] - (float)ref_y[y * w + x]);
+    atomicAdd(&out_acc[0], d);
+    atomicAdd(&out_acc[1], 1.0f);
+}
+
+// Kernel 1b: Update online perimeter signed-gradient EMA ONLY on distinct scene cuts + detect active static strokes
 __global__ void update_ema_and_discover_kernel(
     const uint8_t* __restrict__ cur_y, int cur_stride,
     const uint8_t* __restrict__ hint_mask,
@@ -265,7 +282,8 @@ __global__ void update_ema_and_discover_kernel(
     float* __restrict__ ema_mag,
     uint8_t* __restrict__ out_bin,
     int w, int h,
-    int frames_seen,
+    int distinct_scenes_seen,
+    int is_new_scene,
     float auto_discover
 ) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -290,21 +308,28 @@ __global__ void update_ema_and_discover_kernel(
     sobel3x3(cur_y, cur_stride, w, h, x, y, gx, gy);
     float mag = sqrtf(gx * gx + gy * gy);
 
-    float decay = (frames_seen < 25) ? (1.0f / (float)(frames_seen + 1)) : 0.04f;
-    float egx = ema_gx[idx]  + decay * (gx  - ema_gx[idx]);
-    float egy = ema_gy[idx]  + decay * (gy  - ema_gy[idx]);
-    float emg = ema_mag[idx] + decay * (mag - ema_mag[idx]);
-    ema_gx[idx]  = egx;
-    ema_gy[idx]  = egy;
-    ema_mag[idx] = emg;
+    float egx = ema_gx[idx];
+    float egy = ema_gy[idx];
+    float emg = ema_mag[idx];
+
+    // Update EMA STRICTLY when a genuinely new scene cut occurs (so static trees/houses NEVER accumulate!)
+    if (is_new_scene) {
+        float decay = (distinct_scenes_seen <= 10) ? (1.0f / (float)max(1, distinct_scenes_seen)) : 0.10f;
+        egx = egx + decay * (gx  - egx);
+        egy = egy + decay * (gy  - egy);
+        emg = emg + decay * (mag - emg);
+        ema_gx[idx]  = egx;
+        ema_gy[idx]  = egy;
+        ema_mag[idx] = emg;
+    }
 
     uint8_t disc = 0;
-    // Require >= 240 frames (~4-8s) + strong signed persistence so static tripod doorframes/furniture never false-trigger!
-    if (auto_discover > 0.05f && frames_seen >= 240) {
+    // Require >= 15 genuinely DISTINCT scenes spaced >= 450 frames apart (immune to shot-reverse-shot conversations!)
+    if (auto_discover > 0.05f && distinct_scenes_seen >= 15) {
         float smag = sqrtf(egx * egx + egy * egy);
         float cons = smag / (emg + 8.0f);
         float persist = smag * cons;
-        // Require BOTH strong temporal persistence AND current-frame signed-gradient agreement!
+        // Require BOTH strong multi-scene persistence AND current-frame signed-gradient agreement!
         float dot = gx * egx + gy * egy;
         float cur_agree = dot / (mag * smag + 25.0f);
         if (persist >= (38.0f / fmaxf(0.4f, auto_discover)) && cons >= 0.62f && cur_agree >= 0.45f) {
@@ -1014,6 +1039,7 @@ __global__ void fuse_and_write_uv_kernel(
 void free_state_buffers(BugRemovalState* st) {
     auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     cf(st->d_hint_mask); cf(st->d_hint_gx); cf(st->d_hint_gy); cf(st->d_hint_alpha);
+    cf(st->d_last_scene_y);
     cf(st->d_ema_gx); cf(st->d_ema_gy); cf(st->d_ema_mag);
     cf(st->d_bin_a); cf(st->d_bin_b); cf(st->d_active_mask);
     cf(st->d_work_y0); cf(st->d_work_y1);
@@ -1041,6 +1067,7 @@ bool ensure_state_buffers(BugRemovalState* st, int w, int h) {
     ok &= (cudaMalloc(&st->d_hint_gx,     np * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_hint_gy,     np * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_hint_alpha,  np * sizeof(float)) == cudaSuccess);
+    ok &= (cudaMalloc(&st->d_last_scene_y, np * sizeof(uint8_t)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_ema_gx,      np * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_ema_gy,      np * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_ema_mag,     np * sizeof(float)) == cudaSuccess);
@@ -1077,6 +1104,7 @@ bool ensure_state_buffers(BugRemovalState* st, int w, int h) {
     cudaMemset(st->d_hint_gx,     0, np * sizeof(float));
     cudaMemset(st->d_hint_gy,     0, np * sizeof(float));
     cudaMemset(st->d_hint_alpha,  0, np * sizeof(float));
+    cudaMemset(st->d_last_scene_y, 0, np * sizeof(uint8_t));
     cudaMemset(st->d_ema_gx,      0, np * sizeof(float));
     cudaMemset(st->d_ema_gy,      0, np * sizeof(float));
     cudaMemset(st->d_ema_mag,     0, np * sizeof(float));
@@ -1087,6 +1115,8 @@ bool ensure_state_buffers(BugRemovalState* st, int w, int h) {
     st->width = w;
     st->height = h;
     st->frames_seen = 0;
+    st->distinct_scenes_seen = 0;
+    st->last_scene_frame = -1000;
 
     // Upload any raw hint stroke masks & gradient priors from disk once into VRAM
     std::vector<uint8_t> h_mask(np, 0);
@@ -1153,7 +1183,7 @@ bool ensure_state_buffers(BugRemovalState* st, int w, int h) {
 
 static const char* kParamsSchemaJson = R"JSON([
   {"name":"strength","label":"BUG Removal Blend Strength","type":"float","min":0.0,"max":1.5,"step":0.05,"default":1.0,"description":"Overall blend strength of reconstructed pixels across detected BUG strokes"},
-  {"name":"auto_discover","label":"Online Self-Discovery (Unhinted BUGs)","type":"float","min":0.0,"max":1.0,"step":0.1,"default":1.0,"description":"Continuously discover unhinted or transient network BUGs & promos in perimeter zones"},
+  {"name":"auto_discover","label":"Online Self-Discovery (Unhinted BUGs)","type":"float","min":0.0,"max":1.0,"step":0.1,"default":0.0,"description":"Optional real-time perimeter discovery across >=15 distinct scenes (off by default; full-movie VRAM hint probe already scans all 4 corners)"},
   {"name":"temporal_weight","label":"Temporal Motion Propagation","type":"float","min":0.0,"max":2.0,"step":0.1,"default":1.0,"description":"Weight of 49-frame bidirectional motion-compensated clean background pixels"},
   {"name":"deblend_detail","label":"Transparent Detail Recovery","type":"float","min":0.0,"max":1.5,"step":0.1,"default":1.0,"description":"Recover underlying orthogonal fine texture through semi-transparent watermarks"}
 ])JSON";
@@ -1193,7 +1223,7 @@ void* vidclean_plugin_create(int device_id, const char* params_json) {
     auto* st = new BugRemovalState();
     st->device_id       = device_id;
     st->strength        = std::max(0.0f, std::min(1.5f, parse_json_float(params_json, "strength", 1.0f)));
-    st->auto_discover   = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "auto_discover", 1.0f)));
+    st->auto_discover   = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "auto_discover", 0.0f)));
     st->temporal_weight = std::max(0.0f, std::min(2.0f, parse_json_float(params_json, "temporal_weight", 1.0f)));
     st->deblend_detail  = std::max(0.0f, std::min(1.5f, parse_json_float(params_json, "deblend_detail", 1.0f)));
     parse_bug_hints(params_json, st->hints);
@@ -1204,6 +1234,8 @@ void vidclean_plugin_reset(void* instance) {
     auto* st = static_cast<BugRemovalState*>(instance);
     if (!st) return;
     st->frames_seen = 0;
+    st->distinct_scenes_seen = 0;
+    st->last_scene_frame = -1000;
     if (st->width > 0 && st->height > 0) {
         size_t np = (size_t)st->width * (size_t)st->height;
         cudaSetDevice(st->device_id);
@@ -1246,16 +1278,46 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
     dim3 blk(16, 16);
     dim3 full_grid((w + 15) / 16, (h + 15) / 16);
 
-    // 2. Update online perimeter persistence EMA + discover unhinted/transient BUG strokes
-    update_ema_and_discover_kernel<<<full_grid, blk, 0, stream>>>(
-        cur.d_y, cur.y_stride,
-        st->d_hint_mask,
-        st->d_ema_gx, st->d_ema_gy, st->d_ema_mag,
-        st->d_bin_a,
-        w, h,
-        st->frames_seen,
-        st->auto_discover
-    );
+    // 2. Multi-Scene Cut Gate: ONLY update online discovery EMA when a genuinely new scene cut occurs (SAD >= 24, >=450f apart)!
+    int is_new_scene = 0;
+    if (st->auto_discover > 0.05f) {
+        if (st->distinct_scenes_seen == 0) {
+            is_new_scene = 1;
+            st->distinct_scenes_seen = 1;
+            st->last_scene_frame = st->frames_seen;
+            cudaMemcpy2DAsync(st->d_last_scene_y, w, cur.d_y, cur.y_stride, w, h, cudaMemcpyDeviceToDevice, stream);
+        } else if ((st->frames_seen - st->last_scene_frame) >= 450 && (st->frames_seen % 15) == 0) {
+            cudaMemsetAsync(st->d_corr_acc, 0, 2 * sizeof(float), stream);
+            dim3 sgrid(((w / 16) + 15) / 16, ((h / 16) + 15) / 16);
+            scene_diff_kernel<<<sgrid, blk, 0, stream>>>(
+                cur.d_y, cur.y_stride, st->d_last_scene_y, w, h, st->d_corr_acc
+            );
+            float h_sd[2] = {0, 0};
+            cudaMemcpyAsync(h_sd, st->d_corr_acc, 2 * sizeof(float), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            float mean_sad = (h_sd[1] > 10.0f) ? (h_sd[0] / h_sd[1]) : 0.0f;
+            if (mean_sad >= 24.0f) {
+                is_new_scene = 1;
+                st->distinct_scenes_seen++;
+                st->last_scene_frame = st->frames_seen;
+                cudaMemcpy2DAsync(st->d_last_scene_y, w, cur.d_y, cur.y_stride, w, h, cudaMemcpyDeviceToDevice, stream);
+            }
+        }
+    }
+
+    // Update online perimeter persistence EMA (only on distinct scenes) + discover unhinted BUG strokes (requires >= 15 scenes!)
+    if (st->auto_discover > 0.05f && (is_new_scene || st->distinct_scenes_seen >= 15)) {
+        update_ema_and_discover_kernel<<<full_grid, blk, 0, stream>>>(
+            cur.d_y, cur.y_stride,
+            st->d_hint_mask,
+            st->d_ema_gx, st->d_ema_gy, st->d_ema_mag,
+            st->d_bin_a,
+            w, h,
+            st->distinct_scenes_seen,
+            is_new_scene,
+            st->auto_discover
+        );
+    }
     st->frames_seen++;
 
     // Build list of active ROIs: all hinted ROIs + (if auto_discover enabled & warmed up) 4 corner zones
@@ -1297,8 +1359,8 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
         }
     }
 
-    // If online self-discovery is enabled and warmed up (>= 240 frames), also check perimeter corners not covered by hints
-    if (st->auto_discover > 0.05f && st->frames_seen >= 240 && rois.size() < kMaxRois) {
+    // If online self-discovery is enabled and has observed >= 15 genuinely distinct scenes, check unhinted perimeter corners
+    if (st->auto_discover > 0.05f && st->distinct_scenes_seen >= 15 && rois.size() < kMaxRois) {
         int cw = (int)(w * 0.26f);
         int ch = (int)(h * 0.22f);
         ActiveRoi corners[4] = {
@@ -1348,8 +1410,8 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
 
         dim3 rgrid((rw + 15) / 16, (rh + 15) / 16);
 
-        // 3a. Morphological close + dilate on online discovered strokes inside ROI (only for unhinted discovery passes)
-        if (st->auto_discover > 0.05f && st->frames_seen >= 240 && r.gate <= 0.02f) {
+        // 3a. Morphological close + dilate on online discovered strokes inside ROI (only for unhinted discovery passes after >= 15 scenes)
+        if (st->auto_discover > 0.05f && st->distinct_scenes_seen >= 15 && r.gate <= 0.02f) {
             morph_roi_kernel<<<rgrid, blk, 0, stream>>>(st->d_bin_a, st->d_bin_b, r.x0, r.y0, r.x1, r.y1, w, h, 3, 1);
             morph_roi_kernel<<<rgrid, blk, 0, stream>>>(st->d_bin_b, st->d_bin_a, r.x0, r.y0, r.x1, r.y1, w, h, 2, 0);
             morph_roi_kernel<<<rgrid, blk, 0, stream>>>(st->d_bin_a, st->d_bin_b, r.x0, r.y0, r.x1, r.y1, w, h, 2, 1);
