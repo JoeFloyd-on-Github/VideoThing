@@ -1457,7 +1457,7 @@ static const char* kParamsSchemaJson = R"JSON([
 static const char* kCompatJson = R"JSON({
   "exclusive_category": true,
   "conflicts_with": [],
-  "must_precede_categories": ["color", "sharpen"],
+  "must_precede_categories": ["sharpen"],
   "must_follow_categories": ["deinterlace"],
   "formats": ["NV12"]
 })JSON";
@@ -1468,7 +1468,7 @@ static const VcPluginDescriptor kDescriptor = {
     "2.0.0",
     "Spatiotemporal + Inverse-Alpha Multi-BUG Remover (v2)",
     "bug_removal",
-    150,
+    650,
     "Dual-mode GPU BUG remover: true per-pixel inverse-alpha de-blending with Rec.709 per-frame gamma calibration for semi-transparent watermarks (recovers sharp underlying scene details!) + 49-frame bidirectional motion-compensated temporal propagation & anisotropic edge-directed inpainting for opaque BUGs + in-VRAM post-removal heatmap self-check.",
     24,
     24,
@@ -1924,8 +1924,12 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
                 float fill_ratio = chg / std::max(1.0f, (float)(rw * rh));
                 float orig_g = h_vs[4];
                 float out_g  = h_vs[5];
-                bool bad_removal = (polarity < 0.62f) || (diffuse_ratio > 0.30f) ||
-                                   (fill_ratio > 0.72f) || (orig_g > 100.0f && out_g > orig_g * 1.10f);
+                bool is_unhinted = (r.hint_idx < 0);
+                // Multi-color opaque logos (e.g. green wreath + white circle + red bow) naturally have mixed +/- polarity,
+                // so only enforce strict polarity & fill checks on unhinted auto_discover ROIs!
+                bool bad_removal = is_unhinted
+                    ? ((polarity < 0.62f) || (diffuse_ratio > 0.30f) || (fill_ratio > 0.72f) || (orig_g > 100.0f && out_g > orig_g * 1.10f))
+                    : ((diffuse_ratio > 0.40f) || (orig_g > 100.0f && out_g > orig_g * 1.25f));
                 if (bad_removal) {
                     // Restore every pixel in this ROI back to exact pre-modified original pixels + damp EMA feedback!
                     restore_roi_pixels_kernel<<<rgrid, blk, 0, stream>>>(
