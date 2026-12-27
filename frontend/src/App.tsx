@@ -1033,6 +1033,19 @@ export default function App() {
     }
   };
 
+  const reviewBug = async (bugId: string, reviewStatus: 'approved' | 'rejected') => {
+    if (!group) return;
+    const r = await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/bugs/${encodeURIComponent(bugId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ review_status: reviewStatus, reviewed_by: 'human' }),
+    });
+    if (r.ok) {
+      const dr = await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/diagnostics`);
+      if (dr.ok) setDiagData(await dr.json());
+    }
+  };
+
   const runCommercialRecheck = async (replaceCuts = false) => {
     if (!group || recheckLoading) return;
     setRecheckLoading(true);
@@ -2279,6 +2292,26 @@ export default function App() {
                       validation={chainValidation}
                       onChange={setPluginChain}
                     />
+                    {(() => {
+                      const bugs = diagData?.reports?.bug_blueprint?.report?.bugs || [];
+                      const approvedBugs = bugs.filter((b: any) => b.review_status !== 'rejected').length;
+                      return (
+                        <div
+                          style={{
+                            padding: '7px 10px',
+                            borderRadius: 6,
+                            fontSize: 11.5,
+                            background: approvedBugs > 0 ? 'rgba(16,185,129,0.1)' : 'rgba(15,23,42,0.55)',
+                            border: approvedBugs > 0 ? '1px solid rgba(16,185,129,0.4)' : '1px solid rgba(148,163,184,0.18)',
+                            color: approvedBugs > 0 ? '#6ee7b7' : '#94a3b8',
+                          }}
+                        >
+                          {approvedBugs > 0
+                            ? `BUG Removal Unlocked: ${approvedBugs} approved BUG blueprint(s) attached (ready for bug_removal CUDA plugin).`
+                            : 'BUG Removal Locked: Enable optional Multi-BUG Blueprint scan at ingest or in Tab 2 to unlock BUG removal.'}
+                        </div>
+                      );
+                    })()}
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <label style={{ fontSize: 12, color: '#94a3b8' }}>Sample @ sec:</label>
                       <input
@@ -3008,6 +3041,27 @@ export default function App() {
                             Intervals ({(b.intervals || []).length}):{' '}
                             {(b.intervals || []).slice(0, 4).map((iv: any) => `${fmtTime(iv.start_sec)}→${fmtTime(iv.end_sec)}`).join(', ')}
                             {(b.intervals || []).length > 4 ? ' ...' : ''}
+                          </div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4, paddingTop: 6, borderTop: '1px solid rgba(148,163,184,0.14)' }}>
+                            <span className="mono" style={{ fontSize: 10.5, color: b.review_status === 'rejected' ? '#f87171' : '#34d399' }}>
+                              {b.review_status === 'rejected' ? 'REJECTED (skip removal)' : 'APPROVED (ready for BUG removal)'}
+                            </span>
+                            <div style={{ display: 'flex', gap: 5 }}>
+                              <button
+                                className="btn btn-ghost"
+                                onClick={() => reviewBug(b.bug_id, 'approved')}
+                                style={{ fontSize: 10.5, padding: '2px 7px', borderColor: b.review_status !== 'rejected' ? '#10b981' : undefined, color: '#6ee7b7' }}
+                              >
+                                Approve
+                              </button>
+                              <button
+                                className="btn btn-ghost"
+                                onClick={() => reviewBug(b.bug_id, 'rejected')}
+                                style={{ fontSize: 10.5, padding: '2px 7px', borderColor: b.review_status === 'rejected' ? '#ef4444' : undefined, color: '#fca5a5' }}
+                              >
+                                Reject
+                              </button>
+                            </div>
                           </div>
                         </div>
                       ))}

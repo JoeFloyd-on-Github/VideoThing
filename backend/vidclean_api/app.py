@@ -1461,6 +1461,49 @@ def get_group_diagnostics(group_id: str) -> dict[str, Any]:
     }
 
 
+@app.put("/api/groups/{group_id}/bugs/{bug_id}")
+def review_detected_bug(group_id: str, bug_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    """
+    Human (or future AI) review of an auto-detected network BUG in the BUG Blueprint report:
+    approve/reject, optionally adjust bbox_px or intervals, and persist back to SQLite + sidecar JSON.
+    """
+    rec = db.get_diagnostic_report(group_id, "bug_blueprint")
+    if not rec:
+        raise HTTPException(status_code=404, detail="No BUG Blueprint report found for this group")
+    rep = dict(rec["report"] or {})
+    bugs = list(rep.get("bugs") or [])
+    target = next((b for b in bugs if b.get("bug_id") == bug_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail=f"BUG '{bug_id}' not found in report")
+
+    status = str(body.get("review_status") or target.get("review_status") or "approved")
+    if status not in ("pending", "approved", "rejected"):
+        raise HTTPException(status_code=400, detail=f"Invalid review_status: {status}")
+    target["review_status"] = status
+    target["reviewed_by"] = str(body.get("reviewed_by") or "human")
+    if isinstance(body.get("bbox_px"), list) and len(body["bbox_px"]) == 4:
+        target["bbox_px"] = [int(v) for v in body["bbox_px"]]
+
+    rep["bugs"] = bugs
+    approved_cnt = sum(1 for b in bugs if b.get("review_status", "approved") == "approved")
+    summary = dict(rep.get("summary") or {})
+    summary["approved_bugs"] = approved_cnt
+    summary["bug_removal_unlocked"] = approved_cnt > 0
+    rep["summary"] = summary
+
+    fp_path = rec.get("file_path")
+    if fp_path and not str(fp_path).startswith("/proc/"):
+        try:
+            Path(fp_path).write_text(json.dumps(rep, indent=2))
+        except Exception:
+            pass
+    db.save_diagnostic_report(
+        group_id, "bug_blueprint", rec.get("stream_uid") or "",
+        summary=summary, report=rep, file_path=fp_path,
+    )
+    return {"group_id": group_id, "bug_id": bug_id, "review_status": status, "approved_bugs": approved_cnt, "bug_removal_unlocked": approved_cnt > 0}
+
+
 @app.get("/api/groups/{group_id}/reports/{report_type}")
 def download_diagnostic_report(group_id: str, report_type: str):
     """Download a portable JSON diagnostic report (`syntax`, `signal_dropout`, or `bug_blueprint`)."""
@@ -2058,9 +2101,9 @@ def create_batch_jobs(body: dict[str, Any]):
     raw_scan_opts = body.get("scan_options") if isinstance(body.get("scan_options"), dict) else {}
     scan_options = {
         "commercials": bool(raw_scan_opts.get("commercials", True)),
-        "syntax": bool(raw_scan_opts.get("syntax", True)),
-        "dropouts": bool(raw_scan_opts.get("dropouts", True)),
-        "bugs": bool(raw_scan_opts.get("bugs", True)),
+        "syntax": bool(raw_scan_opts.get("syntax", False)),
+        "dropouts": bool(raw_scan_opts.get("dropouts", False)),
+        "bugs": bool(raw_scan_opts.get("bugs", False)),
     }
     if not files:
         raise HTTPException(status_code=400, detail="Provide at least one file path")

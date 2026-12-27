@@ -60,9 +60,9 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
   const [workflowMode, setWorkflowMode] = useState<WorkflowMode>('single_file');
   const [scanOptions, setScanOptions] = useState({
     commercials: true,
-    syntax: true,
-    dropouts: true,
-    bugs: true,
+    syntax: false,
+    dropouts: false,
+    bugs: false,
   });
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [batchPluginChain, setBatchPluginChain] = useState<PluginChainStep[]>([
@@ -442,7 +442,7 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
             }}
           >
             <span style={{ fontWeight: 700, color: '#cbd5e1', fontSize: 11.5, textTransform: 'uppercase', letterSpacing: 0.4 }}>
-              Scanners to Run:
+              Optional Scanners:
             </span>
             <label style={{ display: 'flex', alignItems: 'center', gap: 5, cursor: 'pointer', color: '#e2e8f0' }}>
               <input
