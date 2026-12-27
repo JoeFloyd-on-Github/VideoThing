@@ -58,6 +58,12 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
   const activeUploadAbortRef = useRef<AbortController | null>(null);
   const activeUploadIdsRef = useRef<string[]>([]);
   const [workflowMode, setWorkflowMode] = useState<WorkflowMode>('single_file');
+  const [scanOptions, setScanOptions] = useState({
+    commercials: true,
+    syntax: true,
+    dropouts: true,
+    bugs: true,
+  });
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [batchPluginChain, setBatchPluginChain] = useState<PluginChainStep[]>([
     { id: 'deinterlace', version: '7.0.0', params: {} },
@@ -274,6 +280,7 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
         files: targetPaths,
         mode: backendMode,
         processing_method: 'auto',
+        scan_options: scanOptions,
       };
       if (Object.keys(fileMeta).length > 0) {
         payload.file_meta = fileMeta;
@@ -418,6 +425,57 @@ export default function AddGroupModal({ open, onClose, onCreated }: AddGroupModa
                 Select 1+ files. Zero user input; conservatively shrinks uncertain commercial cuts so show content is never lost.
               </div>
             </button>
+          </div>
+
+          {/* Pre-Processing Scanner Selection (runs automatically during ingest) */}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 14,
+              padding: '9px 12px',
+              borderRadius: 8,
+              background: 'rgba(15, 23, 42, 0.72)',
+              border: '1px solid rgba(56, 189, 248, 0.24)',
+              fontSize: 12,
+            }}
+          >
+            <span style={{ fontWeight: 700, color: '#cbd5e1', fontSize: 11.5, textTransform: 'uppercase', letterSpacing: 0.4 }}>
+              Scanners to Run:
+            </span>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 5, cursor: 'pointer', color: '#e2e8f0' }}>
+              <input
+                type="checkbox"
+                checked={scanOptions.commercials}
+                onChange={(e) => setScanOptions((p) => ({ ...p, commercials: e.target.checked }))}
+              />
+              Commercial Detection
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 5, cursor: 'pointer', color: '#e2e8f0' }}>
+              <input
+                type="checkbox"
+                checked={scanOptions.syntax}
+                onChange={(e) => setScanOptions((p) => ({ ...p, syntax: e.target.checked }))}
+              />
+              Bitstream Syntax &amp; Fingerprint
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 5, cursor: 'pointer', color: '#e2e8f0' }}>
+              <input
+                type="checkbox"
+                checked={scanOptions.dropouts}
+                onChange={(e) => setScanOptions((p) => ({ ...p, dropouts: e.target.checked }))}
+              />
+              Decoded A/V Dropouts
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 5, cursor: 'pointer', color: '#e2e8f0' }}>
+              <input
+                type="checkbox"
+                checked={scanOptions.bugs}
+                onChange={(e) => setScanOptions((p) => ({ ...p, bugs: e.target.checked }))}
+              />
+              Multi-BUG Blueprint
+            </label>
           </div>
 
           {/* Side-by-side layout in Batch Mode: Files on Left, GPU Plugin Chain on Right */}

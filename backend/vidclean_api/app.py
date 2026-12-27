@@ -2055,6 +2055,13 @@ def create_batch_jobs(body: dict[str, Any]):
     mode = str(body.get("mode") or "review_then_auto")
     processing_method = str(body.get("processing_method") or "auto")
     plugin_chain = body.get("plugin_chain")
+    raw_scan_opts = body.get("scan_options") if isinstance(body.get("scan_options"), dict) else {}
+    scan_options = {
+        "commercials": bool(raw_scan_opts.get("commercials", True)),
+        "syntax": bool(raw_scan_opts.get("syntax", True)),
+        "dropouts": bool(raw_scan_opts.get("dropouts", True)),
+        "bugs": bool(raw_scan_opts.get("bugs", True)),
+    }
     if not files:
         raise HTTPException(status_code=400, detail="Provide at least one file path")
     if mode not in ("auto_conservative", "review_then_auto"):
@@ -2139,6 +2146,7 @@ def create_batch_jobs(body: dict[str, Any]):
                 "source_path": fpath,
                 "original_filename": disp_name,
                 "remote_stream": is_remote,
+                "scan_options": scan_options,
             },
         )
         created_ids.append(gid)
@@ -2168,6 +2176,29 @@ def create_batch_jobs(body: dict[str, Any]):
                     resume=False,
                     pause_before_stage4=True,
                 )
+                if _is_batch_cancelled():
+                    db.update_group_status(gid, "CANCELLED", "cancelled", 0.0, last_error="Batch stopped by user")
+                    continue
+
+                # Run user-selected diagnostic scanners (Syntax/Fingerprint, Decoded Dropouts, Multi-BUG)
+                if scan_options["syntax"] or scan_options["dropouts"] or scan_options["bugs"]:
+                    try:
+                        from vidclean_ai.diagnostics import run_diagnostics_suite
+                        g_cur = db.load_full_group_state(gid)
+                        cur_comms = list(((g_cur or {}).get("versions") or [{}])[0].get("commercials") or [])
+                        run_diagnostics_suite(
+                            group_id=gid,
+                            video_path=fpath,
+                            db=db,
+                            commercials=cur_comms,
+                            run_syntax=scan_options["syntax"],
+                            run_dropouts=scan_options["dropouts"],
+                            run_bugs=scan_options["bugs"],
+                            save_sidecar_files=True,
+                        )
+                    except Exception:
+                        pass
+
                 if _is_batch_cancelled():
                     db.update_group_status(gid, "CANCELLED", "cancelled", 0.0, last_error="Batch stopped by user")
                     continue

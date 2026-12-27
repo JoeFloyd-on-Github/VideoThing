@@ -1604,10 +1604,10 @@ export default function App() {
                 {(
                   [
                     ['commercials', '1. Commercials', Scissors],
-                    ['processing', '2. Processing Lab (A/B)', Sliders],
-                    ['output', '3. Remaster & Output', Cpu],
-                    ['lipsync', '4. Lip-Sync Report', AudioWaveform],
-                    ['diagnostics', '5. Diagnostics & BUGs', Activity],
+                    ['diagnostics', '2. Diagnostics & BUGs', Activity],
+                    ['processing', '3. Processing Lab (A/B)', Sliders],
+                    ['output', '4. Remaster & Output', Cpu],
+                    ['lipsync', '5. Lip-Sync Report', AudioWaveform],
                   ] as const
                 ).map(([id, label, Icon]) => {
                   const lockedByScan = isScanning && id !== 'commercials';
@@ -1616,7 +1616,18 @@ export default function App() {
                       key={id}
                       disabled={lockedByScan}
                       title={lockedByScan ? 'Available after GPU scan & commercial detection completes' : undefined}
-                      onClick={() => !lockedByScan && setTab(id)}
+                      onClick={() => {
+                        if (lockedByScan) return;
+                        setTab(id);
+                        if (id === 'diagnostics' && group?.group_id) {
+                          fetch(`/api/groups/${encodeURIComponent(group.group_id)}/diagnostics`)
+                            .then((r) => (r.ok ? r.json() : null))
+                            .then((d) => {
+                              if (d) setDiagData(d);
+                            })
+                            .catch(() => {});
+                        }
+                      }}
                       style={{
                         display: 'flex',
                         alignItems: 'center',
