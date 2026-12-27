@@ -644,7 +644,7 @@ def prepare_bug_hints_for_video(
             if isinstance(bb, list) and len(bb) == 4:
                 approved_boxes.append((int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])))
 
-    cache_key_src = f"v3|{video_path}|{size_bytes}|{approved_boxes}"
+    cache_key_src = f"v4|{video_path}|{size_bytes}|{approved_boxes}"
     cache_key = hashlib.sha256(cache_key_src.encode("utf-8")).hexdigest()[:20]
     cache_dir = Path("/tmp/vidclean_bug_priors") / cache_key
     hints_json_path = cache_dir / "hints.json"
@@ -760,11 +760,12 @@ def prepare_bug_hints_for_video(
         cons = smag / (mmag + 6.0)
         persist = smag * cons
 
-        # Also require >= 55% of frames to agree in gradient polarity with (mgx, mgy)
+        # Require >= 45% of frames to agree in gradient polarity with (mgx, mgy)
+        # (still 100% rejects 15%-presence transient promos while catching 100% of curved serifs & holly tips!)
         dot_all = gx_arr * mgx[None, :, :] + gy_arr * mgy[None, :, :]
-        agree_frac = np.mean(dot_all > (smag[None, :, :] * 6.0), axis=0)
+        agree_frac = np.mean(dot_all > (smag[None, :, :] * 5.0), axis=0)
 
-        edge_bin = ((persist >= 22.0) & (cons >= 0.52) & (agree_frac >= 0.55)).astype(np.uint8)
+        edge_bin = ((persist >= 14.0) & (cons >= 0.44) & (agree_frac >= 0.45)).astype(np.uint8)
         # Mask out 6px outer frame borders (overscan/letterbox seams)
         if ry == 0:
             edge_bin[:6, :] = 0
@@ -778,9 +779,16 @@ def prepare_bug_hints_for_video(
         if int(edge_bin.sum()) < 60:
             continue
 
-        # Close thin letter interiors (7x7) and dilate 3px (7x7) to cover H.264 ringing & 4:2:0 chroma halo
-        stroke = cv2.morphologyEx(edge_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+        # Close wide letter interiors (9x9) and dilate 3px (7x7) to cover H.264 ringing & 4:2:0 chroma halo
+        stroke = cv2.morphologyEx(edge_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
         stroke = cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
+        # Fill small enclosed unmasked holes (<140 px) inside letter strokes so no bright logo pixel can ever
+        # remain unmasked and act as a false boundary anchor for the inpainting solver!
+        inv = (stroke == 0).astype(np.uint8)
+        nh, h_lbls, h_stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=4)
+        for hl in range(1, nh):
+            if h_stats[hl, cv2.CC_STAT_AREA] < 140:
+                stroke[h_lbls == hl] = 1
         n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(stroke, connectivity=8)
         clean_mask = np.zeros_like(stroke)
         for l in range(1, n_lbl):

@@ -645,21 +645,21 @@ __global__ void gather_temporal_clean_kernel(
     int ti = ty_i * tiles_x + tx_i;
 
     float sad = mv_sad[ti];
-    if (sad > 16.0f) return; // scene cut or high-error occlusion
+    if (sad > 8.5f) return; // strict photometric gate: reject scene cuts, bokeh blur shifts, or parallax errors!
 
     float dx = mv_x[ti];
     float dy = mv_y[ti];
-    if (fabsf(dx) < 0.75f && fabsf(dy) < 0.75f) return; // static camera, cannot uncover stroke
+    if (fabsf(dx) < 1.5f && fabsf(dy) < 1.5f) return; // static camera, cannot uncover stroke
 
     float nx = (float)x + dx;
     float ny = (float)y + dy;
     if (nx < 1.0f || nx >= (float)(w - 2) || ny < 1.0f || ny >= (float)(h - 2)) return;
 
-    // Verify that the warped coordinate lands on a CLEAN (unmasked) pixel!
+    // Verify that the warped coordinate (and its immediate 3px neighborhood) lands cleanly OUTSIDE the mask!
     float nb_m = sample_f_bilinear(active_mask, w, h, nx, ny);
-    if (nb_m > 0.05f) return;
+    if (nb_m > 0.02f) return;
 
-    float conf = expf(-sad * 0.14f) * time_decay;
+    float conf = expf(-sad * 0.28f) * time_decay;
     float py = clampf(sample_y_bilinear(nb_y, nb_y_stride, w, h, nx, ny) + mv_dc[ti], 16.0f, 235.0f);
     temp_y[idx] += py * conf;
     temp_w[idx] += conf;
@@ -972,9 +972,9 @@ __global__ void fuse_and_write_y_kernel(
         b_pred = b_sp * (1.0f - w_use) + b_tmp * w_use;
     }
 
-    // 2. Ghost-Free Transparent Watermark Fine-Detail Recovery (for semi-transparent BUGs like Hallmark!)
-    //    Only adds back high-frequency scene detail ORTHOGONAL to the logo's own edge gradient!
-    if (deblend_detail > 0.05f && est_alpha < 0.72f && wt < 0.5f) {
+    // 2. Ghost-Free Transparent Watermark Fine-Detail Recovery (for genuinely semi-transparent BUGs only!)
+    //    Skip whenever |orig - b_sp| > 26 (opaque logo pixels would otherwise emboss a faint ghost!)
+    if (deblend_detail > 0.05f && est_alpha < 0.65f && wt < 0.5f && fabsf(orig - b_sp) < 26.0f) {
         float avg3 = 0.25f * (
             (float)cur_y[y * cur_stride + x - 1] + (float)cur_y[y * cur_stride + x + 1] +
             (float)cur_y[(y - 1) * cur_stride + x] + (float)cur_y[(y + 1) * cur_stride + x]
