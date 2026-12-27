@@ -353,6 +353,42 @@ def _probe_duration(video_path: str) -> float:
 _EVAL_SESSIONS_DIR = Path(tempfile.gettempdir()) / "vidclean_eval_sessions"
 
 
+_VRAM_EVAL_SESSIONS: dict[str, dict[str, tuple[int, int]]] = {}
+_VRAM_EVAL_ORDER: list[str] = []
+
+
+def register_eval_vram_handles(session_id: str, handles: dict[str, tuple[int, int]], keep: int = 4) -> None:
+    """Keep recent evaluation MP4 buffers resident in GPU VRAM for zero-disk direct streaming."""
+    from .gpu_store import GpuVideoStore
+
+    _VRAM_EVAL_SESSIONS[session_id] = handles
+    _VRAM_EVAL_ORDER.append(session_id)
+    while len(_VRAM_EVAL_ORDER) > keep:
+        old_sid = _VRAM_EVAL_ORDER.pop(0)
+        old_map = _VRAM_EVAL_SESSIONS.pop(old_sid, None)
+        if old_map:
+            store = GpuVideoStore.instance()
+            released: set[int] = set()
+            for h, _ in old_map.values():
+                if h and h not in released:
+                    released.add(h)
+                    try:
+                        store.release_handle(int(h))
+                    except Exception:
+                        pass
+
+
+def get_eval_session_vram_handle(session_id: str, which: str) -> tuple[int, int] | None:
+    if not re.fullmatch(r"(orig|proc)", which):
+        return None
+    if not re.fullmatch(r"[a-f0-9]{12,32}", session_id):
+        return None
+    sess = _VRAM_EVAL_SESSIONS.get(session_id)
+    if not sess:
+        return None
+    return sess.get(which)
+
+
 def get_eval_session_video(session_id: str, which: str) -> Path | None:
     if not re.fullmatch(r"(orig|proc|diff|edges|diff_stage_[1-9]\d*)", which):
         return None
@@ -551,14 +587,16 @@ def evaluate_video_with_params(
     t0 = time.perf_counter()
     dur, native_fps, src_w, src_h = _probe_stream_info(video_path)
     win_dur = max(1.5, min(float(clip_duration_sec), 60.0))
-    # Preserve native vertical scanlines (zero vertical scaling!) for short inspection clips (<=10s)
-    # so 1-px interlacing comb teeth are never blended away; for extended clips (>10s, e.g. 30s)
-    # use 720p @ <=30fps for browser preview loops while GPU remastering still runs at full native res!
-    if win_dur > 10.0:
-        eval_w = min(src_w, 1280)
-        eval_h = min(src_h, 720)
-        preview_fps = 30.0 if native_fps > 35.0 else native_fps
+    # Extended clips (>6s, e.g. 30s): stream `orig.mp4` and `proc.mp4` DIRECTLY from GPU VRAM
+    # at full native resolution/FPS (zero CPU libx264 re-encoding!), while computing metrics &
+    # diff/edge overlays on a compact 5fps @ 640x360 sample (~3s total overhead instead of ~200s!).
+    vram_direct_stream = win_dur > 6.0
+    if vram_direct_stream:
+        eval_w = min(src_w, 640)
+        eval_h = min(src_h, 360)
+        preview_fps = 5.0
     else:
+        # Preserve native vertical scanlines (zero vertical scaling!) for short inspection clips (<=6s)
         eval_w = min(src_w, 1920)
         eval_h = min(src_h, 1080)
         preview_fps = native_fps
@@ -572,17 +610,16 @@ def evaluate_video_with_params(
 
     info = store.ingest_file(video_path)
     src_handle = int(info["handle"])
-    # Decode slightly wider original window (+/-0.6s) at preview_fps
-    o_start = max(0.0, s0 - 0.6)
-    o_dur = min(dur - o_start, (s1 - s0) + 1.2)
-    orig_seq = store.extract_video_bgr24(src_handle, o_start, o_dur, preview_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
-    if orig_seq is None or len(orig_seq) == 0:
-        raise RuntimeError(f"Failed to decode original video sequence at {s0:.2f}s")
 
     test_fps = 0.0
     plugin_telemetry: list[dict[str, Any]] = []
     total_pixels_modified = 0
     resolved_chain: list[dict[str, Any]] = []
+    vram_orig_handle: int | None = None
+    vram_orig_bytes = 0
+    vram_proc_handle: int | None = None
+    vram_proc_bytes = 0
+
     if plugin_chain is not None:
         effective_chain = list(plugin_chain)
     else:
@@ -592,17 +629,47 @@ def evaluate_video_with_params(
         if enable_deblock:
             effective_chain.append({"id": "deblock", "version": "latest", "params": {}})
 
+    if vram_direct_stream:
+        # Fast GPU VRAM passthrough clip for `orig.mp4` (exact same GOP/timestamps as `proc.mp4`, ~250+ fps!)
+        rem_orig = store.remaster_chain_in_vram(
+            video_path,
+            keep_segments=[(s0, s1)],
+            plugin_chain=[],
+            target_bitrate_kbps=int(bitrate_kbps),
+            compute_gpu=int(gpu_id),
+        )
+        vram_orig_handle = int(rem_orig["output_handle"])
+        vram_orig_bytes = int(rem_orig.get("output_bytes", 0))
+        orig_seq = store.extract_video_bgr24(vram_orig_handle, 0.0, s1 - s0, preview_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
+        if orig_seq is None or len(orig_seq) == 0:
+            store.release_handle(vram_orig_handle)
+            raise RuntimeError(f"Failed to sample original sequence at {s0:.2f}s")
+    else:
+        # Decode slightly wider original window (+/-0.6s) at preview_fps
+        o_start = max(0.0, s0 - 0.6)
+        o_dur = min(dur - o_start, (s1 - s0) + 1.2)
+        orig_seq = store.extract_video_bgr24(src_handle, o_start, o_dur, preview_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
+        if orig_seq is None or len(orig_seq) == 0:
+            raise RuntimeError(f"Failed to decode original video sequence at {s0:.2f}s")
+
     if passthrough or not effective_chain:
-        # Trim the +/-0.6s margin so passthrough loop matches requested window
-        pad_n = int(round((s0 - o_start) * preview_fps))
-        end_n = min(len(orig_seq), pad_n + int(round((s1 - s0) * preview_fps)))
-        aligned_o = [orig_seq[i] for i in range(pad_n, max(pad_n + 1, end_n))]
-        aligned_p = [f.copy() for f in aligned_o]
+        if vram_direct_stream and vram_orig_handle is not None:
+            vram_proc_handle = vram_orig_handle
+            vram_proc_bytes = vram_orig_bytes
+            aligned_o = [f for f in orig_seq]
+            aligned_p = [f.copy() for f in aligned_o]
+        else:
+            pad_n = int(round((s0 - o_start) * preview_fps))
+            end_n = min(len(orig_seq), pad_n + int(round((s1 - s0) * preview_fps)))
+            aligned_o = [orig_seq[i] for i in range(pad_n, max(pad_n + 1, end_n))]
+            aligned_p = [f.copy() for f in aligned_o]
         frame_offset = 0
         mode_name = "passthrough"
     else:
         val = store.validate_plugin_chain(effective_chain)
         if not val.get("valid", False):
+            if vram_orig_handle is not None:
+                store.release_handle(vram_orig_handle)
             errs = "; ".join(val.get("errors") or ["Incompatible processor plugin chain"])
             raise ValueError(f"Plugin chain validation failed: {errs}")
         resolved_chain = val.get("resolved_chain") or effective_chain
@@ -620,7 +687,11 @@ def evaluate_video_with_params(
         try:
             proc_seq = store.extract_video_bgr24(out_handle, 0.0, s1 - s0, preview_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
         finally:
-            store.release_handle(out_handle)
+            if not vram_direct_stream:
+                store.release_handle(out_handle)
+        if vram_direct_stream:
+            vram_proc_handle = out_handle
+            vram_proc_bytes = int(rem.get("output_bytes", 0))
         if proc_seq is None or len(proc_seq) == 0:
             raise RuntimeError("Failed to decode processed frame sequence from VRAM output handle")
         aligned_o, aligned_p, frame_offset = _align_frame_sequences(orig_seq, proc_seq)
@@ -629,8 +700,8 @@ def evaluate_video_with_params(
         chain_desc = " -> ".join(f"{c['id']}@{c.get('version','latest')}" for c in resolved_chain)
         mode_name = f"plugins({chain_desc}, br={bitrate_kbps}k)"
 
-    # Honor the full requested clip window (up to 60s at preview_fps)
-    max_loop_frames = max(90, min(1800, int(round(win_dur * preview_fps)) + 4))
+    # Honor the full requested clip window
+    max_loop_frames = max(90, min(360, int(round(win_dur * preview_fps)) + 4))
     n_frames = min(len(aligned_o), len(aligned_p), max_loop_frames)
     aligned_o = aligned_o[:n_frames]
     aligned_p = aligned_p[:n_frames]
@@ -703,21 +774,35 @@ def evaluate_video_with_params(
 
     color_tone = _compute_color_tone_stats(aligned_o[mid_i], aligned_p[mid_i])
 
-    # Encode 4 frame-exact synchronized MP4 loops in parallel for fast browser playback
+    # Stream orig.mp4 & proc.mp4 directly from GPU VRAM for extended clips (zero CPU re-encode!),
+    # and encode compact diff.mp4 & edges.mp4 in parallel
     _cleanup_old_eval_sessions(keep=8)
     session_id = uuid.uuid4().hex[:16]
     sess_dir = _EVAL_SESSIONS_DIR / session_id
     sess_dir.mkdir(parents=True, exist_ok=True)
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=4) as enc_ex:
-        futs = [
-            enc_ex.submit(_encode_bgr_loop_mp4, aligned_o, preview_fps, sess_dir / "orig.mp4"),
-            enc_ex.submit(_encode_bgr_loop_mp4, aligned_p, preview_fps, sess_dir / "proc.mp4"),
-            enc_ex.submit(_encode_bgr_loop_mp4, diff_frames, preview_fps, sess_dir / "diff.mp4"),
-            enc_ex.submit(_encode_bgr_loop_mp4, edge_frames, preview_fps, sess_dir / "edges.mp4"),
-        ]
-        for fut in futs:
-            fut.result()
+    if vram_direct_stream and vram_orig_handle is not None and vram_proc_handle is not None:
+        register_eval_vram_handles(session_id, {
+            "orig": (vram_orig_handle, vram_orig_bytes),
+            "proc": (vram_proc_handle, vram_proc_bytes),
+        })
+        with ThreadPoolExecutor(max_workers=2) as enc_ex:
+            futs = [
+                enc_ex.submit(_encode_bgr_loop_mp4, diff_frames, preview_fps, sess_dir / "diff.mp4"),
+                enc_ex.submit(_encode_bgr_loop_mp4, edge_frames, preview_fps, sess_dir / "edges.mp4"),
+            ]
+            for fut in futs:
+                fut.result()
+    else:
+        with ThreadPoolExecutor(max_workers=4) as enc_ex:
+            futs = [
+                enc_ex.submit(_encode_bgr_loop_mp4, aligned_o, preview_fps, sess_dir / "orig.mp4"),
+                enc_ex.submit(_encode_bgr_loop_mp4, aligned_p, preview_fps, sess_dir / "proc.mp4"),
+                enc_ex.submit(_encode_bgr_loop_mp4, diff_frames, preview_fps, sess_dir / "diff.mp4"),
+                enc_ex.submit(_encode_bgr_loop_mp4, edge_frames, preview_fps, sess_dir / "edges.mp4"),
+            ]
+            for fut in futs:
+                fut.result()
 
     # Per-phase heatmaps: End-of-Chain cumulative + isolated delta for every phase in the plugin chain
     stage_heatmaps: list[dict[str, Any]] = [
@@ -807,8 +892,8 @@ def evaluate_video_with_params(
         "video_path": video_path,
         "sample_sec": round(s0 + mid_offset, 3),
         "clip_window": [round(s0, 3), round(s1, 3)],
-        "loop_fps": round(preview_fps, 3),
-        "loop_frames": n_frames,
+        "loop_fps": round(native_fps if vram_direct_stream else preview_fps, 3),
+        "loop_frames": int(round(win_dur * native_fps)) if vram_direct_stream else n_frames,
         "aligned_frame_offset": frame_offset,
         "video_urls": {
             "orig": f"/api/lab/eval-session/{session_id}/orig.mp4",

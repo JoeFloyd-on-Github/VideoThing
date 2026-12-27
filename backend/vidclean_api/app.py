@@ -2435,9 +2435,53 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.get("/api/lab/eval-session/{session_id}/{which}.mp4")
-def lab_get_eval_video(session_id: str, which: str):
-    """Stream a frame-exact synchronized evaluation loop video (orig.mp4, proc.mp4, or diff.mp4)."""
-    from vidclean_ai.testbench_miner import get_eval_session_video
+def lab_get_eval_video(session_id: str, which: str, request: Request):
+    """Stream a frame-exact synchronized evaluation loop video directly from GPU VRAM (zero disk!) or session cache."""
+    from vidclean_ai.testbench_miner import get_eval_session_video, get_eval_session_vram_handle
+
+    vram_hit = get_eval_session_vram_handle(session_id, which)
+    if vram_hit is not None:
+        handle, total_bytes = vram_hit
+        store = GpuVideoStore.instance()
+        if total_bytes > 0 and store.available:
+            range_hdr = request.headers.get("range") or request.headers.get("Range")
+            start = 0
+            end = total_bytes - 1
+            status_code = 200
+            if range_hdr and range_hdr.startswith("bytes="):
+                try:
+                    spec = range_hdr[6:].split(",")[0].strip()
+                    s_str, e_str = spec.split("-", 1)
+                    if s_str:
+                        start = int(s_str)
+                    if e_str:
+                        end = min(total_bytes - 1, int(e_str))
+                    status_code = 206
+                except Exception:
+                    start, end, status_code = 0, total_bytes - 1, 200
+            length = max(0, end - start + 1)
+
+            def _vram_iter():
+                pos = start
+                rem = length
+                chunk_sz = 1024 * 1024
+                while rem > 0:
+                    take = min(chunk_sz, rem)
+                    data = store.read_buffer_at(handle, pos, take)
+                    if not data:
+                        break
+                    yield data
+                    pos += len(data)
+                    rem -= len(data)
+
+            headers = {
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(length),
+                "Cache-Control": "no-store",
+            }
+            if status_code == 206:
+                headers["Content-Range"] = f"bytes {start}-{end}/{total_bytes}"
+            return StreamingResponse(_vram_iter(), status_code=status_code, media_type="video/mp4", headers=headers)
 
     p = get_eval_session_video(session_id, which)
     if not p:
