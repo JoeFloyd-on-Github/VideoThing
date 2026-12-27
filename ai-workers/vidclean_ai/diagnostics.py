@@ -644,7 +644,7 @@ def prepare_bug_hints_for_video(
             if isinstance(bb, list) and len(bb) == 4:
                 approved_boxes.append((int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])))
 
-    cache_key_src = f"v6|{video_path}|{size_bytes}|{approved_boxes}"
+    cache_key_src = f"v7|{video_path}|{size_bytes}|{approved_boxes}"
     cache_key = hashlib.sha256(cache_key_src.encode("utf-8")).hexdigest()[:20]
     cache_dir = Path("/tmp/vidclean_bug_priors") / cache_key
     hints_json_path = cache_dir / "hints.json"
@@ -835,28 +835,39 @@ def prepare_bug_hints_for_video(
             if len(on_frames_k) < (5 if pass_k == 0 else 2):
                 break
 
-            clean_f = (sub_mask == 0).astype(np.float32)
-            w_blur = cv2.GaussianBlur(clean_f, (25, 25), 6.0) + 1e-5
+            # Fit exact per-pixel ON-frame linear alpha transmission s_y(x,y) = 1 - alpha(x,y)
+            # and additive luma term C_y(x,y) = alpha*L_y using Telea clean-surround anchors!
             i_list, b_list = [], []
             for fi in on_frames_k:
                 sg = grays[fi][ty0:ty1, tx0:tx1]
-                b_hat = cv2.GaussianBlur(sg * clean_f, (25, 25), 6.0) / w_blur
+                b_hat = cv2.inpaint(np.clip(sg, 0, 255).astype(np.uint8), sub_mask, 3, cv2.INPAINT_TELEA).astype(np.float32)
                 i_list.append(sg)
                 b_list.append(b_hat)
             I_st = np.stack(i_list, axis=0)
             B_st = np.stack(b_list, axis=0)
             Ic = I_st - I_st.mean(axis=0, keepdims=True)
             Bc = B_st - B_st.mean(axis=0, keepdims=True)
-            s_map = np.clip(np.sum(Ic * Bc, axis=0) / (np.sum(Bc * Bc, axis=0) + 12.0), 0.0, 1.0)
-            est_alpha = float(np.clip(np.percentile((1.0 - s_map)[sub_mask > 0], 75), 0.25, 0.98))
+            s_map = np.clip(np.sum(Ic * Bc, axis=0) / (np.sum(Bc * Bc, axis=0) + 1.0), 0.12, 1.0).astype(np.float32)
+            s_map = np.where(sub_mask > 0, s_map, 1.0).astype(np.float32)
+            cy_map = np.where(sub_mask > 0, I_st.mean(axis=0) - s_map * B_st.mean(axis=0), 0.0).astype(np.float32)
+
+            alpha_vals = (1.0 - s_map)[sub_mask > 0]
+            est_alpha = float(np.clip(np.percentile(alpha_vals, 85), 0.20, 0.98))
+            p95_alpha = float(np.percentile(alpha_vals, 95))
+            # Semi-transparent BUGs (like Hallmark, p95_alpha ~ 0.51) use exact inverse-alpha de-blending!
+            deblendable = 1 if (p95_alpha <= 0.68 and est_alpha >= 0.22) else 0
 
             tag = f"{idx_r}_{pass_k}"
             m_path = cache_dir / f"mask_{tag}.bin"
             gx_path = cache_dir / f"gx_{tag}.bin"
             gy_path = cache_dir / f"gy_{tag}.bin"
+            s_path = cache_dir / f"s_{tag}.bin"
+            cy_path = cache_dir / f"cy_{tag}.bin"
             m_path.write_bytes(sub_mask.tobytes())
             gx_path.write_bytes(sub_gx.tobytes())
             gy_path.write_bytes(sub_gy.tobytes())
+            s_path.write_bytes(np.ascontiguousarray(s_map, dtype=np.float32).tobytes())
+            cy_path.write_bytes(np.ascontiguousarray(cy_map, dtype=np.float32).tobytes())
 
             hints_out.append({
                 "x": int(rx + tx0),
@@ -864,9 +875,12 @@ def prepare_bug_hints_for_video(
                 "w": int(tw),
                 "h": int(th),
                 "alpha": round(est_alpha, 3),
+                "deblendable": deblendable,
                 "mask_path": str(m_path),
                 "gx_path": str(gx_path),
                 "gy_path": str(gy_path),
+                "s_path": str(s_path),
+                "cy_path": str(cy_path),
             })
             rem_indices = off_frames_k
 

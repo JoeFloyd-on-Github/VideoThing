@@ -94,6 +94,7 @@ if(VIDCLEAN_ENABLE_CUDA)
     add_vidclean_cuda_plugin(vc_nonlinear_color_expand_v1 plugins/nonlinear_color_expand_v1.cu)
     add_vidclean_cuda_plugin(vc_local_spatiotemporal_tone_v1 plugins/local_spatiotemporal_tone_v1.cu)
     add_vidclean_cuda_plugin(vc_bug_removal_v1 plugins/bug_removal_v1.cu)
+    add_vidclean_cuda_plugin(vc_bug_removal_v2 plugins/bug_removal_v2.cu)
 endif()
 
 add_executable(vidclean-core ${CORE_SOURCES})
