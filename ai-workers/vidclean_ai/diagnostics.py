@@ -644,7 +644,7 @@ def prepare_bug_hints_for_video(
             if isinstance(bb, list) and len(bb) == 4:
                 approved_boxes.append((int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])))
 
-    cache_key_src = f"v1|{video_path}|{size_bytes}|{approved_boxes}"
+    cache_key_src = f"v2|{video_path}|{size_bytes}|{approved_boxes}"
     cache_key = hashlib.sha256(cache_key_src.encode("utf-8")).hexdigest()[:20]
     cache_dir = Path("/tmp/vidclean_bug_priors") / cache_key
     hints_json_path = cache_dir / "hints.json"
@@ -733,9 +733,9 @@ def prepare_bug_hints_for_video(
     n_fr = len(frames)
 
     for idx_r, (rx, ry, rw, rh) in enumerate(cand_rois):
-        gx_s = np.zeros((rh, rw), np.float32)
-        gy_s = np.zeros((rh, rw), np.float32)
-        mag_s = np.zeros((rh, rw), np.float32)
+        gx_stack: list[np.ndarray] = []
+        gy_stack: list[np.ndarray] = []
+        mag_stack: list[np.ndarray] = []
         grays: list[np.ndarray] = []
 
         for fr in frames:
@@ -743,18 +743,28 @@ def prepare_bug_hints_for_video(
             grays.append(roi_g)
             gx = cv2.Sobel(roi_g, cv2.CV_32F, 1, 0, ksize=3)
             gy = cv2.Sobel(roi_g, cv2.CV_32F, 0, 1, ksize=3)
-            gx_s += gx
-            gy_s += gy
-            mag_s += np.sqrt(gx * gx + gy * gy)
+            gx_stack.append(gx)
+            gy_stack.append(gy)
+            mag_stack.append(np.sqrt(gx * gx + gy * gy))
 
-        mgx = gx_s / n_fr
-        mgy = gy_s / n_fr
-        mmag = mag_s / n_fr
+        gx_arr = np.stack(gx_stack, axis=0)   # (N, rh, rw)
+        gy_arr = np.stack(gy_stack, axis=0)   # (N, rh, rw)
+        mag_arr = np.stack(mag_stack, axis=0) # (N, rh, rw)
+
+        # Use PER-PIXEL TEMPORAL MEDIAN so transient promos (e.g. "6 Days Until..." on 15% of frames)
+        # completely vanish (median = 0!) while persistent BUGs (>50% of frames) stay razor-sharp!
+        mgx = np.median(gx_arr, axis=0).astype(np.float32)
+        mgy = np.median(gy_arr, axis=0).astype(np.float32)
+        mmag = np.median(mag_arr, axis=0).astype(np.float32)
         smag = np.sqrt(mgx * mgx + mgy * mgy)
         cons = smag / (mmag + 6.0)
         persist = smag * cons
 
-        edge_bin = ((persist >= 18.0) & (cons >= 0.45)).astype(np.uint8)
+        # Also require >= 55% of frames to agree in gradient polarity with (mgx, mgy)
+        dot_all = gx_arr * mgx[None, :, :] + gy_arr * mgy[None, :, :]
+        agree_frac = np.mean(dot_all > (smag[None, :, :] * 6.0), axis=0)
+
+        edge_bin = ((persist >= 22.0) & (cons >= 0.52) & (agree_frac >= 0.55)).astype(np.uint8)
         # Mask out 6px outer frame borders (overscan/letterbox seams)
         if ry == 0:
             edge_bin[:6, :] = 0
@@ -774,7 +784,7 @@ def prepare_bug_hints_for_video(
         n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(stroke, connectivity=8)
         clean_mask = np.zeros_like(stroke)
         for l in range(1, n_lbl):
-            if stats[l, cv2.CC_STAT_AREA] >= 24:
+            if stats[l, cv2.CC_STAT_AREA] >= 55:
                 clean_mask[lbls == l] = 255
 
         ys, xs = np.where(clean_mask > 0)

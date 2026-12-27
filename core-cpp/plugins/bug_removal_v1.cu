@@ -376,9 +376,12 @@ __global__ void morph_roi_kernel(
     dst[y * w + x] = res;
 }
 
-// Kernel 4: Combine verified hint mask + online discovered mask into soft feathered active_mask
+// Kernel 4: Combine locally-verified hint mask + online discovered mask into soft feathered active_mask
 __global__ void compose_active_mask_kernel(
+    const uint8_t* __restrict__ cur_y, int cur_stride,
     const uint8_t* __restrict__ hint_mask,
+    const float* __restrict__ hint_gx,
+    const float* __restrict__ hint_gy,
     const uint8_t* __restrict__ disc_mask,
     float* __restrict__ active_mask,
     int x0, int y0, int x1, int y1,
@@ -389,6 +392,35 @@ __global__ void compose_active_mask_kernel(
     int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= x1 || y >= y1 || x >= w || y >= h) return;
 
+    // Local 15x15 signed-gradient presence check: guarantees sub-parts of a hint mask
+    // (e.g. a transient banner above/beside the main BUG) are NEVER touched when absent!
+    float local_gate = hint_gate;
+    if (hint_gate > 0.02f && hint_mask[y * w + x] > 16) {
+        float dot = 0.0f, cur_sq = 0.0f, ref_sq = 0.0f;
+        for (int dy = -8; dy <= 8; dy += 2) {
+            int ny = min(h - 2, max(1, y + dy));
+            for (int dx = -8; dx <= 8; dx += 2) {
+                int nx = min(w - 2, max(1, x + dx));
+                int nidx = ny * w + nx;
+                if (hint_mask[nidx] < 32) continue;
+                float rgx = hint_gx[nidx];
+                float rgy = hint_gy[nidx];
+                float r2 = rgx * rgx + rgy * rgy;
+                if (r2 < 20.0f) continue;
+                float cgx = 0.0f, cgy = 0.0f;
+                sobel3x3(cur_y, cur_stride, w, h, nx, ny, cgx, cgy);
+                dot    += cgx * rgx + cgy * rgy;
+                cur_sq += cgx * cgx + cgy * cgy;
+                ref_sq += r2;
+            }
+        }
+        if (ref_sq > 80.0f) {
+            float lcorr = dot / sqrtf(fmaxf(1e-4f, cur_sq * ref_sq));
+            float t = clampf((lcorr - 0.12f) / 0.18f, 0.0f, 1.0f);
+            local_gate *= (t * t * (3.0f - 2.0f * t));
+        }
+    }
+
     // 3x3 soft feathering for seamless edges
     float sum = 0.0f;
     float wsum = 0.0f;
@@ -398,7 +430,7 @@ __global__ void compose_active_mask_kernel(
         for (int dx = -1; dx <= 1; ++dx) {
             int nx = min(w - 1, max(0, x + dx));
             int nidx = ny * w + nx;
-            float hm = ((float)hint_mask[nidx] * (1.0f / 255.0f)) * hint_gate;
+            float hm = ((float)hint_mask[nidx] * (1.0f / 255.0f)) * local_gate;
             float dm = (disc_mask[nidx] > 0) ? 1.0f : 0.0f;
             float m = fmaxf(hm, dm);
             float wt = (dx == 0 && dy == 0) ? 4.0f : ((dx == 0 || dy == 0) ? 2.0f : 1.0f);
@@ -1325,9 +1357,10 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
             cudaMemsetAsync(st->d_bin_b, 0, (size_t)w * (size_t)h * sizeof(uint8_t), stream);
         }
 
-        // 3b. Compose final per-frame soft stroke mask
+        // 3b. Compose final per-frame soft stroke mask (with local 15x15 signed-gradient presence verification!)
         compose_active_mask_kernel<<<rgrid, blk, 0, stream>>>(
-            st->d_hint_mask, st->d_bin_b, st->d_active_mask,
+            cur.d_y, cur.y_stride,
+            st->d_hint_mask, st->d_hint_gx, st->d_hint_gy, st->d_bin_b, st->d_active_mask,
             r.x0, r.y0, r.x1, r.y1, w, h, r.gate
         );
 
