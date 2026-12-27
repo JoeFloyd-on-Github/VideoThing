@@ -644,7 +644,7 @@ def prepare_bug_hints_for_video(
             if isinstance(bb, list) and len(bb) == 4:
                 approved_boxes.append((int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])))
 
-    cache_key_src = f"v4|{video_path}|{size_bytes}|{approved_boxes}"
+    cache_key_src = f"v6|{video_path}|{size_bytes}|{approved_boxes}"
     cache_key = hashlib.sha256(cache_key_src.encode("utf-8")).hexdigest()[:20]
     cache_dir = Path("/tmp/vidclean_bug_priors") / cache_key
     hints_json_path = cache_dir / "hints.json"
@@ -673,7 +673,7 @@ def prepare_bug_hints_for_video(
     from concurrent.futures import ThreadPoolExecutor
 
     margin = min(30.0, duration_sec * 0.04)
-    sample_ts = [float(t) for t in np.linspace(margin, max(margin + 1.0, duration_sec - margin), 36)]
+    sample_ts = [float(t) for t in np.linspace(margin, max(margin + 1.0, duration_sec - margin), 64)]
 
     def _grab_native(ts: float) -> np.ndarray | None:
         try:
@@ -708,8 +708,8 @@ def prepare_bug_hints_for_video(
         if x1 - x0 >= 24 and y1 - y0 >= 16:
             cand_rois.append((x0, y0, x1 - x0, y1 - y0))
 
-    cw = max(120, int(src_w * 0.25))
-    ch = max(80, int(src_h * 0.23))
+    cw = max(120, int(src_w * 0.30))
+    ch = max(80, int(src_h * 0.24))
     corners = [
         (src_w - cw, src_h - ch, cw, ch),  # BR
         (0,          src_h - ch, cw, ch),  # BL
@@ -751,100 +751,124 @@ def prepare_bug_hints_for_video(
         gy_arr = np.stack(gy_stack, axis=0)   # (N, rh, rw)
         mag_arr = np.stack(mag_stack, axis=0) # (N, rh, rw)
 
-        # Use PER-PIXEL TEMPORAL MEDIAN so transient promos (e.g. "6 Days Until..." on 15% of frames)
-        # completely vanish (median = 0!) while persistent BUGs (>50% of frames) stay razor-sharp!
-        mgx = np.median(gx_arr, axis=0).astype(np.float32)
-        mgy = np.median(gy_arr, axis=0).astype(np.float32)
-        mmag = np.median(mag_arr, axis=0).astype(np.float32)
-        smag = np.sqrt(mgx * mgx + mgy * mgy)
-        cons = smag / (mmag + 6.0)
-        persist = smag * cons
+        # Iterative peeling (up to 2 overlays per corner!):
+        # Pass 0 finds the primary persistent BUG (e.g. "Countdown to Christmas");
+        # Pass 1 inspects the remaining frames where Pass 0 was absent to find any swapped-in
+        # secondary overlay in the same corner (e.g. "6 Days Until When Calls the Heart...")!
+        rem_indices = list(range(n_fr))
+        for pass_k in range(2):
+            if len(rem_indices) < (8 if pass_k == 0 else 4) or len(hints_out) >= 8:
+                break
+            sub_gx_a = gx_arr[rem_indices]
+            sub_gy_a = gy_arr[rem_indices]
+            sub_mag_a = mag_arr[rem_indices]
 
-        # Require >= 45% of frames to agree in gradient polarity with (mgx, mgy)
-        # (still 100% rejects 15%-presence transient promos while catching 100% of curved serifs & holly tips!)
-        dot_all = gx_arr * mgx[None, :, :] + gy_arr * mgy[None, :, :]
-        agree_frac = np.mean(dot_all > (smag[None, :, :] * 5.0), axis=0)
+            mgx = np.median(sub_gx_a, axis=0).astype(np.float32)
+            mgy = np.median(sub_gy_a, axis=0).astype(np.float32)
+            mmag = np.median(sub_mag_a, axis=0).astype(np.float32)
+            smag = np.sqrt(mgx * mgx + mgy * mgy)
+            cons = smag / (mmag + 6.0)
+            persist = smag * cons
 
-        edge_bin = ((persist >= 14.0) & (cons >= 0.44) & (agree_frac >= 0.45)).astype(np.uint8)
-        # Mask out 6px outer frame borders (overscan/letterbox seams)
-        if ry == 0:
-            edge_bin[:6, :] = 0
-        if ry + rh >= src_h:
-            edge_bin[-6:, :] = 0
-        if rx == 0:
-            edge_bin[:, :6] = 0
-        if rx + rw >= src_w:
-            edge_bin[:, -6:] = 0
+            dot_all = sub_gx_a * mgx[None, :, :] + sub_gy_a * mgy[None, :, :]
+            agree_frac = np.mean(dot_all > (smag[None, :, :] * 5.0), axis=0)
 
-        if int(edge_bin.sum()) < 60:
-            continue
+            min_persist = 14.0 if pass_k == 0 else 20.0
+            min_cons = 0.44 if pass_k == 0 else 0.54
+            min_agree = 0.45 if pass_k == 0 else 0.50
+            edge_bin = ((persist >= min_persist) & (cons >= min_cons) & (agree_frac >= min_agree)).astype(np.uint8)
+            if ry == 0:
+                edge_bin[:6, :] = 0
+            if ry + rh >= src_h:
+                edge_bin[-6:, :] = 0
+            if rx == 0:
+                edge_bin[:, :6] = 0
+            if rx + rw >= src_w:
+                edge_bin[:, -6:] = 0
 
-        # Close wide letter interiors (9x9) and dilate 3px (7x7) to cover H.264 ringing & 4:2:0 chroma halo
-        stroke = cv2.morphologyEx(edge_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-        stroke = cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
-        # Fill small enclosed unmasked holes (<140 px) inside letter strokes so no bright logo pixel can ever
-        # remain unmasked and act as a false boundary anchor for the inpainting solver!
-        inv = (stroke == 0).astype(np.uint8)
-        nh, h_lbls, h_stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=4)
-        for hl in range(1, nh):
-            if h_stats[hl, cv2.CC_STAT_AREA] < 140:
-                stroke[h_lbls == hl] = 1
-        n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(stroke, connectivity=8)
-        clean_mask = np.zeros_like(stroke)
-        for l in range(1, n_lbl):
-            if stats[l, cv2.CC_STAT_AREA] >= 55:
-                clean_mask[lbls == l] = 255
+            if int(edge_bin.sum()) < 60:
+                break
 
-        ys, xs = np.where(clean_mask > 0)
-        if len(xs) < 120:
-            continue
+            stroke = cv2.morphologyEx(edge_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+            stroke = cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
+            inv = (stroke == 0).astype(np.uint8)
+            nh, h_lbls, h_stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=4)
+            for hl in range(1, nh):
+                if h_stats[hl, cv2.CC_STAT_AREA] < 140:
+                    stroke[h_lbls == hl] = 1
+            n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(stroke, connectivity=8)
+            clean_mask = np.zeros_like(stroke)
+            for l in range(1, n_lbl):
+                if stats[l, cv2.CC_STAT_AREA] >= 55:
+                    clean_mask[lbls == l] = 255
 
-        # Tighten ROI around actual detected strokes (+12px margin)
-        tx0 = max(0, int(xs.min()) - 12)
-        ty0 = max(0, int(ys.min()) - 12)
-        tx1 = min(rw, int(xs.max()) + 13)
-        ty1 = min(rh, int(ys.max()) + 13)
-        tw, th = tx1 - tx0, ty1 - ty0
+            ys, xs = np.where(clean_mask > 0)
+            if len(xs) < 120 or (pass_k > 0 and len(xs) > int(0.45 * rw * rh)):
+                break
 
-        sub_mask = np.ascontiguousarray(clean_mask[ty0:ty1, tx0:tx1], dtype=np.uint8)
-        sub_gx = np.ascontiguousarray(mgx[ty0:ty1, tx0:tx1], dtype=np.float32)
-        sub_gy = np.ascontiguousarray(mgy[ty0:ty1, tx0:tx1], dtype=np.float32)
+            tx0 = max(0, int(xs.min()) - 12)
+            ty0 = max(0, int(ys.min()) - 12)
+            tx1 = min(rw, int(xs.max()) + 13)
+            ty1 = min(rh, int(ys.max()) + 13)
+            tw, th = tx1 - tx0, ty1 - ty0
 
-        # Estimate average opacity (alpha) inside strokes via local-surround correlation
-        clean_f = (sub_mask == 0).astype(np.float32)
-        w_blur = cv2.GaussianBlur(clean_f, (25, 25), 6.0) + 1e-5
-        i_list, b_list = [], []
-        for g in grays:
-            sg = g[ty0:ty1, tx0:tx1]
-            b_hat = cv2.GaussianBlur(sg * clean_f, (25, 25), 6.0) / w_blur
-            i_list.append(sg)
-            b_list.append(b_hat)
-        I_st = np.stack(i_list, axis=0)
-        B_st = np.stack(b_list, axis=0)
-        Ic = I_st - I_st.mean(axis=0, keepdims=True)
-        Bc = B_st - B_st.mean(axis=0, keepdims=True)
-        s_map = np.clip(np.sum(Ic * Bc, axis=0) / (np.sum(Bc * Bc, axis=0) + 12.0), 0.0, 1.0)
-        est_alpha = float(np.clip(np.percentile((1.0 - s_map)[sub_mask > 0], 75), 0.25, 0.98))
+            sub_mask = np.ascontiguousarray(clean_mask[ty0:ty1, tx0:tx1], dtype=np.uint8)
+            sub_gx = np.ascontiguousarray(mgx[ty0:ty1, tx0:tx1], dtype=np.float32)
+            sub_gy = np.ascontiguousarray(mgy[ty0:ty1, tx0:tx1], dtype=np.float32)
 
-        m_path = cache_dir / f"mask_{idx_r}.bin"
-        gx_path = cache_dir / f"gx_{idx_r}.bin"
-        gy_path = cache_dir / f"gy_{idx_r}.bin"
-        m_path.write_bytes(sub_mask.tobytes())
-        gx_path.write_bytes(sub_gx.tobytes())
-        gy_path.write_bytes(sub_gy.tobytes())
+            # Classify which remaining frames had THIS overlay ON vs OFF (for Pass 1 peeling!)
+            m_bool = sub_mask > 32
+            ref_sq = float(np.sum((sub_gx[m_bool] ** 2) + (sub_gy[m_bool] ** 2))) + 1e-5
+            on_frames_k: list[int] = []
+            off_frames_k: list[int] = []
+            for fi in rem_indices:
+                fgx = gx_arr[fi, ty0:ty1, tx0:tx1][m_bool]
+                fgy = gy_arr[fi, ty0:ty1, tx0:tx1][m_bool]
+                dot_f = float(np.sum(fgx * sub_gx[m_bool] + fgy * sub_gy[m_bool]))
+                cur_sq = float(np.sum(fgx * fgx + fgy * fgy)) + 1e-5
+                corr_f = dot_f / float(np.sqrt(cur_sq * ref_sq))
+                if corr_f >= 0.28:
+                    on_frames_k.append(fi)
+                else:
+                    off_frames_k.append(fi)
 
-        hints_out.append({
-            "x": int(rx + tx0),
-            "y": int(ry + ty0),
-            "w": int(tw),
-            "h": int(th),
-            "alpha": round(est_alpha, 3),
-            "mask_path": str(m_path),
-            "gx_path": str(gx_path),
-            "gy_path": str(gy_path),
-        })
-        if len(hints_out) >= 8:
-            break
+            if len(on_frames_k) < (5 if pass_k == 0 else 2):
+                break
+
+            clean_f = (sub_mask == 0).astype(np.float32)
+            w_blur = cv2.GaussianBlur(clean_f, (25, 25), 6.0) + 1e-5
+            i_list, b_list = [], []
+            for fi in on_frames_k:
+                sg = grays[fi][ty0:ty1, tx0:tx1]
+                b_hat = cv2.GaussianBlur(sg * clean_f, (25, 25), 6.0) / w_blur
+                i_list.append(sg)
+                b_list.append(b_hat)
+            I_st = np.stack(i_list, axis=0)
+            B_st = np.stack(b_list, axis=0)
+            Ic = I_st - I_st.mean(axis=0, keepdims=True)
+            Bc = B_st - B_st.mean(axis=0, keepdims=True)
+            s_map = np.clip(np.sum(Ic * Bc, axis=0) / (np.sum(Bc * Bc, axis=0) + 12.0), 0.0, 1.0)
+            est_alpha = float(np.clip(np.percentile((1.0 - s_map)[sub_mask > 0], 75), 0.25, 0.98))
+
+            tag = f"{idx_r}_{pass_k}"
+            m_path = cache_dir / f"mask_{tag}.bin"
+            gx_path = cache_dir / f"gx_{tag}.bin"
+            gy_path = cache_dir / f"gy_{tag}.bin"
+            m_path.write_bytes(sub_mask.tobytes())
+            gx_path.write_bytes(sub_gx.tobytes())
+            gy_path.write_bytes(sub_gy.tobytes())
+
+            hints_out.append({
+                "x": int(rx + tx0),
+                "y": int(ry + ty0),
+                "w": int(tw),
+                "h": int(th),
+                "alpha": round(est_alpha, 3),
+                "mask_path": str(m_path),
+                "gx_path": str(gx_path),
+                "gy_path": str(gy_path),
+            })
+            rem_indices = off_frames_k
 
     try:
         hints_json_path.write_text(json.dumps(hints_out, indent=2))

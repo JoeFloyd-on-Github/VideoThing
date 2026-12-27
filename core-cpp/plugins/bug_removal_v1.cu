@@ -27,6 +27,10 @@ struct BugHint {
     std::string gy_path;
     bool mask_loaded = false;
     bool has_grad_prior = false;
+    // Per-hint independent GPU VRAM buffers (w*h) so overlapping corner BUGs/promos NEVER collide!
+    uint8_t* d_mask = nullptr;
+    float*   d_gx   = nullptr;
+    float*   d_gy   = nullptr;
 };
 
 struct ActiveRoi {
@@ -36,6 +40,7 @@ struct ActiveRoi {
     int y1 = 0;
     float est_alpha = 0.65f;
     float gate = 1.0f;
+    int hint_idx = -1; // index into st->hints (-1 for unhinted auto_discover corner)
 };
 
 struct BugRemovalState {
@@ -340,25 +345,29 @@ __global__ void update_ema_and_discover_kernel(
     out_bin[idx] = disc;
 }
 
-// Kernel 2: Measure per-frame signed-gradient correlation inside a hinted BUG ROI
+// Kernel 2: Measure per-frame signed-gradient correlation inside a hinted BUG ROI (using per-hint local w*h buffers!)
 __global__ void hint_presence_corr_kernel(
     const uint8_t* __restrict__ cur_y, int cur_stride,
     const uint8_t* __restrict__ hint_mask,
     const float* __restrict__ hint_gx,
     const float* __restrict__ hint_gy,
-    int x0, int y0, int x1, int y1,
+    int hx, int hy, int hw, int hh,
     int w, int h,
     float* __restrict__ acc // [0]=dot, [1]=cur_sq, [2]=ref_sq, [3]=cnt
 ) {
-    int x = x0 + blockIdx.x * blockDim.x + threadIdx.x;
-    int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= x1 || y >= y1 || x < 1 || y < 1 || x >= w - 1 || y >= h - 1) return;
+    int rx = blockIdx.x * blockDim.x + threadIdx.x;
+    int ry = blockIdx.y * blockDim.y + threadIdx.y;
+    if (rx >= hw || ry >= hh) return;
 
-    int idx = y * w + x;
-    if (hint_mask[idx] < 40) return;
+    int x = hx + rx;
+    int y = hy + ry;
+    if (x < 1 || y < 1 || x >= w - 1 || y >= h - 1) return;
 
-    float rgx = hint_gx[idx];
-    float rgy = hint_gy[idx];
+    int ridx = ry * hw + rx;
+    if (hint_mask[ridx] < 40) return;
+
+    float rgx = hint_gx[ridx];
+    float rgy = hint_gy[ridx];
     float rsq = rgx * rgx + rgy * rgy;
     if (rsq < 25.0f) return;
 
@@ -369,6 +378,37 @@ __global__ void hint_presence_corr_kernel(
     atomicAdd(&acc[1], cgx * cgx + cgy * cgy);
     atomicAdd(&acc[2], rsq);
     atomicAdd(&acc[3], 1.0f);
+}
+
+// Kernel 2b: Stamp a verified per-hint mask/grad into the active W*H scratch planes (zero overlap collision!)
+__global__ void stamp_hint_into_scratch_kernel(
+    const uint8_t* __restrict__ h_mask,
+    const float* __restrict__ h_gx,
+    const float* __restrict__ h_gy,
+    int hx, int hy, int hw, int hh,
+    uint8_t* __restrict__ dst_mask,
+    float* __restrict__ dst_gx,
+    float* __restrict__ dst_gy,
+    int x0, int y0, int x1, int y1,
+    int w, int h
+) {
+    int x = x0 + blockIdx.x * blockDim.x + threadIdx.x;
+    int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= x1 || y >= y1 || x >= w || y >= h) return;
+
+    int idx = y * w + x;
+    int rx = x - hx;
+    int ry = y - hy;
+    if (h_mask && rx >= 0 && rx < hw && ry >= 0 && ry < hh) {
+        int ridx = ry * hw + rx;
+        dst_mask[idx] = h_mask[ridx];
+        dst_gx[idx]   = h_gx ? h_gx[ridx] : 0.0f;
+        dst_gy[idx]   = h_gy ? h_gy[ridx] : 0.0f;
+    } else {
+        dst_mask[idx] = 0;
+        dst_gx[idx]   = 0.0f;
+        dst_gy[idx]   = 0.0f;
+    }
 }
 
 // Kernel 3: Fast binary dilation/erosion inside ROI (radius r)
@@ -1176,6 +1216,11 @@ void free_state_buffers(BugRemovalState* st) {
     cf(st->d_temp_w); cf(st->d_temp_w_uv);
     cf(st->d_mv_x); cf(st->d_mv_y); cf(st->d_mv_sad); cf(st->d_mv_dc);
     cf(st->d_corr_acc); cf(st->d_mod_count);
+    for (auto& hint : st->hints) {
+        cf(hint.d_mask); cf(hint.d_gx); cf(hint.d_gy);
+        hint.mask_loaded = false;
+        hint.has_grad_prior = false;
+    }
     st->width = 0;
     st->height = 0;
 }
@@ -1244,14 +1289,9 @@ bool ensure_state_buffers(BugRemovalState* st, int w, int h) {
     st->distinct_scenes_seen = 0;
     st->last_scene_frame = -1000;
 
-    // Upload any raw hint stroke masks & gradient priors from disk once into VRAM
-    std::vector<uint8_t> h_mask(np, 0);
-    std::vector<float>   h_gx(np, 0.0f);
-    std::vector<float>   h_gy(np, 0.0f);
-    bool any_loaded = false;
-
+    // Upload each hint's independent compact (w*h) mask & gradient prior into its own VRAM buffer
     for (auto& hint : st->hints) {
-        if (hint.mask_path.empty()) continue;
+        if (hint.mask_path.empty() || hint.w <= 0 || hint.h <= 0) continue;
         std::ifstream fm(hint.mask_path, std::ios::binary);
         if (!fm) continue;
         size_t expected = (size_t)hint.w * (size_t)hint.h;
@@ -1259,20 +1299,9 @@ bool ensure_state_buffers(BugRemovalState* st, int w, int h) {
         fm.read(reinterpret_cast<char*>(roi_m.data()), (std::streamsize)expected);
         if ((size_t)fm.gcount() != expected) continue;
 
-        for (int ry = 0; ry < hint.h; ++ry) {
-            int gy = hint.y + ry;
-            if (gy < 0 || gy >= h) continue;
-            for (int rx = 0; rx < hint.w; ++rx) {
-                int gx = hint.x + rx;
-                if (gx < 0 || gx >= w) continue;
-                uint8_t v = roi_m[(size_t)ry * hint.w + rx];
-                if (v > h_mask[(size_t)gy * w + gx]) {
-                    h_mask[(size_t)gy * w + gx] = v;
-                }
-            }
-        }
+        if (cudaMalloc(&hint.d_mask, expected * sizeof(uint8_t)) != cudaSuccess) continue;
+        cudaMemcpy(hint.d_mask, roi_m.data(), expected * sizeof(uint8_t), cudaMemcpyHostToDevice);
         hint.mask_loaded = true;
-        any_loaded = true;
 
         if (!hint.gx_path.empty() && !hint.gy_path.empty()) {
             std::ifstream fgx(hint.gx_path, std::ios::binary);
@@ -1283,26 +1312,15 @@ bool ensure_state_buffers(BugRemovalState* st, int w, int h) {
                 fgy.read(reinterpret_cast<char*>(roi_gy.data()), (std::streamsize)(expected * sizeof(float)));
                 if ((size_t)fgx.gcount() == expected * sizeof(float) &&
                     (size_t)fgy.gcount() == expected * sizeof(float)) {
-                    for (int ry = 0; ry < hint.h; ++ry) {
-                        int gy = hint.y + ry;
-                        if (gy < 0 || gy >= h) continue;
-                        for (int rx = 0; rx < hint.w; ++rx) {
-                            int gx = hint.x + rx;
-                            if (gx < 0 || gx >= w) continue;
-                            h_gx[(size_t)gy * w + gx] = roi_gx[(size_t)ry * hint.w + rx];
-                            h_gy[(size_t)gy * w + gx] = roi_gy[(size_t)ry * hint.w + rx];
-                        }
+                    if (cudaMalloc(&hint.d_gx, expected * sizeof(float)) == cudaSuccess &&
+                        cudaMalloc(&hint.d_gy, expected * sizeof(float)) == cudaSuccess) {
+                        cudaMemcpy(hint.d_gx, roi_gx.data(), expected * sizeof(float), cudaMemcpyHostToDevice);
+                        cudaMemcpy(hint.d_gy, roi_gy.data(), expected * sizeof(float), cudaMemcpyHostToDevice);
+                        hint.has_grad_prior = true;
                     }
-                    hint.has_grad_prior = true;
                 }
             }
         }
-    }
-
-    if (any_loaded) {
-        cudaMemcpy(st->d_hint_mask, h_mask.data(), np * sizeof(uint8_t), cudaMemcpyHostToDevice);
-        cudaMemcpy(st->d_hint_gx,   h_gx.data(),   np * sizeof(float),   cudaMemcpyHostToDevice);
-        cudaMemcpy(st->d_hint_gy,   h_gy.data(),   np * sizeof(float),   cudaMemcpyHostToDevice);
     }
     return true;
 }
@@ -1452,8 +1470,9 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
     std::vector<ActiveRoi> rois;
     int active_hints = 0;
 
-    for (const auto& hint : st->hints) {
-        if (!hint.mask_loaded) continue;
+    for (int hi = 0; hi < (int)st->hints.size(); ++hi) {
+        const auto& hint = st->hints[hi];
+        if (!hint.mask_loaded || !hint.d_mask) continue;
         ActiveRoi r;
         r.x0 = std::max(0, hint.x - 12);
         r.y0 = std::max(0, hint.y - 12);
@@ -1461,15 +1480,16 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
         r.y1 = std::min(h, hint.y + hint.h + 12);
         r.est_alpha = hint.est_alpha;
         r.gate = 1.0f;
+        r.hint_idx = hi;
 
-        // Per-frame signed-gradient presence verification (ZERO black ghosts when BUG is absent!)
-        if (hint.has_grad_prior) {
+        // Per-frame signed-gradient presence verification using this hint's own independent VRAM template!
+        if (hint.has_grad_prior && hint.d_gx && hint.d_gy) {
             cudaMemsetAsync(st->d_corr_acc, 0, 4 * sizeof(float), stream);
-            dim3 rgrid(((r.x1 - r.x0) + 15) / 16, ((r.y1 - r.y0) + 15) / 16);
-            hint_presence_corr_kernel<<<rgrid, blk, 0, stream>>>(
+            dim3 hgrid((hint.w + 15) / 16, (hint.h + 15) / 16);
+            hint_presence_corr_kernel<<<hgrid, blk, 0, stream>>>(
                 cur.d_y, cur.y_stride,
-                st->d_hint_mask, st->d_hint_gx, st->d_hint_gy,
-                r.x0, r.y0, r.x1, r.y1, w, h,
+                hint.d_mask, hint.d_gx, hint.d_gy,
+                hint.x, hint.y, hint.w, hint.h, w, h,
                 st->d_corr_acc
             );
             float h_acc[4] = {0, 0, 0, 0};
@@ -1477,7 +1497,6 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
             cudaStreamSynchronize(stream);
             float denom = sqrtf(std::max(1e-5f, h_acc[1] * h_acc[2]));
             float corr = (h_acc[3] > 20.0f) ? (h_acc[0] / denom) : 0.0f;
-            // Smooth ramp: off below 0.16, full above 0.34
             float t = std::max(0.0f, std::min(1.0f, (corr - 0.16f) / 0.18f));
             r.gate = t * t * (3.0f - 2.0f * t);
         }
@@ -1539,7 +1558,24 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
 
         dim3 rgrid((rw + 15) / 16, (rh + 15) / 16);
 
-        // 3a. Morphological close + dilate on online discovered strokes inside ROI (only for unhinted discovery passes after >= 15 scenes)
+        // 3a. Stamp this ROI's own independent per-hint mask/grad into scratch (zero overlap collision!)
+        if (r.hint_idx >= 0 && r.hint_idx < (int)st->hints.size()) {
+            const auto& h_ref = st->hints[r.hint_idx];
+            stamp_hint_into_scratch_kernel<<<rgrid, blk, 0, stream>>>(
+                h_ref.d_mask, h_ref.d_gx, h_ref.d_gy,
+                h_ref.x, h_ref.y, h_ref.w, h_ref.h,
+                st->d_hint_mask, st->d_hint_gx, st->d_hint_gy,
+                r.x0, r.y0, r.x1, r.y1, w, h
+            );
+        } else {
+            stamp_hint_into_scratch_kernel<<<rgrid, blk, 0, stream>>>(
+                nullptr, nullptr, nullptr, 0, 0, 0, 0,
+                st->d_hint_mask, st->d_hint_gx, st->d_hint_gy,
+                r.x0, r.y0, r.x1, r.y1, w, h
+            );
+        }
+
+        // 3b. Morphological close + dilate on online discovered strokes inside ROI (only for unhinted discovery passes after >= 15 scenes)
         if (st->auto_discover > 0.05f && st->distinct_scenes_seen >= 15 && r.gate <= 0.02f) {
             morph_roi_kernel<<<rgrid, blk, 0, stream>>>(st->d_bin_a, st->d_bin_b, r.x0, r.y0, r.x1, r.y1, w, h, 3, 1);
             morph_roi_kernel<<<rgrid, blk, 0, stream>>>(st->d_bin_b, st->d_bin_a, r.x0, r.y0, r.x1, r.y1, w, h, 2, 0);
