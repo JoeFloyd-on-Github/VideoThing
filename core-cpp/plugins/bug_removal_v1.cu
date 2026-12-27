@@ -51,6 +51,7 @@ struct BugRemovalState {
     float auto_discover   = 0.0f; // 0.0..1.0 (off by default: VRAM multi-scene hint probe already scans all 4 corners!)
     float temporal_weight = 1.0f; // 0.0..2.0
     float deblend_detail  = 1.0f; // 0.0..1.5
+    float self_check      = 1.0f; // 0.0..1.0 (post-removal heatmap verifier + pre-modified pixel restoration)
 
     std::vector<BugHint> hints;
 
@@ -92,8 +93,8 @@ struct BugRemovalState {
     float*   d_mv_sad      = nullptr;
     float*   d_mv_dc       = nullptr;
 
-    // Presence correlation scratch (dot, norm_cur, norm_ref)
-    float*   d_corr_acc    = nullptr; // 4 floats
+    // Presence correlation scratch (4 floats) + post-removal heatmap self-check stats (8 floats)
+    float*   d_corr_acc    = nullptr; // 8 floats
     unsigned long long* d_mod_count = nullptr;
 };
 
@@ -1033,6 +1034,112 @@ __global__ void fuse_and_write_uv_kernel(
     dst_uv[uy * dst_uv_stride + (ux << 1) + 1] = (uint8_t)clampf(lrintf(ov * (1.0f - blend) + pv * blend), 16.0f, 240.0f);
 }
 
+// Kernel 12a: Prune isolated diffuse speckles from the post-removal diff heatmap (restores stray pixels to Orig!)
+__global__ void prune_diffuse_speckles_kernel(
+    const uint8_t* __restrict__ cur_y, int cur_y_stride,
+    uint8_t* __restrict__ dst_y, int dst_y_stride,
+    const uint8_t* __restrict__ cur_uv, int cur_uv_stride,
+    uint8_t* __restrict__ dst_uv, int dst_uv_stride,
+    int x0, int y0, int x1, int y1,
+    int w, int h
+) {
+    int x = x0 + blockIdx.x * blockDim.x + threadIdx.x;
+    int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= x1 || y >= y1 || x < 1 || y < 1 || x >= w - 1 || y >= h - 1) return;
+
+    int diff = abs((int)dst_y[y * dst_y_stride + x] - (int)cur_y[y * cur_y_stride + x]);
+    if (diff < 4) return;
+
+    int nb_changed = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int d = abs((int)dst_y[(y + dy) * dst_y_stride + (x + dx)] - (int)cur_y[(y + dy) * cur_y_stride + (x + dx)]);
+            if (d >= 4) nb_changed++;
+        }
+    }
+    // Isolated diffuse pixel (not part of a compact logo/banner stroke) -> restore exact original pixel!
+    if (nb_changed < 3) {
+        dst_y[y * dst_y_stride + x] = cur_y[y * cur_y_stride + x];
+        if (cur_uv && dst_uv && ((x & 1) == 0) && ((y & 1) == 0)) {
+            int uy = y >> 1;
+            int ux = x;
+            dst_uv[uy * dst_uv_stride + ux]     = cur_uv[uy * cur_uv_stride + ux];
+            dst_uv[uy * dst_uv_stride + ux + 1] = cur_uv[uy * cur_uv_stride + ux + 1];
+        }
+    }
+}
+
+// Kernel 12b: Self-Check Post-Removal Diff Heatmap (verifies changed pixels look like a compact logo/banner, not diffuse scene)
+__global__ void verify_heatmap_roi_kernel(
+    const uint8_t* __restrict__ cur_y, int cur_stride,
+    const uint8_t* __restrict__ dst_y, int dst_stride,
+    int x0, int y0, int x1, int y1,
+    int w, int h,
+    float* __restrict__ stats // [0]=changed, [1]=pos, [2]=neg, [3]=diffuse, [4]=orig_grad, [5]=out_grad
+) {
+    int x = x0 + blockIdx.x * blockDim.x + threadIdx.x;
+    int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= x1 || y >= y1 || x < 1 || y < 1 || x >= w - 1 || y >= h - 1) return;
+
+    float o = (float)cur_y[y * cur_stride + x];
+    float p = (float)dst_y[y * dst_stride + x];
+    float d = o - p; // >0 means bright overlay removed; <0 means dark overlay removed
+    float ad = fabsf(d);
+    if (ad < 4.0f) return;
+
+    atomicAdd(&stats[0], 1.0f);
+    if (d > 0.0f) atomicAdd(&stats[1], 1.0f);
+    else          atomicAdd(&stats[2], 1.0f);
+
+    // Measure local compactness of the diff heatmap (diffuse scatter vs compact logo strokes)
+    int nb_chg = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            float nd = fabsf((float)cur_y[(y + dy) * cur_stride + (x + dx)] - (float)dst_y[(y + dy) * dst_stride + (x + dx)]);
+            if (nd >= 4.0f) nb_chg++;
+        }
+    }
+    if (nb_chg < 4) {
+        atomicAdd(&stats[3], 1.0f);
+    }
+
+    // Compare local edge energy before vs after removal
+    float ogx = 0.0f, ogy = 0.0f, pgx = 0.0f, pgy = 0.0f;
+    sobel3x3(cur_y, cur_stride, w, h, x, y, ogx, ogy);
+    sobel3x3(dst_y, dst_stride, w, h, x, y, pgx, pgy);
+    atomicAdd(&stats[4], sqrtf(ogx * ogx + ogy * ogy));
+    atomicAdd(&stats[5], sqrtf(pgx * pgx + pgy * pgy));
+}
+
+// Kernel 12c: Restore pre-modified original pixels for an ROI that failed the heatmap self-check + damp EMA feedback
+__global__ void restore_roi_pixels_kernel(
+    const uint8_t* __restrict__ cur_y, int cur_y_stride,
+    uint8_t* __restrict__ dst_y, int dst_y_stride,
+    const uint8_t* __restrict__ cur_uv, int cur_uv_stride,
+    uint8_t* __restrict__ dst_uv, int dst_uv_stride,
+    float* __restrict__ ema_gx,
+    float* __restrict__ ema_gy,
+    int x0, int y0, int x1, int y1,
+    int w, int h
+) {
+    int x = x0 + blockIdx.x * blockDim.x + threadIdx.x;
+    int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= x1 || y >= y1 || x >= w || y >= h) return;
+
+    dst_y[y * dst_y_stride + x] = cur_y[y * cur_y_stride + x];
+    if (cur_uv && dst_uv && ((x & 1) == 0) && ((y & 1) == 0)) {
+        int uy = y >> 1;
+        dst_uv[uy * dst_uv_stride + x]     = cur_uv[uy * cur_uv_stride + x];
+        dst_uv[uy * dst_uv_stride + x + 1] = cur_uv[uy * cur_uv_stride + x + 1];
+    }
+    // Feedback into online BUG detector: damp rejected false-positive gradients so it stops re-proposing this region!
+    int idx = y * w + x;
+    ema_gx[idx] *= 0.5f;
+    ema_gy[idx] *= 0.5f;
+}
+
 // ----------------------------------------------------------------------------
 // Memory Management & Hint Mask Loader
 // ----------------------------------------------------------------------------
@@ -1092,7 +1199,7 @@ bool ensure_state_buffers(BugRemovalState* st, int w, int h) {
     ok &= (cudaMalloc(&st->d_mv_y,        ntiles * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_mv_sad,      ntiles * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_mv_dc,       ntiles * sizeof(float)) == cudaSuccess);
-    ok &= (cudaMalloc(&st->d_corr_acc,    4 * sizeof(float)) == cudaSuccess);
+    ok &= (cudaMalloc(&st->d_corr_acc,    8 * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_mod_count,   sizeof(unsigned long long)) == cudaSuccess);
 
     if (!ok) {
@@ -1185,7 +1292,8 @@ static const char* kParamsSchemaJson = R"JSON([
   {"name":"strength","label":"BUG Removal Blend Strength","type":"float","min":0.0,"max":1.5,"step":0.05,"default":1.0,"description":"Overall blend strength of reconstructed pixels across detected BUG strokes"},
   {"name":"auto_discover","label":"Online Self-Discovery (Unhinted BUGs)","type":"float","min":0.0,"max":1.0,"step":0.1,"default":0.0,"description":"Optional real-time perimeter discovery across >=15 distinct scenes (off by default; full-movie VRAM hint probe already scans all 4 corners)"},
   {"name":"temporal_weight","label":"Temporal Motion Propagation","type":"float","min":0.0,"max":2.0,"step":0.1,"default":1.0,"description":"Weight of 49-frame bidirectional motion-compensated clean background pixels"},
-  {"name":"deblend_detail","label":"Transparent Detail Recovery","type":"float","min":0.0,"max":1.5,"step":0.1,"default":1.0,"description":"Recover underlying orthogonal fine texture through semi-transparent watermarks"}
+  {"name":"deblend_detail","label":"Transparent Detail Recovery","type":"float","min":0.0,"max":1.5,"step":0.1,"default":1.0,"description":"Recover underlying orthogonal fine texture through semi-transparent watermarks"},
+  {"name":"self_check","label":"Post-Removal Heatmap Self-Check","type":"float","min":0.0,"max":1.0,"step":1.0,"default":1.0,"description":"Inspect post-removal diff heatmap and automatically restore original pixels for diffuse/non-BUG false positives"}
 ])JSON";
 
 static const char* kCompatJson = R"JSON({
@@ -1226,6 +1334,7 @@ void* vidclean_plugin_create(int device_id, const char* params_json) {
     st->auto_discover   = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "auto_discover", 0.0f)));
     st->temporal_weight = std::max(0.0f, std::min(2.0f, parse_json_float(params_json, "temporal_weight", 1.0f)));
     st->deblend_detail  = std::max(0.0f, std::min(1.5f, parse_json_float(params_json, "deblend_detail", 1.0f)));
+    st->self_check      = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "self_check", 1.0f)));
     parse_bug_hints(params_json, st->hints);
     return st;
 }
@@ -1401,6 +1510,7 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
     cudaMemsetAsync(st->d_active_mask, 0, (size_t)w * (size_t)h * sizeof(float), stream);
 
     const int offsets[8] = {-24, -18, -12, -6, 6, 12, 18, 24};
+    int reverted_rois = 0;
 
     // Process each active ROI independently (fast! ~10% of frame area!)
     for (const auto& r : rois) {
@@ -1568,6 +1678,53 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
                 st->strength, st->temporal_weight
             );
         }
+
+        // 8. Post-Removal Diff-Heatmap Self-Check & Pre-Modified Pixel Restoration (GPU Immune System!)
+        if (st->self_check > 0.5f) {
+            // 8a. Prune isolated diffuse speckles back to exact original pixels
+            prune_diffuse_speckles_kernel<<<rgrid, blk, 0, stream>>>(
+                cur.d_y, cur.y_stride,
+                req->output.d_y, req->output.y_stride,
+                cur.d_uv, cur.uv_stride,
+                req->output.d_uv, req->output.uv_stride,
+                r.x0, r.y0, r.x1, r.y1, w, h
+            );
+
+            // 8b. Measure BUG-signature metrics on the post-removal diff heatmap (Orig - Out)
+            cudaMemsetAsync(st->d_corr_acc, 0, 6 * sizeof(float), stream);
+            verify_heatmap_roi_kernel<<<rgrid, blk, 0, stream>>>(
+                cur.d_y, cur.y_stride,
+                req->output.d_y, req->output.y_stride,
+                r.x0, r.y0, r.x1, r.y1, w, h,
+                st->d_corr_acc
+            );
+            float h_vs[6] = {0, 0, 0, 0, 0, 0};
+            cudaMemcpyAsync(h_vs, st->d_corr_acc, 6 * sizeof(float), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+
+            float chg = h_vs[0];
+            if (chg >= 24.0f) {
+                float polarity = std::max(h_vs[1], h_vs[2]) / chg; // consistent bright/dark BUG vs random 50/50 scene
+                float diffuse_ratio = h_vs[3] / chg;               // isolated scatter vs compact graphic strokes
+                float fill_ratio = chg / std::max(1.0f, (float)(rw * rh));
+                float orig_g = h_vs[4];
+                float out_g  = h_vs[5];
+                bool bad_removal = (polarity < 0.62f) || (diffuse_ratio > 0.30f) ||
+                                   (fill_ratio > 0.72f) || (orig_g > 100.0f && out_g > orig_g * 1.10f);
+                if (bad_removal) {
+                    // Restore every pixel in this ROI back to exact pre-modified original pixels + damp EMA feedback!
+                    restore_roi_pixels_kernel<<<rgrid, blk, 0, stream>>>(
+                        cur.d_y, cur.y_stride,
+                        req->output.d_y, req->output.y_stride,
+                        cur.d_uv, cur.uv_stride,
+                        req->output.d_uv, req->output.uv_stride,
+                        st->d_ema_gx, st->d_ema_gy,
+                        r.x0, r.y0, r.x1, r.y1, w, h
+                    );
+                    reverted_rois++;
+                }
+            }
+        }
     }
 
     unsigned long long mod_px = 0;
@@ -1579,8 +1736,8 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
         out_telemetry->primary_metric = (float)active_hints;
         std::snprintf(
             out_telemetry->notes, sizeof(out_telemetry->notes),
-            "BugRemoval[rois=%zu active_hints=%d/%zu win=%df]",
-            rois.size(), active_hints, st->hints.size(), req->window_len
+            "BugRemoval[rois=%zu active_hints=%d/%zu restored=%d win=%df]",
+            rois.size(), active_hints, st->hints.size(), reverted_rois, req->window_len
         );
     }
     return 0;
