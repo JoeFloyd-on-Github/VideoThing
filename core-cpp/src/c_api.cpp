@@ -352,6 +352,63 @@ char* vidclean_scan_syntax_handle(int64_t handle) {
     }
 }
 
+char* vidclean_eval_raw_vram(
+    int64_t src_handle,
+    double start_sec,
+    double duration_sec,
+    const char* plugin_chain_json,
+    int compute_gpu,
+    int max_stored_frames
+) {
+    auto src = vidclean::TieredVideoStore::instance().get(src_handle);
+    if (!src) {
+        return dup_cstr(json({{"error", "invalid_src_handle"}}).dump());
+    }
+    try {
+        auto r = vidclean::eval_raw_vram_clip(
+            *src, start_sec, duration_sec,
+            plugin_chain_json ? std::string(plugin_chain_json) : std::string("[]"),
+            compute_gpu, max_stored_frames
+        );
+        json p_tel = json::array();
+        try { p_tel = json::parse(r.plugin_telemetry_json); } catch (...) {}
+        json j = {
+            {"raw_session_id", r.raw_session_id},
+            {"width", r.width},
+            {"height", r.height},
+            {"frames_processed", r.frames_processed},
+            {"frames_stored", r.frames_stored},
+            {"store_stride", r.store_stride},
+            {"source_fps", r.source_fps},
+            {"stored_fps", r.stored_fps},
+            {"elapsed_sec", r.elapsed_sec},
+            {"fps", r.fps},
+            {"total_pixels_modified", r.total_pixels_modified},
+            {"plugin_telemetry", p_tel},
+        };
+        return dup_cstr(j.dump());
+    } catch (const std::exception& e) {
+        return dup_cstr(json({{"error", e.what()}}).dump());
+    }
+}
+
+int vidclean_eval_raw_get_frame_bgr(
+    int64_t raw_session_id,
+    int frame_idx,
+    int is_proc,
+    int dst_w,
+    int dst_h,
+    uint8_t* h_bgr_dst
+) {
+    return vidclean::eval_raw_vram_get_frame_bgr(
+        raw_session_id, frame_idx, is_proc != 0, dst_w, dst_h, h_bgr_dst
+    ) ? 1 : 0;
+}
+
+void vidclean_eval_raw_release(int64_t raw_session_id) {
+    vidclean::eval_raw_vram_release(raw_session_id);
+}
+
 void vidclean_request_cancel(void) {
     vidclean::request_gpu_remaster_cancel();
 }

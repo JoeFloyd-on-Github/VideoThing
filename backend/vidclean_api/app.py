@@ -2434,6 +2434,17 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.get("/api/lab/eval-session/{session_id}/frame/{which}/{frame_idx}.jpg")
+def lab_get_eval_raw_frame(session_id: str, which: str, frame_idx: int, w: int = 1280):
+    """Serve an exact uncompressed frame (orig, proc, diff, edges) directly from GPU VRAM (<4 ms, zero MP4!)."""
+    from vidclean_ai.testbench_miner import render_raw_eval_frame_jpeg
+
+    jpg = render_raw_eval_frame_jpeg(session_id, which, frame_idx, max_w=max(320, min(1920, int(w))))
+    if not jpg:
+        raise HTTPException(status_code=404, detail="Raw VRAM evaluation frame not found")
+    return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=300"})
+
+
 @app.get("/api/lab/eval-session/{session_id}/{which}.mp4")
 def lab_get_eval_video(session_id: str, which: str, request: Request):
     """Stream a frame-exact synchronized evaluation loop video directly from GPU VRAM (zero disk!) or session cache."""

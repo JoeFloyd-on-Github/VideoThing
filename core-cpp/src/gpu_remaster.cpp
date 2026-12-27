@@ -19,6 +19,9 @@ extern "C" {
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cuda_runtime.h>
+#include <deque>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 
@@ -858,6 +861,338 @@ done_video:
     avcodec_free_context(&vdec);
     if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
     return frames_written;
+}
+
+// ============================================================================
+// Zero-MP4 Raw VRAM Evaluation Session (Test Bench: NVDEC -> Plugin Chain -> VRAM NV12)
+// ============================================================================
+namespace {
+
+struct RawEvalSession {
+    int64_t id = 0;
+    int device_id = 0;
+    int width = 0;
+    int height = 0;
+    int num_frames = 0;
+    size_t frame_bytes = 0;
+    uint8_t* d_orig_nv12 = nullptr; // contiguous num_frames * (W * H * 3 / 2) in GPU VRAM
+    uint8_t* d_proc_nv12 = nullptr; // contiguous num_frames * (W * H * 3 / 2) in GPU VRAM
+};
+
+std::mutex g_raw_eval_mu;
+std::map<int64_t, RawEvalSession> g_raw_eval_sessions;
+std::deque<int64_t> g_raw_eval_order;
+std::atomic<int64_t> g_raw_eval_next_id{1};
+
+void free_raw_eval_session(RawEvalSession& s) {
+    if (s.d_orig_nv12 || s.d_proc_nv12) {
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(s.device_id);
+        if (s.d_orig_nv12) { cudaFree(s.d_orig_nv12); s.d_orig_nv12 = nullptr; }
+        if (s.d_proc_nv12) { cudaFree(s.d_proc_nv12); s.d_proc_nv12 = nullptr; }
+        if (prev_dev != s.device_id) cudaSetDevice(prev_dev);
+    }
+}
+
+} // namespace
+
+RawEvalResult eval_raw_vram_clip(
+    const TieredMemoryBuffer& src_buf,
+    double start_sec,
+    double duration_sec,
+    const std::string& plugin_chain_json,
+    int compute_gpu,
+    int max_stored_frames
+) {
+    auto t0 = std::chrono::steady_clock::now();
+    RawEvalResult res;
+    if (!src_buf.is_valid() || duration_sec <= 0.05) {
+        throw std::runtime_error("eval_raw_vram_clip: invalid source buffer or duration");
+    }
+
+    TieredAvFormat in_tav;
+    if (!in_tav.open(src_buf)) {
+        throw std::runtime_error("eval_raw_vram_clip: failed to open TieredMemoryBuffer");
+    }
+    AVFormatContext* ifmt = in_tav.fmt;
+    int vst_idx = av_find_best_stream(ifmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (vst_idx < 0) throw std::runtime_error("eval_raw_vram_clip: no video stream");
+
+    AVStream* in_vst = ifmt->streams[vst_idx];
+    int width = in_vst->codecpar->width;
+    int height = in_vst->codecpar->height;
+    AVRational src_fps_r = (in_vst->avg_frame_rate.num > 0 && in_vst->avg_frame_rate.den > 0)
+        ? in_vst->avg_frame_rate
+        : AVRational{30000, 1001};
+    double src_fps = av_q2d(src_fps_r);
+    if (src_fps < 1.0 || src_fps > 240.0) src_fps = 29.97;
+
+    // Bind FFmpeg NVDEC to the exact CUDA Runtime primary context
+    AVBufferRef* hw_dev_ctx = nullptr;
+    std::string dev_str = std::to_string(compute_gpu);
+    {
+        CudaNv12RepairEngine ctx_init(compute_gpu);
+        (void)ctx_init;
+    }
+    constexpr int kAvCudaUseCurrentContext = (1 << 1);
+    if (av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), nullptr, kAvCudaUseCurrentContext) < 0) {
+        if (av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), nullptr, 0) < 0) {
+            throw std::runtime_error("eval_raw_vram_clip: failed to create CUDA hwdevice");
+        }
+    }
+
+    const AVCodec* dec_codec = avcodec_find_decoder(in_vst->codecpar->codec_id);
+    if (!dec_codec) {
+        av_buffer_unref(&hw_dev_ctx);
+        throw std::runtime_error("eval_raw_vram_clip: decoder not found");
+    }
+    AVCodecContext* vdec = avcodec_alloc_context3(dec_codec);
+    avcodec_parameters_to_context(vdec, in_vst->codecpar);
+    vdec->hw_device_ctx = av_buffer_ref(hw_dev_ctx);
+    vdec->get_format = pick_cuda_fmt;
+    vdec->thread_count = 1;
+    if (avcodec_open2(vdec, dec_codec, nullptr) < 0) {
+        avcodec_free_context(&vdec);
+        av_buffer_unref(&hw_dev_ctx);
+        throw std::runtime_error("eval_raw_vram_clip: failed to open NVDEC decoder");
+    }
+
+    auto& pmgr = PluginManager::instance();
+    pmgr.discover_plugins();
+    auto chain_steps = pmgr.parse_chain_json(plugin_chain_json);
+    bool passthrough = chain_steps.empty();
+    std::unique_ptr<PluginChainRunner> plugin_runner;
+    if (!passthrough) {
+        plugin_runner = std::make_unique<PluginChainRunner>(compute_gpu, chain_steps);
+        if (!plugin_runner->ok()) {
+            std::string err = plugin_runner->error();
+            avcodec_free_context(&vdec);
+            av_buffer_unref(&hw_dev_ctx);
+            throw std::runtime_error("eval_raw_vram_clip: " + err);
+        }
+    }
+
+    int est_frames = std::max(1, (int)std::ceil(duration_sec * src_fps) + 4);
+    int cap_frames = std::max(16, std::min(max_stored_frames, 900));
+    int store_stride = std::max(1, (est_frames + cap_frames - 1) / cap_frames);
+    int alloc_frames = std::min(cap_frames, (est_frames / store_stride) + 8);
+
+    size_t y_bytes = (size_t)width * (size_t)height;
+    size_t uv_bytes = (size_t)width * (size_t)(height / 2);
+    size_t frame_bytes = y_bytes + uv_bytes;
+
+    // Free old raw eval sessions BEFORE allocating so we never crowd VRAM (keep at most 1 previous)
+    {
+        std::lock_guard<std::mutex> lk(g_raw_eval_mu);
+        while (g_raw_eval_order.size() >= 2) {
+            int64_t old_id = g_raw_eval_order.front();
+            g_raw_eval_order.pop_front();
+            auto it = g_raw_eval_sessions.find(old_id);
+            if (it != g_raw_eval_sessions.end()) {
+                free_raw_eval_session(it->second);
+                g_raw_eval_sessions.erase(it);
+            }
+        }
+    }
+
+    cudaSetDevice(compute_gpu);
+    RawEvalSession sess;
+    sess.id = g_raw_eval_next_id.fetch_add(1);
+    sess.device_id = compute_gpu;
+    sess.width = width;
+    sess.height = height;
+    sess.frame_bytes = frame_bytes;
+
+    bool alloc_ok = (cudaMalloc(&sess.d_orig_nv12, (size_t)alloc_frames * frame_bytes) == cudaSuccess) &&
+                    (cudaMalloc(&sess.d_proc_nv12, (size_t)alloc_frames * frame_bytes) == cudaSuccess);
+
+    // Scratch output frame + tiny FIFO for exact 0-frame alignment of `orig` alongside lookahead `proc`
+    uint8_t* d_tmp_nv12 = nullptr;
+    int fifo_cap = (plugin_runner ? (plugin_runner->max_lookahead() + 4) : 2);
+    std::vector<uint8_t*> orig_fifo_pool(fifo_cap, nullptr);
+    if (alloc_ok) {
+        alloc_ok &= (cudaMalloc(&d_tmp_nv12, frame_bytes) == cudaSuccess);
+        for (int i = 0; i < fifo_cap && alloc_ok; ++i) {
+            alloc_ok &= (cudaMalloc(&orig_fifo_pool[i], frame_bytes) == cudaSuccess);
+        }
+    }
+    if (!alloc_ok) {
+        free_raw_eval_session(sess);
+        if (d_tmp_nv12) cudaFree(d_tmp_nv12);
+        for (auto* p : orig_fifo_pool) if (p) cudaFree(p);
+        avcodec_free_context(&vdec);
+        av_buffer_unref(&hw_dev_ctx);
+        throw std::runtime_error("eval_raw_vram_clip: CUDA VRAM allocation failed");
+    }
+
+    std::deque<int> orig_fifo_q;
+    int fifo_next = 0;
+    int frames_processed = 0;
+    int frames_stored = 0;
+
+    auto commit_pair = [&](int orig_slot, const uint8_t* proc_nv12) {
+        if ((frames_processed % store_stride) == 0 && frames_stored < alloc_frames) {
+            size_t off = (size_t)frames_stored * frame_bytes;
+            cudaMemcpyAsync(sess.d_orig_nv12 + off, orig_fifo_pool[orig_slot], frame_bytes, cudaMemcpyDeviceToDevice, 0);
+            cudaMemcpyAsync(sess.d_proc_nv12 + off, proc_nv12, frame_bytes, cudaMemcpyDeviceToDevice, 0);
+            frames_stored++;
+        }
+        frames_processed++;
+    };
+
+    double seg_s = std::max(0.0, start_sec);
+    double seg_e = seg_s + duration_sec;
+    int64_t seek_ts = (int64_t)(std::max(0.0, seg_s - 0.5) / av_q2d(in_vst->time_base));
+    av_seek_frame(ifmt, vst_idx, seek_ts, AVSEEK_FLAG_BACKWARD);
+    avcodec_flush_buffers(vdec);
+
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* dec_fr = av_frame_alloc();
+    bool v_done = false;
+
+    while (!v_done && av_read_frame(ifmt, pkt) >= 0) {
+        if (pkt->stream_index == vst_idx) {
+            if (avcodec_send_packet(vdec, pkt) == 0) {
+                while (avcodec_receive_frame(vdec, dec_fr) == 0) {
+                    int64_t bts = (dec_fr->best_effort_timestamp != AV_NOPTS_VALUE) ? dec_fr->best_effort_timestamp : dec_fr->pts;
+                    double t = ts_sec(bts, in_vst->time_base);
+                    if (t < seg_s) continue;
+                    if (t > seg_e) { v_done = true; break; }
+                    if (dec_fr->format != AV_PIX_FMT_CUDA) continue;
+
+                    // Copy original NV12 frame into FIFO slot (exact 0-frame alignment with plugin lookahead!)
+                    int slot = fifo_next % fifo_cap;
+                    fifo_next++;
+                    uint8_t* dst_o = orig_fifo_pool[slot];
+                    cudaMemcpy2DAsync(dst_o, width, dec_fr->data[0], dec_fr->linesize[0], width, height, cudaMemcpyDeviceToDevice, 0);
+                    cudaMemcpy2DAsync(dst_o + y_bytes, width, dec_fr->data[1], dec_fr->linesize[1], width, height / 2, cudaMemcpyDeviceToDevice, 0);
+                    orig_fifo_q.push_back(slot);
+
+                    if (passthrough) {
+                        int pop_slot = orig_fifo_q.front();
+                        orig_fifo_q.pop_front();
+                        commit_pair(pop_slot, orig_fifo_pool[pop_slot]);
+                    } else {
+                        double proc_pts = t;
+                        int produced = plugin_runner->push_and_process_nv12_vram(
+                            dec_fr->data[0], dec_fr->linesize[0],
+                            dec_fr->data[1], dec_fr->linesize[1],
+                            d_tmp_nv12, width,
+                            d_tmp_nv12 + y_bytes, width,
+                            width, height,
+                            t,
+                            frames_processed,
+                            &proc_pts
+                        );
+                        if (produced > 0 && !orig_fifo_q.empty()) {
+                            int pop_slot = orig_fifo_q.front();
+                            orig_fifo_q.pop_front();
+                            commit_pair(pop_slot, d_tmp_nv12);
+                        }
+                    }
+                }
+            }
+        }
+        av_packet_unref(pkt);
+    }
+
+    // Flush lookahead frames so every decoded frame has its exact matching processed frame!
+    if (plugin_runner && plugin_runner->needs_lookahead()) {
+        while (!orig_fifo_q.empty()) {
+            double flush_pts = seg_e;
+            if (plugin_runner->flush_one_nv12_vram(
+                    d_tmp_nv12, width,
+                    d_tmp_nv12 + y_bytes, width,
+                    &flush_pts) <= 0) {
+                break;
+            }
+            int pop_slot = orig_fifo_q.front();
+            orig_fifo_q.pop_front();
+            commit_pair(pop_slot, d_tmp_nv12);
+        }
+    }
+
+    cudaStreamSynchronize(0);
+    cudaFree(d_tmp_nv12);
+    for (auto* p : orig_fifo_pool) if (p) cudaFree(p);
+    av_frame_free(&dec_fr);
+    av_packet_free(&pkt);
+    avcodec_free_context(&vdec);
+    if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
+
+    sess.num_frames = frames_stored;
+    double elapsed = std::max(0.001, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+
+    res.raw_session_id = sess.id;
+    res.width = width;
+    res.height = height;
+    res.frames_processed = frames_processed;
+    res.frames_stored = frames_stored;
+    res.store_stride = store_stride;
+    res.source_fps = src_fps;
+    res.stored_fps = src_fps / (double)store_stride;
+    res.elapsed_sec = elapsed;
+    res.fps = (double)frames_processed / elapsed;
+    if (plugin_runner) {
+        res.total_pixels_modified = plugin_runner->total_pixels_modified();
+        nlohmann::json tarr = nlohmann::json::array();
+        for (const auto& pt : plugin_runner->telemetry()) {
+            tarr.push_back({
+                {"id", pt.id},
+                {"version", pt.version},
+                {"frames_processed", pt.frames_processed},
+                {"total_pixels_modified", pt.total_pixels_modified},
+                {"mean_primary_metric", pt.mean_primary_metric},
+                {"notes", pt.last_notes},
+            });
+        }
+        res.plugin_telemetry_json = tarr.dump();
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_raw_eval_mu);
+        g_raw_eval_sessions[sess.id] = sess;
+        g_raw_eval_order.push_back(sess.id);
+    }
+    return res;
+}
+
+bool eval_raw_vram_get_frame_bgr(
+    int64_t raw_session_id,
+    int frame_idx,
+    bool is_proc,
+    int dst_w,
+    int dst_h,
+    uint8_t* h_bgr_dst
+) {
+    if (!h_bgr_dst || dst_w <= 0 || dst_h <= 0) return false;
+    RawEvalSession copy{};
+    {
+        std::lock_guard<std::mutex> lk(g_raw_eval_mu);
+        auto it = g_raw_eval_sessions.find(raw_session_id);
+        if (it == g_raw_eval_sessions.end() || it->second.num_frames <= 0) return false;
+        copy = it->second;
+    }
+    int idx = std::max(0, std::min(copy.num_frames - 1, frame_idx));
+    const uint8_t* base = (is_proc ? copy.d_proc_nv12 : copy.d_orig_nv12) + (size_t)idx * copy.frame_bytes;
+    size_t y_bytes = (size_t)copy.width * (size_t)copy.height;
+    return nv12_vram_to_bgr24_resize(
+        base, copy.width,
+        base + y_bytes, copy.width,
+        copy.width, copy.height,
+        h_bgr_dst, dst_w, dst_h,
+        copy.device_id
+    );
+}
+
+void eval_raw_vram_release(int64_t raw_session_id) {
+    std::lock_guard<std::mutex> lk(g_raw_eval_mu);
+    auto it = g_raw_eval_sessions.find(raw_session_id);
+    if (it != g_raw_eval_sessions.end()) {
+        free_raw_eval_session(it->second);
+        g_raw_eval_sessions.erase(it);
+    }
 }
 
 } // namespace vidclean

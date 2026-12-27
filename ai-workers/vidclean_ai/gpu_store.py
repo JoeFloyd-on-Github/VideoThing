@@ -137,6 +137,32 @@ class GpuVideoStore:
                 lib.vidclean_scan_syntax_handle.argtypes = [ctypes.c_int64]
                 lib.vidclean_scan_syntax_handle.restype = ctypes.c_void_p
 
+            if hasattr(lib, "vidclean_eval_raw_vram"):
+                lib.vidclean_eval_raw_vram.argtypes = [
+                    ctypes.c_int64,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_char_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ]
+                lib.vidclean_eval_raw_vram.restype = ctypes.c_void_p
+
+            if hasattr(lib, "vidclean_eval_raw_get_frame_bgr"):
+                lib.vidclean_eval_raw_get_frame_bgr.argtypes = [
+                    ctypes.c_int64,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_uint8),
+                ]
+                lib.vidclean_eval_raw_get_frame_bgr.restype = ctypes.c_int
+
+            if hasattr(lib, "vidclean_eval_raw_release"):
+                lib.vidclean_eval_raw_release.argtypes = [ctypes.c_int64]
+                lib.vidclean_eval_raw_release.restype = None
+
             lib.vidclean_flush_buffer_to_file.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_double]
             lib.vidclean_flush_buffer_to_file.restype = ctypes.c_int
 
@@ -384,6 +410,81 @@ class GpuVideoStore:
         if "error" in res:
             raise RuntimeError(f"GPU plugin chain remaster failed: {res['error']}")
         return res
+
+    def eval_chain_raw_vram(
+        self,
+        video_path: str,
+        start_sec: float,
+        duration_sec: float,
+        plugin_chain: list[dict[str, Any]],
+        compute_gpu: int = 0,
+        max_stored_frames: int = 900,
+    ) -> dict[str, Any]:
+        """
+        Zero-MP4 Test Bench evaluation: NVDEC -> CUDA Plugin Chain -> raw uncompressed NV12
+        orig & proc buffers held directly in GPU VRAM (NO NVENC, NO libx264, 0-frame offset!).
+        """
+        if not self._lib or not hasattr(self._lib, "vidclean_eval_raw_vram"):
+            raise RuntimeError("vidclean_eval_raw_vram is not available in libvidclean_core.so")
+        info = self.ingest_file(video_path)
+        src_handle = int(info["handle"])
+
+        effective_chain = []
+        for step in plugin_chain:
+            st_copy = dict(step)
+            if st_copy.get("id") == "bug_removal":
+                params = dict(st_copy.get("params") or {})
+                if not params.get("bug_hints"):
+                    try:
+                        from .diagnostics import prepare_bug_hints_for_video
+                        hints = prepare_bug_hints_for_video(video_path, compute_gpu=compute_gpu)
+                        if hints:
+                            params["bug_hints"] = hints
+                    except Exception:
+                        pass
+                st_copy["params"] = params
+            effective_chain.append(st_copy)
+
+        chain_json = json.dumps(effective_chain).encode("utf-8")
+        ptr = self._lib.vidclean_eval_raw_vram(
+            ctypes.c_int64(src_handle),
+            ctypes.c_double(float(start_sec)),
+            ctypes.c_double(float(duration_sec)),
+            chain_json,
+            ctypes.c_int(int(compute_gpu)),
+            ctypes.c_int(int(max_stored_frames)),
+        )
+        res = self._take_json_ptr(ptr)
+        if "error" in res:
+            raise RuntimeError(f"Raw VRAM evaluation failed: {res['error']}")
+        return res
+
+    def get_raw_eval_frame_bgr(
+        self,
+        raw_session_id: int,
+        frame_idx: int,
+        is_proc: bool,
+        width: int,
+        height: int,
+    ):
+        """Pull a single uncompressed frame straight from a GPU-VRAM RawEvalSession (<1.5 ms)."""
+        if not self._lib or not hasattr(self._lib, "vidclean_eval_raw_get_frame_bgr"):
+            return None
+        import numpy as np
+        buf = np.empty((height, width, 3), dtype=np.uint8)
+        ok = self._lib.vidclean_eval_raw_get_frame_bgr(
+            ctypes.c_int64(int(raw_session_id)),
+            ctypes.c_int(int(frame_idx)),
+            ctypes.c_int(1 if is_proc else 0),
+            ctypes.c_int(int(width)),
+            ctypes.c_int(int(height)),
+            buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        )
+        return buf if ok else None
+
+    def release_raw_eval_session(self, raw_session_id: int) -> None:
+        if self._lib and hasattr(self._lib, "vidclean_eval_raw_release"):
+            self._lib.vidclean_eval_raw_release(ctypes.c_int64(int(raw_session_id)))
 
     def scan_syntax_from_vram(self, video_path: str, prefer_storage_gpu: int = -1) -> dict[str, Any]:
         """Run zero-disk C++ bitstream syntax + PTS gap scan + deterministic stream_uid from VRAM."""

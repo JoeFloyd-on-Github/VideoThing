@@ -127,6 +127,43 @@ int extract_video_bgr24_tiered(
     int max_frames
 );
 
+// Zero-MP4 Raw VRAM Evaluation Session (Test Bench mode: NVDEC -> CUDA Plugin Chain -> raw NV12 in VRAM, NO NVENC!)
+struct RawEvalResult {
+    int64_t raw_session_id = -1;
+    int width = 0;
+    int height = 0;
+    int frames_processed = 0;
+    int frames_stored = 0;
+    int store_stride = 1;
+    double source_fps = 0.0;
+    double stored_fps = 0.0;
+    double elapsed_sec = 0.0;
+    double fps = 0.0;
+    uint64_t total_pixels_modified = 0;
+    std::string plugin_telemetry_json = "[]";
+};
+
+RawEvalResult eval_raw_vram_clip(
+    const TieredMemoryBuffer& src_buf,
+    double start_sec,
+    double duration_sec,
+    const std::string& plugin_chain_json,
+    int compute_gpu = 0,
+    int max_stored_frames = 900
+);
+
+// Pull a single uncompressed frame (orig or proc) directly from a GPU-VRAM RawEvalSession as resized BGR24
+bool eval_raw_vram_get_frame_bgr(
+    int64_t raw_session_id,
+    int frame_idx,
+    bool is_proc,
+    int dst_w,
+    int dst_h,
+    uint8_t* h_bgr_dst
+);
+
+void eval_raw_vram_release(int64_t raw_session_id);
+
 // Thread-safe atomic cancellation signal for active in-process GPU VRAM remaster loops.
 void request_gpu_remaster_cancel();
 uint64_t gpu_remaster_cancel_epoch();

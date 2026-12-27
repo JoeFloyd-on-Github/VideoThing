@@ -110,8 +110,11 @@ export default function VideoCompareLab({
   const [sliderPct, setSliderPct] = useState<number>(50);
   const [playing, setPlaying] = useState<boolean>(true);
   const [curTime, setCurTime] = useState<number>(0);
+  const [rawFrameIdx, setRawFrameIdx] = useState<number>(0);
   const [histChannel, setHistChannel] = useState<'luma' | 'rgb'>('luma');
   const [heatmapStageId, setHeatmapStageId] = useState<string>('final');
+
+  const isRawFrameMode = Boolean(videoUrls?.orig && videoUrls.orig.includes('/frame/'));
 
   const activeHeatmap =
     stageHeatmaps && stageHeatmaps.length > 0
@@ -123,22 +126,75 @@ export default function VideoCompareLab({
   const diffRef = useRef<HTMLVideoElement | null>(null);
   const edgesRef = useRef<HTMLVideoElement | null>(null);
 
-  // Keep all 4 videos frame-locked to origRef's clock at native FPS
+  // Reset on new session
   useEffect(() => {
     setHeatmapStageId('final');
     setPlaying(true);
     setCurTime(0);
-    const videos = [origRef.current, procRef.current, diffRef.current, edgesRef.current];
-    videos.forEach((v) => {
-      if (v) {
-        v.currentTime = 0;
-        v.play().catch(() => {});
-      }
-    });
-  }, [sessionId]);
+    setRawFrameIdx(0);
+    if (!isRawFrameMode) {
+      const videos = [origRef.current, procRef.current, diffRef.current, edgesRef.current];
+      videos.forEach((v) => {
+        if (v) {
+          v.currentTime = 0;
+          v.play().catch(() => {});
+        }
+      });
+    }
+  }, [sessionId, isRawFrameMode]);
 
-  // Re-sync diffRef immediately when switching heatmap phase
+  // Smooth non-overlapping preloaded playback loop for Raw VRAM Frame Mode (zero MP4 encoding!)
   useEffect(() => {
+    if (!isRawFrameMode || !playing || loopFrames <= 1) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    const targetMs = Math.max(45, Math.round(1000 / Math.min(20, Math.max(1, loopFps))));
+
+    const tick = (cur: number) => {
+      if (cancelled) return;
+      const nextIdx = (cur + 1) % loopFrames;
+      const tStart = performance.now();
+      // Preload visible frames in parallel before advancing so UI never flickers or piles up requests
+      const urls: string[] = [];
+      if (viewMode === 'side_by_side' || viewMode === 'slider') {
+        urls.push(`${videoUrls.orig}/${nextIdx}.jpg?w=1280`, `${videoUrls.proc}/${nextIdx}.jpg?w=1280`);
+      }
+      if (viewMode === 'side_by_side' || viewMode === 'diff') {
+        urls.push(`${activeHeatmap.url}/${nextIdx}.jpg?w=960`);
+      }
+      if (viewMode === 'edges' && videoUrls.edges) {
+        urls.push(`${videoUrls.edges}/${nextIdx}.jpg?w=1280`);
+      }
+      Promise.all(
+        urls.map(
+          (u) =>
+            new Promise<void>((resolve) => {
+              const img = new Image();
+              img.onload = () => resolve();
+              img.onerror = () => resolve();
+              img.src = u;
+            })
+        )
+      ).then(() => {
+        if (cancelled) return;
+        setRawFrameIdx(nextIdx);
+        setCurTime(nextIdx / Math.max(1, loopFps));
+        const spent = performance.now() - tStart;
+        const wait = Math.max(10, targetMs - spent);
+        timer = window.setTimeout(() => tick(nextIdx), wait);
+      });
+    };
+
+    timer = window.setTimeout(() => tick(rawFrameIdx), targetMs);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [isRawFrameMode, playing, loopFrames, loopFps, viewMode, sessionId, activeHeatmap.url]);
+
+  // Re-sync diffRef immediately when switching heatmap phase (MP4 mode only)
+  useEffect(() => {
+    if (isRawFrameMode) return;
     const dv = diffRef.current;
     const ov = origRef.current;
     if (!dv || !ov) return;
@@ -149,9 +205,10 @@ export default function VideoCompareLab({
     dv.addEventListener('loadeddata', onLoaded, { once: true });
     dv.load();
     return () => dv.removeEventListener('loadeddata', onLoaded);
-  }, [activeHeatmap.url]);
+  }, [activeHeatmap.url, isRawFrameMode]);
 
   useEffect(() => {
+    if (isRawFrameMode) return;
     let raf = 0;
     const syncLoop = () => {
       const master = origRef.current;
@@ -171,20 +228,28 @@ export default function VideoCompareLab({
     };
     raf = requestAnimationFrame(syncLoop);
     return () => cancelAnimationFrame(raf);
-  }, [playing, viewMode, sessionId]);
+  }, [playing, viewMode, sessionId, isRawFrameMode]);
 
   const togglePlay = () => {
     const next = !playing;
     setPlaying(next);
-    for (const v of [origRef.current, procRef.current, diffRef.current, edgesRef.current]) {
-      if (!v) continue;
-      if (next) v.play().catch(() => {});
-      else v.pause();
+    if (!isRawFrameMode) {
+      for (const v of [origRef.current, procRef.current, diffRef.current, edgesRef.current]) {
+        if (!v) continue;
+        if (next) v.play().catch(() => {});
+        else v.pause();
+      }
     }
   };
 
   const stepFrame = (deltaFrames: number) => {
     setPlaying(false);
+    if (isRawFrameMode) {
+      const next = (rawFrameIdx + deltaFrames + Math.max(1, loopFrames)) % Math.max(1, loopFrames);
+      setRawFrameIdx(next);
+      setCurTime(next / Math.max(1, loopFps));
+      return;
+    }
     const dt = deltaFrames / Math.max(1, loopFps);
     const master = origRef.current;
     if (!master) return;
@@ -198,7 +263,9 @@ export default function VideoCompareLab({
     setCurTime(nextT);
   };
 
-  const curFrameIdx = Math.min(loopFrames - 1, Math.max(0, Math.round(curTime * loopFps)));
+  const curFrameIdx = isRawFrameMode
+    ? rawFrameIdx
+    : Math.min(loopFrames - 1, Math.max(0, Math.round(curTime * loopFps)));
 
   // Histogram SVG max scale
   const histMax = colorTone
@@ -256,6 +323,31 @@ export default function VideoCompareLab({
           </div>
         </div>
 
+        {/* Raw VRAM Frame Scrubber (instant jump to any uncompressed frame in VRAM!) */}
+        {isRawFrameMode && loopFrames > 1 && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+            <span className="mono" style={{ fontSize: 11, color: '#38bdf8', whiteSpace: 'nowrap' }}>
+              VRAM Frame Scrub
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={Math.max(0, loopFrames - 1)}
+              value={rawFrameIdx}
+              onChange={(e) => {
+                const idx = Number(e.target.value);
+                setPlaying(false);
+                setRawFrameIdx(idx);
+                setCurTime(idx / Math.max(1, loopFps));
+              }}
+              style={{ flex: 1 }}
+            />
+            <span className="mono" style={{ fontSize: 11, color: '#94a3b8', whiteSpace: 'nowrap' }}>
+              {(rawFrameIdx / Math.max(1, loopFps)).toFixed(2)}s / {(loopFrames / Math.max(1, loopFps)).toFixed(1)}s
+            </span>
+          </div>
+        )}
+
         {/* Slider control */}
         {(viewMode === 'side_by_side' || viewMode === 'slider') && (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, gap: 12 }}>
@@ -295,24 +387,43 @@ export default function VideoCompareLab({
               border: '1px solid rgba(148,163,184,0.22)',
             }}
           >
-            <video
-              ref={procRef}
-              src={videoUrls.proc}
-              muted
-              loop
-              playsInline
-              style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
-            />
-            <div style={{ position: 'absolute', inset: 0, clipPath: `inset(0 ${100 - sliderPct}% 0 0)` }}>
-              <video
-                ref={origRef}
-                src={videoUrls.orig}
-                muted
-                loop
-                playsInline
-                style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-              />
-            </div>
+            {isRawFrameMode ? (
+              <>
+                <img
+                  src={`${videoUrls.proc}/${curFrameIdx}.jpg?w=1280`}
+                  alt="Processed"
+                  style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
+                />
+                <div style={{ position: 'absolute', inset: 0, clipPath: `inset(0 ${100 - sliderPct}% 0 0)` }}>
+                  <img
+                    src={`${videoUrls.orig}/${curFrameIdx}.jpg?w=1280`}
+                    alt="Original"
+                    style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                  />
+                </div>
+              </>
+            ) : (
+              <>
+                <video
+                  ref={procRef}
+                  src={videoUrls.proc}
+                  muted
+                  loop
+                  playsInline
+                  style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
+                />
+                <div style={{ position: 'absolute', inset: 0, clipPath: `inset(0 ${100 - sliderPct}% 0 0)` }}>
+                  <video
+                    ref={origRef}
+                    src={videoUrls.orig}
+                    muted
+                    loop
+                    playsInline
+                    style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                  />
+                </div>
+              </>
+            )}
             <div
               style={{
                 position: 'absolute',
@@ -377,14 +488,22 @@ export default function VideoCompareLab({
                 border: '1px solid rgba(245,158,11,0.35)',
               }}
             >
-              <video
-                ref={diffRef}
-                src={activeHeatmap.url}
-                muted
-                loop
-                playsInline
-                style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-              />
+              {isRawFrameMode ? (
+                <img
+                  src={`${activeHeatmap.url}/${curFrameIdx}.jpg?w=960`}
+                  alt="Live 6x Heatmap"
+                  style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                />
+              ) : (
+                <video
+                  ref={diffRef}
+                  src={activeHeatmap.url}
+                  muted
+                  loop
+                  playsInline
+                  style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                />
+              )}
               <div className="mono" style={{ position: 'absolute', top: 8, left: 10, fontSize: 10.5, padding: '2px 7px', borderRadius: 4, background: 'rgba(2,6,23,0.82)', color: '#fbbf24' }}>
                 LIVE 6× HEATMAP · {activeHeatmap.label.toUpperCase()}
               </div>
@@ -405,14 +524,22 @@ export default function VideoCompareLab({
                 border: '1px solid rgba(244,63,94,0.45)',
               }}
             >
-              <video
-                ref={edgesRef}
-                src={videoUrls.edges}
-                muted
-                loop
-                playsInline
-                style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-              />
+              {isRawFrameMode ? (
+                <img
+                  src={`${videoUrls.edges}/${curFrameIdx}.jpg?w=1280`}
+                  alt="Interlace Bad-Edge View"
+                  style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                />
+              ) : (
+                <video
+                  ref={edgesRef}
+                  src={videoUrls.edges}
+                  muted
+                  loop
+                  playsInline
+                  style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                />
+              )}
               <div className="mono" style={{ position: 'absolute', top: 8, left: 10, fontSize: 10.5, padding: '2px 8px', borderRadius: 4, background: 'rgba(2,6,23,0.84)', color: '#e2e8f0' }}>
                 LEFT: ORIGINAL EDGES · RIGHT: PROCESSED EDGES · <span style={{ color: '#38bdf8' }}>CYAN = Clean</span> · <span style={{ color: '#fb7185' }}>RED = Bad Interlaced Comb Edges</span>
               </div>

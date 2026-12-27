@@ -137,6 +137,7 @@ public:
 
     std::vector<PluginStepTelemetry> telemetry() const;
     uint64_t total_pixels_modified() const;
+    int max_lookahead() const { return max_lookahead_; }
 
 private:
     struct ActiveStep {

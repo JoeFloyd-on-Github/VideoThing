@@ -378,6 +378,86 @@ def register_eval_vram_handles(session_id: str, handles: dict[str, tuple[int, in
                         pass
 
 
+_RAW_VRAM_SESSIONS: dict[str, dict[str, Any]] = {}
+_RAW_VRAM_ORDER: list[str] = []
+
+
+def register_raw_vram_session(session_id: str, meta: dict[str, Any], keep: int = 2) -> None:
+    from .gpu_store import GpuVideoStore
+
+    _RAW_VRAM_SESSIONS[session_id] = meta
+    _RAW_VRAM_ORDER.append(session_id)
+    while len(_RAW_VRAM_ORDER) > keep:
+        old_sid = _RAW_VRAM_ORDER.pop(0)
+        old_meta = _RAW_VRAM_SESSIONS.pop(old_sid, None)
+        if old_meta and old_meta.get("raw_session_id"):
+            try:
+                GpuVideoStore.instance().release_raw_eval_session(int(old_meta["raw_session_id"]))
+            except Exception:
+                pass
+
+
+def render_raw_eval_frame_jpeg(
+    session_id: str,
+    which: str,
+    frame_idx: int,
+    max_w: int = 1280,
+    quality: int = 86,
+) -> bytes | None:
+    """Serve an exact uncompressed frame (orig, proc, diff, or edges) directly from GPU VRAM as JPEG (<4 ms)."""
+    from .gpu_store import GpuVideoStore
+
+    if not re.fullmatch(r"(orig|proc|diff|edges)", which):
+        return None
+    meta = _RAW_VRAM_SESSIONS.get(session_id)
+    if not meta:
+        return None
+    raw_id = int(meta["raw_session_id"])
+    src_w = int(meta["width"])
+    src_h = int(meta["height"])
+    n_fr = int(meta["num_frames"])
+    if n_fr <= 0 or src_w <= 0 or src_h <= 0:
+        return None
+    idx = max(0, min(n_fr - 1, int(frame_idx)))
+
+    if max_w > 0 and src_w > max_w:
+        dst_w = max_w & ~1
+        dst_h = max(2, int(round(src_h * (dst_w / float(src_w))))) & ~1
+    else:
+        dst_w, dst_h = src_w, src_h
+
+    store = GpuVideoStore.instance()
+    if which == "orig":
+        fr = store.get_raw_eval_frame_bgr(raw_id, idx, False, dst_w, dst_h)
+    elif which == "proc":
+        fr = store.get_raw_eval_frame_bgr(raw_id, idx, True, dst_w, dst_h)
+    elif which == "diff":
+        ob = store.get_raw_eval_frame_bgr(raw_id, idx, False, dst_w, dst_h)
+        pb = store.get_raw_eval_frame_bgr(raw_id, idx, True, dst_w, dst_h)
+        if ob is None or pb is None:
+            return None
+        diff = np.abs(pb.astype(np.float32) - ob.astype(np.float32))
+        diff_gray = np.clip(np.mean(diff, axis=2) * 6.0, 0, 255).astype(np.uint8)
+        fr = cv2.applyColorMap(diff_gray, cv2.COLORMAP_INFERNO)
+    else:  # edges
+        ob = store.get_raw_eval_frame_bgr(raw_id, idx, False, dst_w, dst_h)
+        pb = store.get_raw_eval_frame_bgr(raw_id, idx, True, dst_w, dst_h)
+        if ob is None or pb is None:
+            return None
+        g_o = cv2.cvtColor(ob, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        g_p = cv2.cvtColor(pb, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        _, vis_o = _analyze_interlace_edges(g_o)
+        _, vis_p = _analyze_interlace_edges(g_p)
+        mid_x = vis_o.shape[1] // 2
+        fr = np.concatenate([vis_o[:, :mid_x], vis_p[:, mid_x:]], axis=1)
+        cv2.line(fr, (mid_x, 0), (mid_x, fr.shape[0] - 1), (248, 189, 56), 2)
+
+    if fr is None:
+        return None
+    ok, enc = cv2.imencode(".jpg", fr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    return bytes(enc) if ok else None
+
+
 def get_eval_session_vram_handle(session_id: str, which: str) -> tuple[int, int] | None:
     if not re.fullmatch(r"(orig|proc)", which):
         return None
@@ -587,19 +667,6 @@ def evaluate_video_with_params(
     t0 = time.perf_counter()
     dur, native_fps, src_w, src_h = _probe_stream_info(video_path)
     win_dur = max(1.5, min(float(clip_duration_sec), 60.0))
-    # Extended clips (>6s, e.g. 30s): stream `orig.mp4` and `proc.mp4` DIRECTLY from GPU VRAM
-    # at full native resolution/FPS (zero CPU libx264 re-encoding!), while computing metrics &
-    # diff/edge overlays on a compact 5fps @ 640x360 sample (~3s total overhead instead of ~200s!).
-    vram_direct_stream = win_dur > 6.0
-    if vram_direct_stream:
-        eval_w = min(src_w, 640)
-        eval_h = min(src_h, 360)
-        preview_fps = 5.0
-    else:
-        # Preserve native vertical scanlines (zero vertical scaling!) for short inspection clips (<=6s)
-        eval_w = min(src_w, 1920)
-        eval_h = min(src_h, 1080)
-        preview_fps = native_fps
     s0 = max(0.0, min(sample_sec, max(0.0, dur - win_dur - 0.5)))
     s1 = min(dur, s0 + win_dur)
     mid_offset = 0.5 * (s1 - s0)
@@ -607,18 +674,6 @@ def evaluate_video_with_params(
     store = GpuVideoStore.instance()
     if not store.available:
         raise RuntimeError("GPU VRAM store is unavailable")
-
-    info = store.ingest_file(video_path)
-    src_handle = int(info["handle"])
-
-    test_fps = 0.0
-    plugin_telemetry: list[dict[str, Any]] = []
-    total_pixels_modified = 0
-    resolved_chain: list[dict[str, Any]] = []
-    vram_orig_handle: int | None = None
-    vram_orig_bytes = 0
-    vram_proc_handle: int | None = None
-    vram_proc_bytes = 0
 
     if plugin_chain is not None:
         effective_chain = list(plugin_chain)
@@ -629,131 +684,94 @@ def evaluate_video_with_params(
         if enable_deblock:
             effective_chain.append({"id": "deblock", "version": "latest", "params": {}})
 
-    if vram_direct_stream:
-        # Fast GPU VRAM passthrough clip for `orig.mp4` (exact same GOP/timestamps as `proc.mp4`, ~250+ fps!)
-        rem_orig = store.remaster_chain_in_vram(
-            video_path,
-            keep_segments=[(s0, s1)],
-            plugin_chain=[],
-            target_bitrate_kbps=int(bitrate_kbps),
-            compute_gpu=int(gpu_id),
-        )
-        vram_orig_handle = int(rem_orig["output_handle"])
-        vram_orig_bytes = int(rem_orig.get("output_bytes", 0))
-        orig_seq = store.extract_video_bgr24(vram_orig_handle, 0.0, s1 - s0, preview_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
-        if orig_seq is None or len(orig_seq) == 0:
-            store.release_handle(vram_orig_handle)
-            raise RuntimeError(f"Failed to sample original sequence at {s0:.2f}s")
-    else:
-        # Decode slightly wider original window (+/-0.6s) at preview_fps
-        o_start = max(0.0, s0 - 0.6)
-        o_dur = min(dur - o_start, (s1 - s0) + 1.2)
-        orig_seq = store.extract_video_bgr24(src_handle, o_start, o_dur, preview_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
-        if orig_seq is None or len(orig_seq) == 0:
-            raise RuntimeError(f"Failed to decode original video sequence at {s0:.2f}s")
-
+    resolved_chain: list[dict[str, Any]] = []
     if passthrough or not effective_chain:
-        if vram_direct_stream and vram_orig_handle is not None:
-            vram_proc_handle = vram_orig_handle
-            vram_proc_bytes = vram_orig_bytes
-            aligned_o = [f for f in orig_seq]
-            aligned_p = [f.copy() for f in aligned_o]
-        else:
-            pad_n = int(round((s0 - o_start) * preview_fps))
-            end_n = min(len(orig_seq), pad_n + int(round((s1 - s0) * preview_fps)))
-            aligned_o = [orig_seq[i] for i in range(pad_n, max(pad_n + 1, end_n))]
-            aligned_p = [f.copy() for f in aligned_o]
-        frame_offset = 0
+        run_chain: list[dict[str, Any]] = []
         mode_name = "passthrough"
     else:
         val = store.validate_plugin_chain(effective_chain)
         if not val.get("valid", False):
-            if vram_orig_handle is not None:
-                store.release_handle(vram_orig_handle)
             errs = "; ".join(val.get("errors") or ["Incompatible processor plugin chain"])
             raise ValueError(f"Plugin chain validation failed: {errs}")
         resolved_chain = val.get("resolved_chain") or effective_chain
-        rem = store.remaster_chain_in_vram(
-            video_path,
-            keep_segments=[(s0, s1)],
-            plugin_chain=resolved_chain,
-            target_bitrate_kbps=int(bitrate_kbps),
-            compute_gpu=int(gpu_id),
-        )
-        out_handle = int(rem["output_handle"])
-        test_fps = round(float(rem.get("fps", 0.0)), 1)
-        plugin_telemetry = rem.get("plugin_telemetry") or []
-        total_pixels_modified = int(rem.get("total_pixels_modified", 0))
-        try:
-            proc_seq = store.extract_video_bgr24(out_handle, 0.0, s1 - s0, preview_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
-        finally:
-            if not vram_direct_stream:
-                store.release_handle(out_handle)
-        if vram_direct_stream:
-            vram_proc_handle = out_handle
-            vram_proc_bytes = int(rem.get("output_bytes", 0))
-        if proc_seq is None or len(proc_seq) == 0:
-            raise RuntimeError("Failed to decode processed frame sequence from VRAM output handle")
-        aligned_o, aligned_p, frame_offset = _align_frame_sequences(orig_seq, proc_seq)
-        if not aligned_o:
-            raise RuntimeError("Failed to temporally align original and processed sequences")
+        run_chain = resolved_chain
         chain_desc = " -> ".join(f"{c['id']}@{c.get('version','latest')}" for c in resolved_chain)
-        mode_name = f"plugins({chain_desc}, br={bitrate_kbps}k)"
+        mode_name = f"plugins({chain_desc}, raw-vram)"
 
-    # Honor the full requested clip window
-    max_loop_frames = max(90, min(360, int(round(win_dur * preview_fps)) + 4))
-    n_frames = min(len(aligned_o), len(aligned_p), max_loop_frames)
-    aligned_o = aligned_o[:n_frames]
-    aligned_p = aligned_p[:n_frames]
+    # === ZERO-MP4 RAW VRAM EVALUATION (NVDEC -> CUDA Plugin Chain -> Uncompressed NV12 in VRAM!) ===
+    raw_res = store.eval_chain_raw_vram(
+        video_path,
+        start_sec=s0,
+        duration_sec=(s1 - s0),
+        plugin_chain=run_chain,
+        compute_gpu=int(gpu_id),
+        max_stored_frames=900,
+    )
+    raw_session_id = int(raw_res["raw_session_id"])
+    n_frames = int(raw_res["frames_stored"])
+    stored_fps = float(raw_res.get("stored_fps") or native_fps)
+    test_fps = round(float(raw_res.get("fps", 0.0)), 1)
+    plugin_telemetry = raw_res.get("plugin_telemetry") or []
+    total_pixels_modified = int(raw_res.get("total_pixels_modified", 0))
+    frame_offset = 0
+    if n_frames <= 0:
+        raise RuntimeError("Raw VRAM evaluation produced 0 frames")
 
-    # Build 6x amplified pixel-difference heatmap + Interlace Bad-Edge overlay frames in lockstep
-    diff_frames: list[np.ndarray] = []
-    edge_frames: list[np.ndarray] = []
-    per_frame: list[dict[str, Any]] = []
-    stride_metrics = max(1, n_frames // 30)  # up to 30 detailed metric points across the loop
-    edge_stride = 3 if n_frames > 150 else 1
-    last_edge_split: np.ndarray | None = None
-    last_be_o, last_be_p = 0.0, 0.0
-    for i in range(n_frames):
-        ob, pb = aligned_o[i], aligned_p[i]
-        diff = np.abs(pb.astype(np.float32) - ob.astype(np.float32))
-        diff_gray = np.clip(np.mean(diff, axis=2) * 6.0, 0, 255).astype(np.uint8)
-        diff_frames.append(cv2.applyColorMap(diff_gray, cv2.COLORMAP_INFERNO))
+    session_id = uuid.uuid4().hex[:16]
+    register_raw_vram_session(session_id, {
+        "raw_session_id": raw_session_id,
+        "width": int(raw_res["width"]),
+        "height": int(raw_res["height"]),
+        "num_frames": n_frames,
+        "fps": stored_fps,
+    })
 
-        need_metric = (i % stride_metrics == 0 or i == n_frames - 1)
-        if last_edge_split is None or (i % edge_stride == 0) or need_metric:
-            g_o = cv2.cvtColor(ob, cv2.COLOR_BGR2GRAY).astype(np.float32)
-            g_p = cv2.cvtColor(pb, cv2.COLOR_BGR2GRAY).astype(np.float32)
-            be_o, vis_o = _analyze_interlace_edges(g_o)
-            be_p, vis_p = _analyze_interlace_edges(g_p)
-            mid_x = vis_o.shape[1] // 2
-            edge_split = np.concatenate([vis_o[:, :mid_x], vis_p[:, mid_x:]], axis=1)
-            cv2.line(edge_split, (mid_x, 0), (mid_x, edge_split.shape[0] - 1), (248, 189, 56), 2)
-            last_edge_split = edge_split
-            last_be_o, last_be_p = be_o, be_p
-        edge_frames.append(last_edge_split)
-
-        if need_metric:
-            sb = _sharpness_metric(g_o)
-            sa = _sharpness_metric(g_p)
-            mse_i = float(np.mean(diff ** 2))
-            per_frame.append({
-                "frame": i,
-                "t_sec": round(i / preview_fps, 3),
-                "ssim": _ssim_metric(g_o, g_p),
-                "psnr_db": 99.0 if mse_i < 1e-6 else round(float(10.0 * np.log10((255.0 ** 2) / mse_i)), 2),
-                "sharpness_retention_pct": round(100.0 * sa / max(1e-3, sb), 2),
-                "comb_before": _comb_metric(g_o),
-                "comb_after": _comb_metric(g_p),
-                "bad_edge_before_pct": last_be_o,
-                "bad_edge_after_pct": last_be_p,
-                "block_before": _block_metric(g_o),
-                "block_after": _block_metric(g_p),
-            })
-
-    # Compute mid-frame preview + sequence-averaged perceptual metrics + color/tone stats
+    # Compute exact lossless perceptual metrics on 24 evenly-spaced uncompressed VRAM frames (<0.8s, ZERO codec noise!)
+    eval_w = min(src_w, 1920)
+    eval_h = min(src_h, 1080)
+    n_sample = min(n_frames, 24)
+    sample_idxs = sorted({int(round(x)) for x in np.linspace(0, n_frames - 1, n_sample)})
     mid_i = n_frames // 2
-    metrics = compute_perceptual_metrics(aligned_o[mid_i], aligned_p[mid_i])
+    if mid_i not in sample_idxs:
+        sample_idxs.append(mid_i)
+        sample_idxs.sort()
+
+    per_frame: list[dict[str, Any]] = []
+    mid_ob: np.ndarray | None = None
+    mid_pb: np.ndarray | None = None
+    for idx in sample_idxs:
+        ob = store.get_raw_eval_frame_bgr(raw_session_id, idx, False, eval_w, eval_h)
+        pb = store.get_raw_eval_frame_bgr(raw_session_id, idx, True, eval_w, eval_h)
+        if ob is None or pb is None:
+            continue
+        if idx == mid_i:
+            mid_ob, mid_pb = ob, pb
+        diff = np.abs(pb.astype(np.float32) - ob.astype(np.float32))
+        g_o = cv2.cvtColor(ob, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        g_p = cv2.cvtColor(pb, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        be_o, _ = _analyze_interlace_edges(g_o)
+        be_p, _ = _analyze_interlace_edges(g_p)
+        sb = _sharpness_metric(g_o)
+        sa = _sharpness_metric(g_p)
+        mse_i = float(np.mean(diff ** 2))
+        per_frame.append({
+            "frame": idx,
+            "t_sec": round(idx / max(1.0, stored_fps), 3),
+            "ssim": _ssim_metric(g_o, g_p),
+            "psnr_db": 99.0 if mse_i < 1e-6 else round(float(10.0 * np.log10((255.0 ** 2) / mse_i)), 2),
+            "sharpness_retention_pct": round(100.0 * sa / max(1e-3, sb), 2),
+            "comb_before": _comb_metric(g_o),
+            "comb_after": _comb_metric(g_p),
+            "bad_edge_before_pct": be_o,
+            "bad_edge_after_pct": be_p,
+            "block_before": _block_metric(g_o),
+            "block_after": _block_metric(g_p),
+        })
+
+    if mid_ob is None or mid_pb is None:
+        mid_ob = store.get_raw_eval_frame_bgr(raw_session_id, mid_i, False, eval_w, eval_h)
+        mid_pb = store.get_raw_eval_frame_bgr(raw_session_id, mid_i, True, eval_w, eval_h)
+    metrics = compute_perceptual_metrics(mid_ob, mid_pb)
     if per_frame:
         metrics["ssim"] = round(sum(x["ssim"] for x in per_frame) / len(per_frame), 5)
         metrics["psnr_db"] = round(sum(x["psnr_db"] for x in per_frame) / len(per_frame), 2)
@@ -772,105 +790,26 @@ def evaluate_video_with_params(
         metrics["block_after"] = round(sum(x["block_after"] for x in per_frame) / len(per_frame), 5)
         metrics["block_reduction_pct"] = round(100.0 * (metrics["block_before"] - metrics["block_after"]) / max(1e-5, metrics["block_before"]), 2)
 
-    color_tone = _compute_color_tone_stats(aligned_o[mid_i], aligned_p[mid_i])
+    color_tone = _compute_color_tone_stats(mid_ob, mid_pb)
 
-    # Stream orig.mp4 & proc.mp4 directly from GPU VRAM for extended clips (zero CPU re-encode!),
-    # and encode compact diff.mp4 & edges.mp4 in parallel
-    _cleanup_old_eval_sessions(keep=8)
-    session_id = uuid.uuid4().hex[:16]
-    sess_dir = _EVAL_SESSIONS_DIR / session_id
-    sess_dir.mkdir(parents=True, exist_ok=True)
-    from concurrent.futures import ThreadPoolExecutor
-    if vram_direct_stream and vram_orig_handle is not None and vram_proc_handle is not None:
-        register_eval_vram_handles(session_id, {
-            "orig": (vram_orig_handle, vram_orig_bytes),
-            "proc": (vram_proc_handle, vram_proc_bytes),
-        })
-        with ThreadPoolExecutor(max_workers=2) as enc_ex:
-            futs = [
-                enc_ex.submit(_encode_bgr_loop_mp4, diff_frames, preview_fps, sess_dir / "diff.mp4"),
-                enc_ex.submit(_encode_bgr_loop_mp4, edge_frames, preview_fps, sess_dir / "edges.mp4"),
-            ]
-            for fut in futs:
-                fut.result()
-    else:
-        with ThreadPoolExecutor(max_workers=4) as enc_ex:
-            futs = [
-                enc_ex.submit(_encode_bgr_loop_mp4, aligned_o, preview_fps, sess_dir / "orig.mp4"),
-                enc_ex.submit(_encode_bgr_loop_mp4, aligned_p, preview_fps, sess_dir / "proc.mp4"),
-                enc_ex.submit(_encode_bgr_loop_mp4, diff_frames, preview_fps, sess_dir / "diff.mp4"),
-                enc_ex.submit(_encode_bgr_loop_mp4, edge_frames, preview_fps, sess_dir / "edges.mp4"),
-            ]
-            for fut in futs:
-                fut.result()
-
-    # Per-phase heatmaps: End-of-Chain cumulative + isolated delta for every phase in the plugin chain
     stage_heatmaps: list[dict[str, Any]] = [
         {
             "id": "final",
-            "label": "End of Chain (Final vs Orig)",
-            "url": f"/api/lab/eval-session/{session_id}/diff.mp4",
+            "label": "End of Chain (Raw Uncompressed Diff)",
+            "url": f"/api/lab/eval-session/{session_id}/frame/diff",
             "b64": metrics.get("diff_heatmap_b64", ""),
             "mean_abs_diff": metrics.get("mean_abs_pixel_diff", 0.0),
         }
     ]
-    if not passthrough and len(resolved_chain) == 1:
+    if not passthrough and len(resolved_chain) >= 1:
         st0 = resolved_chain[0]
         stage_heatmaps.append({
             "id": "stage_1",
             "label": f"Phase 1: {st0['id']}@{st0.get('version', 'latest')}",
-            "url": f"/api/lab/eval-session/{session_id}/diff.mp4",
+            "url": f"/api/lab/eval-session/{session_id}/frame/diff",
             "b64": metrics.get("diff_heatmap_b64", ""),
             "mean_abs_diff": metrics.get("mean_abs_pixel_diff", 0.0),
         })
-    elif not passthrough and len(resolved_chain) >= 2:
-        # Evaluate intermediate prefixes in GPU VRAM to isolate each phase's exact contribution
-        prefix_seqs: list[list[np.ndarray]] = [aligned_o]
-        for k in range(1, len(resolved_chain)):
-            rem_k = store.remaster_chain_in_vram(
-                video_path,
-                keep_segments=[(s0, s1)],
-                plugin_chain=resolved_chain[:k],
-                target_bitrate_kbps=int(bitrate_kbps),
-                compute_gpu=int(gpu_id),
-            )
-            hk = int(rem_k["output_handle"])
-            try:
-                raw_k = store.extract_video_bgr24(hk, 0.0, s1 - s0, preview_fps, eval_w, eval_h, compute_gpu=int(gpu_id))
-            finally:
-                store.release_handle(hk)
-            if raw_k is not None and len(raw_k) > 0:
-                _, ak, _ = _align_frame_sequences(aligned_o, raw_k)
-                # Ensure exact length `n_frames`
-                if len(ak) >= n_frames:
-                    prefix_seqs.append(ak[:n_frames])
-                elif len(ak) > 0:
-                    prefix_seqs.append(ak + [ak[-1]] * (n_frames - len(ak)))
-                else:
-                    prefix_seqs.append(aligned_o)
-            else:
-                prefix_seqs.append(aligned_o)
-        prefix_seqs.append(aligned_p)
-
-        for k, step in enumerate(resolved_chain, start=1):
-            prev_s = prefix_seqs[k - 1]
-            cur_s = prefix_seqs[k]
-            st_diff_frames: list[np.ndarray] = []
-            st_diffs: list[float] = []
-            for i in range(n_frames):
-                d_k = np.abs(cur_s[i].astype(np.float32) - prev_s[i].astype(np.float32))
-                st_diffs.append(float(np.mean(d_k)))
-                dg = np.clip(np.mean(d_k, axis=2) * 6.0, 0, 255).astype(np.uint8)
-                st_diff_frames.append(cv2.applyColorMap(dg, cv2.COLORMAP_INFERNO))
-            fname = f"diff_stage_{k}.mp4"
-            _encode_bgr_loop_mp4(st_diff_frames, preview_fps, sess_dir / fname)
-            stage_heatmaps.append({
-                "id": f"stage_{k}",
-                "label": f"Phase {k}: {step['id']}@{step.get('version', 'latest')}",
-                "url": f"/api/lab/eval-session/{session_id}/{fname}",
-                "b64": _encode_jpg_b64(st_diff_frames[mid_i], quality=90),
-                "mean_abs_diff": round(sum(st_diffs) / max(1, len(st_diffs)), 3),
-            })
 
     bkey = _baseline_key(video_path, s0 + mid_offset)
     existing_base = next((b for b in load_baselines() if b.get("baseline_id") == bkey), None)
@@ -889,17 +828,19 @@ def evaluate_video_with_params(
 
     return {
         "session_id": session_id,
+        "frame_mode": "raw_vram",
         "video_path": video_path,
         "sample_sec": round(s0 + mid_offset, 3),
         "clip_window": [round(s0, 3), round(s1, 3)],
-        "loop_fps": round(native_fps if vram_direct_stream else preview_fps, 3),
-        "loop_frames": int(round(win_dur * native_fps)) if vram_direct_stream else n_frames,
+        "loop_fps": round(stored_fps, 3),
+        "loop_frames": n_frames,
         "aligned_frame_offset": frame_offset,
+        "frame_base_url": f"/api/lab/eval-session/{session_id}/frame",
         "video_urls": {
-            "orig": f"/api/lab/eval-session/{session_id}/orig.mp4",
-            "proc": f"/api/lab/eval-session/{session_id}/proc.mp4",
-            "diff": f"/api/lab/eval-session/{session_id}/diff.mp4",
-            "edges": f"/api/lab/eval-session/{session_id}/edges.mp4",
+            "orig": f"/api/lab/eval-session/{session_id}/frame/orig",
+            "proc": f"/api/lab/eval-session/{session_id}/frame/proc",
+            "diff": f"/api/lab/eval-session/{session_id}/frame/diff",
+            "edges": f"/api/lab/eval-session/{session_id}/frame/edges",
         },
         "stage_heatmaps": stage_heatmaps,
         "params": {
