@@ -418,10 +418,11 @@ __global__ void compose_active_mask_kernel(
     int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= x1 || y >= y1 || x >= w || y >= h) return;
 
-    // Local 15x15 signed-gradient presence check: guarantees sub-parts of a hint mask
-    // (e.g. a transient banner above/beside the main BUG) are NEVER touched when absent!
+    // Local 15x15 signed-gradient check: suppress sub-regions with ZERO/negative match,
+    // while keeping full strength when ROI is confirmed active (even over bright backgrounds
+    // where a white/cream letter has lower local contrast!).
     float local_gate = hint_gate;
-    if (hint_gate > 0.02f && hint_mask[y * w + x] > 16) {
+    if (hint_gate > 0.02f && hint_gate < 0.70f && hint_mask[y * w + x] > 16) {
         float dot = 0.0f, cur_sq = 0.0f, ref_sq = 0.0f;
         for (int dy = -8; dy <= 8; dy += 2) {
             int ny = min(h - 2, max(1, y + dy));
@@ -442,7 +443,7 @@ __global__ void compose_active_mask_kernel(
         }
         if (ref_sq > 80.0f) {
             float lcorr = dot / sqrtf(fmaxf(1e-4f, cur_sq * ref_sq));
-            float t = clampf((lcorr - 0.12f) / 0.18f, 0.0f, 1.0f);
+            float t = clampf((lcorr - 0.04f) / 0.14f, 0.0f, 1.0f);
             local_gate *= (t * t * (3.0f - 2.0f * t));
         }
     }
@@ -752,7 +753,16 @@ __global__ void init_spatial_roi_uv_kernel(
     int uidx = uy * uw + ux;
     float ou = (float)cur_uv[uy * cur_uv_stride + (ux << 1)];
     float ov = (float)cur_uv[uy * cur_uv_stride + (ux << 1) + 1];
-    float m = active_mask[(uy << 1) * w + (ux << 1)];
+    // Sample max mask over the 2x2 luma block + 1px UV halo so 4:2:0 chroma bleed never leaves a colored rim!
+    int lx = ux << 1, ly = uy << 1;
+    float m = 0.0f;
+    for (int dy = -1; dy <= 2; ++dy) {
+        int ny = min(h - 1, max(0, ly + dy));
+        for (int dx = -1; dx <= 2; ++dx) {
+            int nx = min(w - 1, max(0, lx + dx));
+            m = fmaxf(m, active_mask[ny * w + nx]);
+        }
+    }
     if (m < 0.03f) {
         work_u0[uidx] = ou; work_u1[uidx] = ou;
         work_v0[uidx] = ov; work_v1[uidx] = ov;
@@ -821,7 +831,12 @@ __global__ void harmonic_step_uv_kernel(
     if (ux >= ux1 || uy >= uy1 || ux < 1 || uy < 1 || ux >= uw - 1 || uy >= uh - 1) return;
 
     int uidx = uy * uw + ux;
-    if (active_mask[(uy << 1) * w + (ux << 1)] < 0.03f) {
+    int lx = ux << 1, ly = uy << 1;
+    float m = fmaxf(
+        fmaxf(active_mask[ly * w + lx], active_mask[ly * w + min(w - 1, lx + 1)]),
+        fmaxf(active_mask[min(uh * 2 - 1, ly + 1) * w + lx], active_mask[min(uh * 2 - 1, ly + 1) * w + min(w - 1, lx + 1)])
+    );
+    if (m < 0.03f) {
         dst_u[uidx] = src_u[uidx];
         dst_v[uidx] = src_v[uidx];
         return;
@@ -1013,7 +1028,11 @@ __global__ void fuse_and_write_uv_kernel(
     int uy = uy0 + blockIdx.y * blockDim.y + threadIdx.y;
     if (ux >= ux1 || uy >= uy1 || ux >= uw || uy >= uh) return;
 
-    float m = active_mask[(uy << 1) * w + (ux << 1)];
+    int lx = ux << 1, ly = uy << 1;
+    float m = fmaxf(
+        fmaxf(active_mask[ly * w + lx], active_mask[ly * w + min(w - 1, lx + 1)]),
+        fmaxf(active_mask[min(uh * 2 - 1, ly + 1) * w + lx], active_mask[min(uh * 2 - 1, ly + 1) * w + min(w - 1, lx + 1)])
+    );
     if (m < 0.02f) return;
 
     int uidx = uy * uw + ux;

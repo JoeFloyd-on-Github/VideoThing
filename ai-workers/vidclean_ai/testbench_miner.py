@@ -394,7 +394,7 @@ def _encode_bgr_loop_mp4(frames: list[np.ndarray], fps: float, out_path: Path) -
         proc.stdin.close()
     except Exception:
         pass
-    proc.wait(timeout=30)
+    proc.wait(timeout=90)
 
 
 def _align_frame_sequences(
@@ -640,23 +640,29 @@ def evaluate_video_with_params(
     edge_frames: list[np.ndarray] = []
     per_frame: list[dict[str, Any]] = []
     stride_metrics = max(1, n_frames // 30)  # up to 30 detailed metric points across the loop
+    edge_stride = 3 if n_frames > 150 else 1
+    last_edge_split: np.ndarray | None = None
+    last_be_o, last_be_p = 0.0, 0.0
     for i in range(n_frames):
         ob, pb = aligned_o[i], aligned_p[i]
         diff = np.abs(pb.astype(np.float32) - ob.astype(np.float32))
         diff_gray = np.clip(np.mean(diff, axis=2) * 6.0, 0, 255).astype(np.uint8)
         diff_frames.append(cv2.applyColorMap(diff_gray, cv2.COLORMAP_INFERNO))
 
-        g_o = cv2.cvtColor(ob, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        g_p = cv2.cvtColor(pb, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        be_o, vis_o = _analyze_interlace_edges(g_o)
-        be_p, vis_p = _analyze_interlace_edges(g_p)
-        # Split edge visualization: Left = Original Bad Edges, Right = Processed Bad Edges
-        mid_x = vis_o.shape[1] // 2
-        edge_split = np.concatenate([vis_o[:, :mid_x], vis_p[:, mid_x:]], axis=1)
-        cv2.line(edge_split, (mid_x, 0), (mid_x, edge_split.shape[0] - 1), (248, 189, 56), 2)
-        edge_frames.append(edge_split)
+        need_metric = (i % stride_metrics == 0 or i == n_frames - 1)
+        if last_edge_split is None or (i % edge_stride == 0) or need_metric:
+            g_o = cv2.cvtColor(ob, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            g_p = cv2.cvtColor(pb, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            be_o, vis_o = _analyze_interlace_edges(g_o)
+            be_p, vis_p = _analyze_interlace_edges(g_p)
+            mid_x = vis_o.shape[1] // 2
+            edge_split = np.concatenate([vis_o[:, :mid_x], vis_p[:, mid_x:]], axis=1)
+            cv2.line(edge_split, (mid_x, 0), (mid_x, edge_split.shape[0] - 1), (248, 189, 56), 2)
+            last_edge_split = edge_split
+            last_be_o, last_be_p = be_o, be_p
+        edge_frames.append(last_edge_split)
 
-        if i % stride_metrics == 0 or i == n_frames - 1:
+        if need_metric:
             sb = _sharpness_metric(g_o)
             sa = _sharpness_metric(g_p)
             mse_i = float(np.mean(diff ** 2))
@@ -668,8 +674,8 @@ def evaluate_video_with_params(
                 "sharpness_retention_pct": round(100.0 * sa / max(1e-3, sb), 2),
                 "comb_before": _comb_metric(g_o),
                 "comb_after": _comb_metric(g_p),
-                "bad_edge_before_pct": be_o,
-                "bad_edge_after_pct": be_p,
+                "bad_edge_before_pct": last_be_o,
+                "bad_edge_after_pct": last_be_p,
                 "block_before": _block_metric(g_o),
                 "block_after": _block_metric(g_p),
             })
@@ -697,15 +703,21 @@ def evaluate_video_with_params(
 
     color_tone = _compute_color_tone_stats(aligned_o[mid_i], aligned_p[mid_i])
 
-    # Encode 4 frame-exact synchronized MP4 loops for native-FPS browser playback
+    # Encode 4 frame-exact synchronized MP4 loops in parallel for fast browser playback
     _cleanup_old_eval_sessions(keep=8)
     session_id = uuid.uuid4().hex[:16]
     sess_dir = _EVAL_SESSIONS_DIR / session_id
     sess_dir.mkdir(parents=True, exist_ok=True)
-    _encode_bgr_loop_mp4(aligned_o, preview_fps, sess_dir / "orig.mp4")
-    _encode_bgr_loop_mp4(aligned_p, preview_fps, sess_dir / "proc.mp4")
-    _encode_bgr_loop_mp4(diff_frames, preview_fps, sess_dir / "diff.mp4")
-    _encode_bgr_loop_mp4(edge_frames, preview_fps, sess_dir / "edges.mp4")
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as enc_ex:
+        futs = [
+            enc_ex.submit(_encode_bgr_loop_mp4, aligned_o, preview_fps, sess_dir / "orig.mp4"),
+            enc_ex.submit(_encode_bgr_loop_mp4, aligned_p, preview_fps, sess_dir / "proc.mp4"),
+            enc_ex.submit(_encode_bgr_loop_mp4, diff_frames, preview_fps, sess_dir / "diff.mp4"),
+            enc_ex.submit(_encode_bgr_loop_mp4, edge_frames, preview_fps, sess_dir / "edges.mp4"),
+        ]
+        for fut in futs:
+            fut.result()
 
     # Per-phase heatmaps: End-of-Chain cumulative + isolated delta for every phase in the plugin chain
     stage_heatmaps: list[dict[str, Any]] = [

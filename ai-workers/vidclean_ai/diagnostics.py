@@ -644,7 +644,7 @@ def prepare_bug_hints_for_video(
             if isinstance(bb, list) and len(bb) == 4:
                 approved_boxes.append((int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])))
 
-    cache_key_src = f"v2|{video_path}|{size_bytes}|{approved_boxes}"
+    cache_key_src = f"v3|{video_path}|{size_bytes}|{approved_boxes}"
     cache_key = hashlib.sha256(cache_key_src.encode("utf-8")).hexdigest()[:20]
     cache_dir = Path("/tmp/vidclean_bug_priors") / cache_key
     hints_json_path = cache_dir / "hints.json"
@@ -778,9 +778,9 @@ def prepare_bug_hints_for_video(
         if int(edge_bin.sum()) < 60:
             continue
 
-        # Close thin letter interiors (7x7) and dilate 2px (5x5) for anti-aliasing halo
+        # Close thin letter interiors (7x7) and dilate 3px (7x7) to cover H.264 ringing & 4:2:0 chroma halo
         stroke = cv2.morphologyEx(edge_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-        stroke = cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=1)
+        stroke = cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
         n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(stroke, connectivity=8)
         clean_mask = np.zeros_like(stroke)
         for l in range(1, n_lbl):
