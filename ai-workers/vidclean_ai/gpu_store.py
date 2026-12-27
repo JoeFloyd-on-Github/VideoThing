@@ -163,6 +163,14 @@ class GpuVideoStore:
                 lib.vidclean_eval_raw_release.argtypes = [ctypes.c_int64]
                 lib.vidclean_eval_raw_release.restype = None
 
+            if hasattr(lib, "vidclean_eval_raw_release_all"):
+                lib.vidclean_eval_raw_release_all.argtypes = []
+                lib.vidclean_eval_raw_release_all.restype = None
+
+            if hasattr(lib, "vidclean_release_all_vram"):
+                lib.vidclean_release_all_vram.argtypes = []
+                lib.vidclean_release_all_vram.restype = None
+
             lib.vidclean_flush_buffer_to_file.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_double]
             lib.vidclean_flush_buffer_to_file.restype = ctypes.c_int
 
@@ -485,6 +493,58 @@ class GpuVideoStore:
     def release_raw_eval_session(self, raw_session_id: int) -> None:
         if self._lib and hasattr(self._lib, "vidclean_eval_raw_release"):
             self._lib.vidclean_eval_raw_release(ctypes.c_int64(int(raw_session_id)))
+
+    def release_all_vram(self, keep_live_streams: bool = False) -> dict[str, Any]:
+        """
+        Free GPU VRAM buffers (ingested source videos, raw Lab eval sessions, and optionally
+        live master download streams) across all GPUs.
+        """
+        released_sources = 0
+        released_streams = 0
+        if not self._lib:
+            return {"released_sources": 0, "released_streams": 0}
+
+        if not keep_live_streams:
+            with self._lock:
+                released_sources = len(self._handles)
+                released_streams = len(self._live_master_streams)
+                self._handles.clear()
+                self._handle_meta.clear()
+                self._live_master_streams.clear()
+            if hasattr(self._lib, "vidclean_release_all_vram"):
+                self._lib.vidclean_release_all_vram()
+            else:
+                if hasattr(self._lib, "vidclean_eval_raw_release_all"):
+                    self._lib.vidclean_eval_raw_release_all()
+        else:
+            # Release all raw eval sessions + all ingested source files, keeping only active remote master streams
+            if hasattr(self._lib, "vidclean_eval_raw_release_all"):
+                self._lib.vidclean_eval_raw_release_all()
+            with self._lock:
+                live_handles = {int(v["handle"]) for v in self._live_master_streams.values() if v.get("handle")}
+                to_drop = [(p, h) for p, h in list(self._handles.items()) if int(h) not in live_handles]
+                for p, h in to_drop:
+                    self._handles.pop(p, None)
+                    self._handle_meta.pop(int(h), None)
+            for _, h in to_drop:
+                try:
+                    self._lib.vidclean_release_buffer(int(h))
+                    released_sources += 1
+                except Exception:
+                    pass
+
+        try:
+            from . import testbench_miner
+            testbench_miner._RAW_VRAM_SESSIONS.clear()
+            testbench_miner._RAW_VRAM_ORDER.clear()
+            testbench_miner._VRAM_EVAL_SESSIONS.clear()
+            testbench_miner._VRAM_EVAL_ORDER.clear()
+        except Exception:
+            pass
+
+        import gc
+        gc.collect()
+        return {"released_sources": released_sources, "released_streams": released_streams}
 
     def scan_syntax_from_vram(self, video_path: str, prefer_storage_gpu: int = -1) -> dict[str, Any]:
         """Run zero-disk C++ bitstream syntax + PTS gap scan + deterministic stream_uid from VRAM."""

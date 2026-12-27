@@ -1326,14 +1326,41 @@ export default function App() {
           gap: 12,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Zap size={18} color="#38bdf8" />
             <span style={{ fontWeight: 800, fontSize: 15, letterSpacing: 0.4 }}>VidClean v2</span>
           </div>
-          <span className="mono" style={{ fontSize: 10, color: '#38bdf8', background: 'rgba(56,189,248,0.12)', padding: '2px 6px', borderRadius: 4 }}>
-            GPU VRAM
-          </span>
+          <button
+            type="button"
+            className="mono"
+            title="Release all GPU VRAM buffers (ingested videos, rendered streams, Lab eval sessions)"
+            onClick={async () => {
+              setBusyMsg('Releasing GPU VRAM...');
+              try {
+                const r = await fetch('/api/system/release-vram', { method: 'POST' });
+                if (r.ok) {
+                  setBusyMsg('All GPU VRAM released.');
+                  setTimeout(() => setBusyMsg(''), 2500);
+                } else {
+                  setBusyMsg('Failed to release VRAM.');
+                }
+              } catch {
+                setBusyMsg('Failed to release VRAM.');
+              }
+            }}
+            style={{
+              fontSize: 10,
+              color: '#38bdf8',
+              background: 'rgba(56,189,248,0.12)',
+              border: '1px solid rgba(56,189,248,0.3)',
+              padding: '3px 7px',
+              borderRadius: 4,
+              cursor: 'pointer',
+            }}
+          >
+            Release VRAM
+          </button>
         </div>
 
         <button

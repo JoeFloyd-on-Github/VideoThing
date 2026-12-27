@@ -409,6 +409,15 @@ void vidclean_eval_raw_release(int64_t raw_session_id) {
     vidclean::eval_raw_vram_release(raw_session_id);
 }
 
+void vidclean_eval_raw_release_all(void) {
+    vidclean::eval_raw_vram_release_all();
+}
+
+void vidclean_release_all_vram(void) {
+    vidclean::eval_raw_vram_release_all();
+    vidclean::TieredVideoStore::instance().release_all();
+}
+
 void vidclean_request_cancel(void) {
     vidclean::request_gpu_remaster_cancel();
 }

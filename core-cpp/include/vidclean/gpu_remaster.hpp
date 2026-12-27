@@ -163,6 +163,7 @@ bool eval_raw_vram_get_frame_bgr(
 );
 
 void eval_raw_vram_release(int64_t raw_session_id);
+void eval_raw_vram_release_all();
 
 // Thread-safe atomic cancellation signal for active in-process GPU VRAM remaster loops.
 void request_gpu_remaster_cancel();

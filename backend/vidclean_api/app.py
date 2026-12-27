@@ -2434,6 +2434,21 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.post("/api/system/release-vram")
+def release_all_vram_endpoint() -> dict[str, Any]:
+    """Release all GPU VRAM buffers (ingested source videos, raw Lab eval sessions, and live master streams)."""
+    from vidclean_ai.gpu_store import GpuVideoStore
+
+    store = GpuVideoStore.instance()
+    stats = store.release_all_vram(keep_live_streams=False)
+    gpus = _query_gpu_telemetry()
+    return {
+        "ok": True,
+        **stats,
+        "gpus": gpus,
+    }
+
+
 @app.get("/api/lab/eval-session/{session_id}/frame/{which}/{frame_idx}.jpg")
 def lab_get_eval_raw_frame(session_id: str, which: str, frame_idx: int, w: int = 1280):
     """Serve an exact uncompressed frame (orig, proc, diff, edges) directly from GPU VRAM (<4 ms, zero MP4!)."""

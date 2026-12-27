@@ -1923,18 +1923,35 @@ def run_group_pipeline(
         pending = sum(1 for d in state["difficult_judgments"] if d["status"] == "pending")
         final_status = "READY_FOR_SIGNOFF" if (pending == 0 and lipsync_report["overall_passed"]) else "NEEDS_REVIEW"
         db.update_group_status(group_id, final_status, "ready_for_review", 100.0, base_version_id=base_vid, last_error=None)
-        emit("ready_for_review", "Master assembled & Lip-Sync Proof stored in SQLite. Ready for review.", 100.0)
+        emit("ready_for_review", "Master assembled & Lip-Sync Proof stored in SQLite. Releasing GPU VRAM...", 100.0)
         clear_live_telemetry(group_id)
+
+        # Automatically release all GPU VRAM once the full pipeline is done (preserving only an active remote stream if any)
+        try:
+            from .gpu_store import GpuVideoStore
+            GpuVideoStore.instance().release_all_vram(keep_live_streams=bool(keep_vram_handle_for_stream))
+        except Exception:
+            pass
 
         return db.load_full_group_state(group_id)  # type: ignore[return-value]
 
     except PipelineCancelled:
         clear_live_telemetry(group_id)
+        try:
+            from .gpu_store import GpuVideoStore
+            GpuVideoStore.instance().release_all_vram(keep_live_streams=True)
+        except Exception:
+            pass
         db.mark_interrupted_runs(group_id)
         db.update_group_status(group_id, "CANCELLED", "cancelled", 0.0, last_error="Stopped by user")
         return db.load_full_group_state(group_id)  # type: ignore[return-value]
     except Exception as exc:
         clear_live_telemetry(group_id)
+        try:
+            from .gpu_store import GpuVideoStore
+            GpuVideoStore.instance().release_all_vram(keep_live_streams=True)
+        except Exception:
+            pass
         db.mark_interrupted_runs(group_id)
         db.update_group_status(group_id, "FAILED", last_error=str(exc))
         raise

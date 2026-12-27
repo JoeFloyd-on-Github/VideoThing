@@ -456,6 +456,28 @@ export default function App() {
               {(g.mem_used_mb / 1024).toFixed(1)}/{(g.mem_total_mb / 1024).toFixed(0)} GB · {g.temp_c}°C
             </div>
           ))}
+          <button
+            className="btn"
+            title="Release all GPU VRAM buffers (ingested videos & raw evaluation sessions)"
+            onClick={async () => {
+              setStatusMsg('Releasing all GPU VRAM...');
+              try {
+                const r = await fetch('/api/system/release-vram', { method: 'POST' });
+                if (r.ok) {
+                  const data = await r.json();
+                  if (Array.isArray(data.gpus)) setGpus(data.gpus);
+                  setStatusMsg('All GPU VRAM released.');
+                } else {
+                  setStatusMsg('Failed to release VRAM.');
+                }
+              } catch {
+                setStatusMsg('Failed to release VRAM.');
+              }
+            }}
+            style={{ borderColor: 'rgba(245,158,11,0.45)', color: '#fde68a' }}
+          >
+            Release VRAM
+          </button>
           <button className="btn" onClick={refreshAll}>
             <RefreshCw size={13} /> Refresh
           </button>

@@ -1195,4 +1195,13 @@ void eval_raw_vram_release(int64_t raw_session_id) {
     }
 }
 
+void eval_raw_vram_release_all() {
+    std::lock_guard<std::mutex> lk(g_raw_eval_mu);
+    for (auto& kv : g_raw_eval_sessions) {
+        free_raw_eval_session(kv.second);
+    }
+    g_raw_eval_sessions.clear();
+    g_raw_eval_order.clear();
+}
+
 } // namespace vidclean
