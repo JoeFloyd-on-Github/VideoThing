@@ -5,6 +5,7 @@ import {
   AudioWaveform,
   CheckCircle2,
   Cpu,
+  Download,
   Film,
   Layers,
   Loader2,
@@ -16,6 +17,7 @@ import {
   Sliders,
   Square,
   Trash2,
+  Upload,
   Zap,
 } from 'lucide-react';
 import AddGroupModal from './AddGroupModal';
@@ -670,6 +672,7 @@ export default function App() {
     total_matches: number;
   } | null>(null);
   const [adFpIndexing, setAdFpIndexing] = useState(false);
+  const adFpImportInputRef = useRef<HTMLInputElement | null>(null);
   const [diagData, setDiagData] = useState<any>(null);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagOpts, setDiagOpts] = useState({ run_syntax: true, run_dropouts: true, run_bugs: true });
@@ -1088,6 +1091,44 @@ export default function App() {
       setBusyMsg(`Ad audio indexing failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setAdFpIndexing(false);
+    }
+  };
+
+  const exportAdFpPack = () => {
+    window.location.href = '/api/commercial-fingerprints/export?compress=true';
+    setBusyMsg(`Exporting portable commercial fingerprint pack (${adFpStats?.total_spots ?? 0} spots)...`);
+  };
+
+  const importAdFpPack = async (file: File) => {
+    if (adFpIndexing) return;
+    setAdFpIndexing(true);
+    setBusyMsg(`Importing portable commercial fingerprint pack (${file.name})...`);
+    try {
+      const buf = await file.arrayBuffer();
+      const r = await fetch(
+        `/api/commercial-fingerprints/import?source_tag=${encodeURIComponent(file.name.slice(0, 48))}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: buf,
+        },
+      );
+      if (!r.ok) {
+        const txt = await r.text();
+        setBusyMsg(`Import failed (HTTP ${r.status}): ${txt.slice(0, 200)}`);
+        return;
+      }
+      const d = await r.json();
+      if (d?.db_stats) setAdFpStats(d.db_stats);
+      else await fetchAdFpStats();
+      setBusyMsg(
+        `Imported ${d.imported_new ?? 0} new ad spots (${d.deduplicated ?? 0} already known, ${d.skipped ?? 0} skipped) · DB total: ${d.db_stats?.total_spots ?? '?'} spots.`,
+      );
+    } catch (e) {
+      setBusyMsg(`Import failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setAdFpIndexing(false);
+      if (adFpImportInputRef.current) adFpImportInputRef.current.value = '';
     }
   };
 
@@ -1836,6 +1877,34 @@ export default function App() {
                           ? 'Indexing Ads...'
                           : `Index Verified Cuts (DB: ${adFpStats?.total_spots ?? 0})`}
                       </button>
+                      <button
+                        className="btn btn-ghost"
+                        onClick={exportAdFpPack}
+                        disabled={adFpIndexing || !adFpStats || adFpStats.total_spots === 0}
+                        title="Export portable, privacy-preserving .vidclean-ads.json.gz commercial fingerprint pack"
+                        style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, borderColor: 'rgba(167,139,250,0.35)', color: '#c4b5fd' }}
+                      >
+                        <Download size={13} /> Export DB
+                      </button>
+                      <button
+                        className="btn btn-ghost"
+                        onClick={() => adFpImportInputRef.current?.click()}
+                        disabled={adFpIndexing}
+                        title="Import and merge a portable .vidclean-ads.json.gz or .json commercial fingerprint pack"
+                        style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, borderColor: 'rgba(167,139,250,0.35)', color: '#c4b5fd' }}
+                      >
+                        <Upload size={13} /> Import DB
+                      </button>
+                      <input
+                        ref={adFpImportInputRef}
+                        type="file"
+                        accept=".gz,.json"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) importAdFpPack(f);
+                        }}
+                      />
                       <button
                         className="btn btn-ghost"
                         onClick={() => runCommercialRecheck(false)}

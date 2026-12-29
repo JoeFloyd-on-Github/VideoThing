@@ -18,15 +18,21 @@ Workflow:
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import json
+import shutil
 import subprocess
 import time
 from collections import defaultdict
+from datetime import datetime, timezone
 from typing import Any
 
 import numpy as np
 
 from .db import VidCleanDB
+
+PORTABLE_PACK_SCHEMA = "vidclean_ad_fp_v1"
 
 SAMPLE_RATE = 8000
 N_FFT = 512
@@ -428,11 +434,12 @@ def index_verified_commercials(
                 })
                 continue
 
-            h_key = hashlib.sha256(
-                f"{group_id}|{b_idx}|{s_idx}|{sp['start_sec']:.2f}|{len(landmarks)}".encode("utf-8")
-            ).hexdigest()[:14]
+            # Content-based ID from sorted landmarks + duration so identical spots across machines share an ID
+            sig_sample = ",".join(f"{h}:{ob}" for h, ob, _ in landmarks[:64])
+            h_key = hashlib.sha256(f"{sp_dur:.1f}|{len(landmarks)}|{sig_sample}".encode("utf-8")).hexdigest()[:14]
             ad_fp_id = f"ad_{h_key}"
             label = f"{int(round(sp_dur))}s spot ({sp['boundary_kind'].replace('_', ' ')})"
+            cprint = compute_chromaprint(sp_pcm)
             db.save_commercial_fingerprint(
                 ad_fp_id=ad_fp_id,
                 source_group_id=group_id,
@@ -443,6 +450,7 @@ def index_verified_commercials(
                 boundary_kind=str(sp["boundary_kind"]),
                 hashes=landmarks,
                 label=label,
+                chromaprint=cprint,
             )
             meta_map[ad_fp_id] = {
                 "ad_fp_id": ad_fp_id,
@@ -705,4 +713,191 @@ def apply_commercial_fingerprint_matches(
         "snapped_breaks": snapped_count,
         "rescued_breaks": rescued_count,
         "matched_spots": len(matched_spots),
+    }
+
+
+def compute_chromaprint(pcm_8k: np.ndarray) -> str:
+    """
+    Compute an optional standard Chromaprint (AcoustID) signature via `fpcalc` if installed.
+    Returns empty string if `fpcalc` is not available on the host.
+    """
+    fpcalc_bin = shutil.which("fpcalc")
+    if not fpcalc_bin or pcm_8k is None or len(pcm_8k) < SAMPLE_RATE:
+        return ""
+    try:
+        pcm_s16 = np.clip(pcm_8k * 32767.0, -32768.0, 32767.0).astype("<i2").tobytes()
+        res = subprocess.run(
+            [fpcalc_bin, "-rate", str(SAMPLE_RATE), "-channels", "1", "-format", "s16le", "-json", "-"],
+            input=pcm_s16,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout:
+            data = json.loads(res.stdout.decode("utf-8", errors="ignore"))
+            return str(data.get("fingerprint") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def export_commercial_fingerprint_pack(db: VidCleanDB) -> dict[str, Any]:
+    """
+    Export the local commercial fingerprint library into a self-contained, privacy-preserving
+    portable pack (`vidclean_ad_fp_v1`). Contains only non-reversible audio hashes, optional
+    Chromaprint signatures, durations, and boundary tags — zero audio/video or local file paths.
+    """
+    raw_spots = db.export_all_commercial_fingerprints()
+    portable_spots: list[dict[str, Any]] = []
+    total_hashes = 0
+    for sp in raw_spots:
+        hashes = sp.get("hashes") or []
+        total_hashes += len(hashes)
+        portable_spots.append({
+            "ad_fp_id": str(sp["ad_fp_id"]),
+            "duration_sec": round(float(sp.get("duration_sec") or 0.0), 3),
+            "boundary_kind": str(sp.get("boundary_kind") or "middle"),
+            "label": str(sp.get("label") or ""),
+            "seen_count": int(sp.get("seen_count") or 1),
+            "chromaprint": str(sp.get("chromaprint") or ""),
+            "hashes": hashes,  # list of [hash_int, offset_bin, zone]
+        })
+
+    return {
+        "schema": PORTABLE_PACK_SCHEMA,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "fingerprint_spec": {
+            "sample_rate": SAMPLE_RATE,
+            "n_fft": N_FFT,
+            "hop_length": HOP_LENGTH,
+            "band_edges": [list(b) for b in BAND_EDGES],
+            "boundary_zone_sec": 5.5,
+        },
+        "spot_count": len(portable_spots),
+        "hash_count": total_hashes,
+        "spots": portable_spots,
+    }
+
+
+def export_commercial_fingerprint_pack_bytes(db: VidCleanDB, compress: bool = True) -> bytes:
+    """Serialize portable commercial fingerprint pack to UTF-8 JSON or gzipped JSON bytes."""
+    pack = export_commercial_fingerprint_pack(db)
+    raw = json.dumps(pack, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return gzip.compress(raw, compresslevel=6) if compress else raw
+
+
+def import_commercial_fingerprint_pack(
+    payload: dict[str, Any] | bytes | str,
+    db: VidCleanDB,
+    source_tag: str = "imported_pack",
+) -> dict[str, Any]:
+    """
+    Import and merge a portable commercial fingerprint pack (`.vidclean-ads.json.gz` or `.json`)
+    into the local SQLite database with full ID + acoustic-hash deduplication.
+    """
+    t0 = time.time()
+    if isinstance(payload, (bytes, bytearray)):
+        raw_bytes = bytes(payload)
+        if len(raw_bytes) >= 2 and raw_bytes[:2] == b"\x1f\x8b":
+            raw_bytes = gzip.decompress(raw_bytes)
+        data = json.loads(raw_bytes.decode("utf-8"))
+    elif isinstance(payload, str):
+        data = json.loads(payload)
+    elif isinstance(payload, dict):
+        data = payload
+    else:
+        raise ValueError("Unsupported fingerprint pack payload type")
+
+    schema = str(data.get("schema") or "")
+    if schema != PORTABLE_PACK_SCHEMA:
+        raise ValueError(f"Unsupported commercial fingerprint pack schema: {schema!r} (expected {PORTABLE_PACK_SCHEMA!r})")
+
+    spots = data.get("spots")
+    if not isinstance(spots, list):
+        raise ValueError("Invalid commercial fingerprint pack: 'spots' must be a list")
+
+    meta_map = db.get_commercial_fp_metadata_map()
+    imported_new = 0
+    deduplicated = 0
+    skipped = 0
+    hashes_added = 0
+
+    for idx, sp in enumerate(spots):
+        if not isinstance(sp, dict):
+            skipped += 1
+            continue
+        raw_hashes = sp.get("hashes") or []
+        if not isinstance(raw_hashes, list) or len(raw_hashes) < 10:
+            skipped += 1
+            continue
+
+        landmarks: list[tuple[int, int, str]] = []
+        for item in raw_hashes:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                z = str(item[2]) if len(item) >= 3 and str(item[2]) in ("start", "mid", "end") else "mid"
+                landmarks.append((int(item[0]), int(item[1]), z))
+        if len(landmarks) < 10:
+            skipped += 1
+            continue
+
+        ad_fp_id = str(sp.get("ad_fp_id") or "").strip()
+        dur_sec = float(sp.get("duration_sec") or 0.0)
+        if dur_sec < 3.0:
+            skipped += 1
+            continue
+
+        # 1. Exact ID deduplication
+        if ad_fp_id and ad_fp_id in meta_map:
+            db.increment_commercial_fp_seen(ad_fp_id)
+            deduplicated += 1
+            continue
+
+        # 2. Acoustic hash deduplication (merges identical spots created on other machines)
+        dup_id = _find_duplicate_spot_in_db(landmarks, db, meta_map)
+        if dup_id is not None:
+            db.increment_commercial_fp_seen(dup_id)
+            deduplicated += 1
+            continue
+
+        if not ad_fp_id:
+            sig_sample = ",".join(f"{h}:{ob}" for h, ob, _ in landmarks[:64])
+            ad_fp_id = f"ad_{hashlib.sha256(f'{dur_sec:.1f}|{len(landmarks)}|{sig_sample}'.encode('utf-8')).hexdigest()[:14]}"
+
+        boundary_kind = str(sp.get("boundary_kind") or "middle")
+        label = str(sp.get("label") or f"{int(round(dur_sec))}s imported spot")
+        cprint = str(sp.get("chromaprint") or "")
+        seen_cnt = max(1, int(sp.get("seen_count") or 1))
+
+        db.save_commercial_fingerprint(
+            ad_fp_id=ad_fp_id,
+            source_group_id=source_tag,
+            source_break_idx=idx,
+            duration_sec=round(dur_sec, 3),
+            start_in_source_sec=0.0,
+            end_in_source_sec=round(dur_sec, 3),
+            boundary_kind=boundary_kind,
+            hashes=landmarks,
+            label=label,
+            chromaprint=cprint,
+            seen_count=seen_cnt,
+        )
+        meta_map[ad_fp_id] = {
+            "ad_fp_id": ad_fp_id,
+            "duration_sec": round(dur_sec, 3),
+            "landmark_count": len(landmarks),
+            "boundary_kind": boundary_kind,
+        }
+        imported_new += 1
+        hashes_added += len(landmarks)
+
+    return {
+        "ok": True,
+        "schema": PORTABLE_PACK_SCHEMA,
+        "imported_new": imported_new,
+        "deduplicated": deduplicated,
+        "skipped": skipped,
+        "hashes_added": hashes_added,
+        "elapsed_sec": round(time.time() - t0, 3),
+        "db_stats": db.get_commercial_fp_stats(),
     }

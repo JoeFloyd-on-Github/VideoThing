@@ -211,6 +211,7 @@ class VidCleanDB:
                     seen_count INTEGER NOT NULL DEFAULT 1,
                     match_count INTEGER NOT NULL DEFAULT 0,
                     label TEXT NOT NULL DEFAULT '',
+                    chromaprint TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -227,6 +228,10 @@ class VidCleanDB:
                 CREATE INDEX IF NOT EXISTS idx_comm_fp_ad ON commercial_fp_hashes(ad_fp_id);
                 """
             )
+            # Safe schema migration for existing DBs without chromaprint column
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(commercial_fingerprints)").fetchall()}
+            if "chromaprint" not in cols:
+                conn.execute("ALTER TABLE commercial_fingerprints ADD COLUMN chromaprint TEXT NOT NULL DEFAULT ''")
 
     # === Crash / Interruption Recovery Helpers ===
     def mark_interrupted_runs(self, group_id: str | None = None) -> int:
@@ -1010,6 +1015,8 @@ class VidCleanDB:
         boundary_kind: str,
         hashes: list[tuple[int, int, str]],
         label: str = "",
+        chromaprint: str = "",
+        seen_count: int = 1,
     ) -> None:
         """Persist a known commercial spot and its (hash_int, offset_bin, zone) audio landmarks."""
         now = _now_iso()
@@ -1019,8 +1026,8 @@ class VidCleanDB:
                 INSERT OR REPLACE INTO commercial_fingerprints (
                     ad_fp_id, source_group_id, source_break_idx, duration_sec,
                     start_in_source_sec, end_in_source_sec, boundary_kind,
-                    landmark_count, seen_count, match_count, label, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)
+                    landmark_count, seen_count, match_count, label, chromaprint, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
                 """,
                 (
                     ad_fp_id,
@@ -1031,7 +1038,9 @@ class VidCleanDB:
                     float(end_in_source_sec),
                     str(boundary_kind),
                     len(hashes),
+                    max(1, int(seen_count)),
                     str(label),
+                    str(chromaprint or ""),
                     now,
                     now,
                 ),
@@ -1130,3 +1139,24 @@ class VidCleanDB:
             cur = conn.execute("DELETE FROM commercial_fingerprints")
             conn.commit()
             return cur.rowcount
+
+    def export_all_commercial_fingerprints(self) -> list[dict[str, Any]]:
+        """Export every commercial spot with its compact (hash_int, offset_bin, zone) landmarks."""
+        with self._connect() as conn:
+            spot_rows = conn.execute(
+                "SELECT * FROM commercial_fingerprints ORDER BY created_at ASC, ad_fp_id ASC"
+            ).fetchall()
+            hash_rows = conn.execute(
+                "SELECT ad_fp_id, hash_int, offset_bin, zone FROM commercial_fp_hashes ORDER BY ad_fp_id, offset_bin"
+            ).fetchall()
+        by_ad: dict[str, list[list[Any]]] = {}
+        for hr in hash_rows:
+            by_ad.setdefault(str(hr["ad_fp_id"]), []).append(
+                [int(hr["hash_int"]), int(hr["offset_bin"]), str(hr["zone"])]
+            )
+        out: list[dict[str, Any]] = []
+        for sr in spot_rows:
+            d = dict(sr)
+            d["hashes"] = by_ad.get(str(d["ad_fp_id"]), [])
+            out.append(d)
+        return out

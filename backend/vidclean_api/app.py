@@ -2469,6 +2469,44 @@ def list_commercial_fingerprints_endpoint(limit: int = 100) -> dict[str, Any]:
     }
 
 
+@app.get("/api/commercial-fingerprints/export")
+def export_commercial_fingerprints_endpoint(compress: bool = True):
+    """Export the commercial fingerprint DB as a portable, privacy-preserving `.vidclean-ads.json.gz` (or `.json`) pack."""
+    from vidclean_ai.commercial_fingerprints import export_commercial_fingerprint_pack_bytes
+
+    payload = export_commercial_fingerprint_pack_bytes(db, compress=compress)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+    if compress:
+        fname = f"vidclean-commercial-db-{stamp}.vidclean-ads.json.gz"
+        return Response(
+            content=payload,
+            media_type="application/gzip",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+    fname = f"vidclean-commercial-db-{stamp}.vidclean-ads.json"
+    return Response(
+        content=payload,
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.post("/api/commercial-fingerprints/import")
+async def import_commercial_fingerprints_endpoint(request: Request, source_tag: str = "imported_pack") -> dict[str, Any]:
+    """Import and merge a portable `.vidclean-ads.json.gz` or `.json` commercial fingerprint pack (deduplicated)."""
+    from vidclean_ai.commercial_fingerprints import import_commercial_fingerprint_pack
+
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty fingerprint pack payload")
+    try:
+        return import_commercial_fingerprint_pack(raw, db, source_tag=source_tag)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to parse commercial fingerprint pack: {e}")
+
+
 @app.post("/api/groups/{group_id}/index-commercial-fingerprints")
 def index_group_commercial_fingerprints(group_id: str) -> dict[str, Any]:
     """Segment this group's human-verified commercial breaks into 10/15/30/60s spots and index their audio fingerprints."""
