@@ -666,6 +666,15 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
 
     def _worker() -> None:
         try:
+            # Automatically index human-verified commercial cuts into Known Commercial Audio Fingerprint DB
+            try:
+                v0_c = (g.get("versions") or [{}])[0]
+                verified_ads = list(v0_c.get("commercials") or [])
+                if verified_ads and rec_paths:
+                    from vidclean_ai.commercial_fingerprints import index_verified_commercials
+                    index_verified_commercials(group_id, rec_paths[0], verified_ads, db)
+            except Exception:
+                pass
             run_group_pipeline(
                 group_id=group_id,
                 title=g["title"],
@@ -1557,6 +1566,22 @@ def recheck_group_commercials(group_id: str, body: dict[str, Any] | None = None)
     det_dur = float(raw.get("duration_sec") or 0.0)
     dom_bug = str(raw.get("dominant_bug_name") or "none")
 
+    # Enhance fresh detections with Known Commercial Audio Fingerprint DB matches
+    fp_match_summary: dict[str, Any] = {"snapped_breaks": 0, "rescued_breaks": 0, "matched_spots": 0}
+    try:
+        if int(db.get_commercial_fp_stats().get("total_spots") or 0) > 0:
+            from vidclean_ai.commercial_fingerprints import (
+                apply_commercial_fingerprint_matches,
+                match_known_commercials_in_video,
+            )
+            m_res = match_known_commercials_in_video(src_path, db, duration_sec=det_dur or 10800.0)
+            if m_res.get("matched_spots"):
+                detected_breaks, fp_match_summary = apply_commercial_fingerprint_matches(
+                    detected_breaks, m_res["matched_spots"]
+                )
+    except Exception:
+        pass
+
     # Compare saved cuts against fresh GPU detections
     matched_det_indices: set[int] = set()
     saved_reports: list[dict[str, Any]] = []
@@ -1706,6 +1731,7 @@ def recheck_group_commercials(group_id: str, body: dict[str, Any] | None = None)
             "source_duration_sec": round(det_dur, 2),
             "dominant_bug_corner": dom_bug,
             "elapsed_sec": round(float(raw.get("elapsed_sec") or 0.0), 2),
+            "fingerprint_match_summary": fp_match_summary,
         },
         "saved_cut_reports": saved_reports,
         "missed_breaks": missed_breaks,
@@ -2432,6 +2458,50 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/commercial-fingerprints")
+def list_commercial_fingerprints_endpoint(limit: int = 100) -> dict[str, Any]:
+    """List stats and indexed spots in the Known Commercial Audio Fingerprint DB."""
+    return {
+        "stats": db.get_commercial_fp_stats(),
+        "spots": db.list_commercial_fingerprints(limit=max(1, min(500, int(limit)))),
+    }
+
+
+@app.post("/api/groups/{group_id}/index-commercial-fingerprints")
+def index_group_commercial_fingerprints(group_id: str) -> dict[str, Any]:
+    """Segment this group's human-verified commercial breaks into 10/15/30/60s spots and index their audio fingerprints."""
+    from vidclean_ai.commercial_fingerprints import index_verified_commercials
+
+    g = db.load_full_group_state(group_id)
+    if not g or not (g.get("versions") or []):
+        raise HTTPException(status_code=404, detail="Group or source video not found")
+    v0 = g["versions"][0]
+    src_path = str(v0.get("path") or "")
+    if not _is_source_path_available(src_path):
+        raise HTTPException(
+            status_code=410,
+            detail="Source video file is no longer available (memory stream was freed or file moved).",
+        )
+    commercials = list(v0.get("commercials") or [])
+    if not commercials:
+        raise HTTPException(status_code=400, detail="No commercial breaks saved for this group yet")
+    return index_verified_commercials(group_id, src_path, commercials, db)
+
+
+@app.delete("/api/commercial-fingerprints/{ad_fp_id}")
+def delete_commercial_fingerprint_endpoint(ad_fp_id: str) -> dict[str, Any]:
+    ok = db.delete_commercial_fingerprint(ad_fp_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Commercial fingerprint not found")
+    return {"ok": True, "deleted": ad_fp_id, "stats": db.get_commercial_fp_stats()}
+
+
+@app.delete("/api/commercial-fingerprints")
+def clear_commercial_fingerprints_endpoint() -> dict[str, Any]:
+    n = db.clear_commercial_fingerprints()
+    return {"ok": True, "cleared_spots": n, "stats": db.get_commercial_fp_stats()}
 
 
 @app.post("/api/system/release-vram")

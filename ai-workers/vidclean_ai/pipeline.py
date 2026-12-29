@@ -1248,6 +1248,48 @@ def run_group_pipeline(
                         stream_progress_cb=_on_stage2_stream_progress,
                         dump_features_path=str(work_dir / "comdetect_features.json"),
                     )
+
+                    # Match against Known Commercial Audio Fingerprint DB (snaps exact boundaries & rescues missed breaks!)
+                    try:
+                        fp_stats = db.get_commercial_fp_stats()
+                        if int(fp_stats.get("total_spots") or 0) > 0:
+                            from .commercial_fingerprints import (
+                                apply_commercial_fingerprint_matches,
+                                match_known_commercials_in_video,
+                            )
+                            m_res = match_known_commercials_in_video(str(p), db, duration_sec=dur_s)
+                            if m_res.get("matched_spots"):
+                                refined_ads, fp_summary = apply_commercial_fingerprint_matches(
+                                    comm.get("commercials") or [],
+                                    m_res["matched_spots"],
+                                )
+                                comm["commercials"] = refined_ads
+                                comm["fingerprint_match_summary"] = fp_summary
+                                # Rebuild show_segments to match snapped/rescued breaks
+                                new_show: list[dict[str, Any]] = []
+                                cursor_t = 0.0
+                                for ad_i in refined_ads:
+                                    a_s = float(ad_i.get("start_sec") or 0.0)
+                                    a_e = float(ad_i.get("end_sec") or 0.0)
+                                    if a_s > cursor_t + 0.5:
+                                        new_show.append({
+                                            "act": len(new_show) + 1,
+                                            "start_sec": round(cursor_t, 3),
+                                            "end_sec": round(a_s, 3),
+                                            "duration_sec": round(a_s - cursor_t, 3),
+                                        })
+                                    cursor_t = max(cursor_t, a_e)
+                                if dur_s > cursor_t + 0.5:
+                                    new_show.append({
+                                        "act": len(new_show) + 1,
+                                        "start_sec": round(cursor_t, 3),
+                                        "end_sec": round(dur_s, 3),
+                                        "duration_sec": round(dur_s - cursor_t, 3),
+                                    })
+                                if new_show:
+                                    comm["show_segments"] = new_show
+                    except Exception:
+                        pass
                     boundary_calls = max(1, len(comm.get("commercials", [])) * 2)
                     total_steps = max(1, boundary_calls + len(vlm_defect_idxs))
 

@@ -198,6 +198,33 @@ class VidCleanDB:
                     FOREIGN KEY (group_id) REFERENCES media_groups(group_id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_diag_stream_uid ON diagnostic_reports(stream_uid);
+
+                CREATE TABLE IF NOT EXISTS commercial_fingerprints (
+                    ad_fp_id TEXT PRIMARY KEY,
+                    source_group_id TEXT NOT NULL,
+                    source_break_idx INTEGER NOT NULL DEFAULT 0,
+                    duration_sec REAL NOT NULL,
+                    start_in_source_sec REAL NOT NULL,
+                    end_in_source_sec REAL NOT NULL,
+                    boundary_kind TEXT NOT NULL DEFAULT 'middle',
+                    landmark_count INTEGER NOT NULL DEFAULT 0,
+                    seen_count INTEGER NOT NULL DEFAULT 1,
+                    match_count INTEGER NOT NULL DEFAULT 0,
+                    label TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_comm_fp_group ON commercial_fingerprints(source_group_id);
+
+                CREATE TABLE IF NOT EXISTS commercial_fp_hashes (
+                    hash_int INTEGER NOT NULL,
+                    ad_fp_id TEXT NOT NULL,
+                    offset_bin INTEGER NOT NULL,
+                    zone TEXT NOT NULL DEFAULT 'mid',
+                    FOREIGN KEY (ad_fp_id) REFERENCES commercial_fingerprints(ad_fp_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_comm_fp_hash ON commercial_fp_hashes(hash_int);
+                CREATE INDEX IF NOT EXISTS idx_comm_fp_ad ON commercial_fp_hashes(ad_fp_id);
                 """
             )
 
@@ -970,3 +997,136 @@ class VidCleanDB:
                     "updated_at": row["updated_at"],
                 }
         return out
+
+    # === Known Commercial Audio Fingerprint Database ===
+    def save_commercial_fingerprint(
+        self,
+        ad_fp_id: str,
+        source_group_id: str,
+        source_break_idx: int,
+        duration_sec: float,
+        start_in_source_sec: float,
+        end_in_source_sec: float,
+        boundary_kind: str,
+        hashes: list[tuple[int, int, str]],
+        label: str = "",
+    ) -> None:
+        """Persist a known commercial spot and its (hash_int, offset_bin, zone) audio landmarks."""
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO commercial_fingerprints (
+                    ad_fp_id, source_group_id, source_break_idx, duration_sec,
+                    start_in_source_sec, end_in_source_sec, boundary_kind,
+                    landmark_count, seen_count, match_count, label, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)
+                """,
+                (
+                    ad_fp_id,
+                    source_group_id,
+                    int(source_break_idx),
+                    float(duration_sec),
+                    float(start_in_source_sec),
+                    float(end_in_source_sec),
+                    str(boundary_kind),
+                    len(hashes),
+                    str(label),
+                    now,
+                    now,
+                ),
+            )
+            conn.execute("DELETE FROM commercial_fp_hashes WHERE ad_fp_id = ?", (ad_fp_id,))
+            if hashes:
+                conn.executemany(
+                    "INSERT INTO commercial_fp_hashes (hash_int, ad_fp_id, offset_bin, zone) VALUES (?, ?, ?, ?)",
+                    [(int(h), ad_fp_id, int(ob), str(z)) for h, ob, z in hashes],
+                )
+            conn.commit()
+
+    def increment_commercial_fp_seen(self, ad_fp_id: str) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE commercial_fingerprints SET seen_count = seen_count + 1, updated_at = ? WHERE ad_fp_id = ?",
+                (now, ad_fp_id),
+            )
+            conn.commit()
+
+    def increment_commercial_fp_match(self, ad_fp_id: str, delta: int = 1) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE commercial_fingerprints SET match_count = match_count + ?, updated_at = ? WHERE ad_fp_id = ?",
+                (int(delta), now, ad_fp_id),
+            )
+            conn.commit()
+
+    def get_commercial_fp_metadata_map(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM commercial_fingerprints").fetchall()
+            for r in rows:
+                out[r["ad_fp_id"]] = dict(r)
+        return out
+
+    def query_commercial_fp_hashes(self, hash_ints: list[int]) -> list[tuple[int, str, int, str]]:
+        """Batch-lookup audio landmark hashes in SQLite (chunks of 900 to stay below SQLite param limit)."""
+        if not hash_ints:
+            return []
+        uniq = list(set(int(h) for h in hash_ints))
+        results: list[tuple[int, str, int, str]] = []
+        with self._connect() as conn:
+            for i in range(0, len(uniq), 900):
+                chunk = uniq[i : i + 900]
+                placeholders = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"SELECT hash_int, ad_fp_id, offset_bin, zone FROM commercial_fp_hashes WHERE hash_int IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    results.append((int(r["hash_int"]), str(r["ad_fp_id"]), int(r["offset_bin"]), str(r["zone"])))
+        return results
+
+    def get_commercial_fp_stats(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_spots,
+                    COALESCE(SUM(landmark_count), 0) AS total_hashes,
+                    COALESCE(SUM(seen_count), 0) AS total_seen,
+                    COALESCE(SUM(match_count), 0) AS total_matches,
+                    COUNT(DISTINCT source_group_id) AS source_groups
+                FROM commercial_fingerprints
+                """
+            ).fetchone()
+            return dict(row) if row else {
+                "total_spots": 0, "total_hashes": 0, "total_seen": 0, "total_matches": 0, "source_groups": 0,
+            }
+
+    def list_commercial_fingerprints(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM commercial_fingerprints
+                ORDER BY match_count DESC, seen_count DESC, updated_at DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_commercial_fingerprint(self, ad_fp_id: str) -> bool:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM commercial_fp_hashes WHERE ad_fp_id = ?", (ad_fp_id,))
+            cur = conn.execute("DELETE FROM commercial_fingerprints WHERE ad_fp_id = ?", (ad_fp_id,))
+            conn.commit()
+            return cur.rowcount > 0
+
+    def clear_commercial_fingerprints(self) -> int:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM commercial_fp_hashes")
+            cur = conn.execute("DELETE FROM commercial_fingerprints")
+            conn.commit()
+            return cur.rowcount

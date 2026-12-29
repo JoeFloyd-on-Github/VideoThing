@@ -1,0 +1,708 @@
+"""
+Known Commercial Audio Fingerprint Database & Intra-Break Spot Segmenter.
+
+Workflow:
+1. When a human reviews and saves/approves commercial breaks for a movie,
+   `index_verified_commercials()` extracts 8 kHz mono audio (from GPU VRAM when resident),
+   uses Dynamic Programming + audio silence-dip detection with standard broadcast durations
+   (10s, 15s, 20s, 30s, 45s, 60s) to segment each human-verified break into individual
+   commercial spots (anchored strictly to the exact human start & end), and stores compact
+   Shazam-style spectral-peak constellation hashes (tagged by `start` / `mid` / `end` zone)
+   in SQLite (`commercial_fingerprints` + `commercial_fp_hashes`).
+
+2. On future movies (or when rechecking commercials), `match_known_commercials_in_video()`
+   fingerprints the movie's 8 kHz audio (~1s for an 84-min film), matches against the SQLite
+   commercial library with ~100ms temporal-offset voting, and `apply_commercial_fingerprint_matches()`
+   snaps break start/end times to the exact known commercial boundaries and rescues missed breaks.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import subprocess
+import time
+from collections import defaultdict
+from typing import Any
+
+import numpy as np
+
+from .db import VidCleanDB
+
+SAMPLE_RATE = 8000
+N_FFT = 512
+HOP_LENGTH = 256  # 32 ms per STFT frame at 8 kHz
+FRAME_SEC = HOP_LENGTH / float(SAMPLE_RATE)
+
+# 4 log-spaced frequency bands inside [156 Hz .. 3812 Hz] (bins 10..244 of 257-bin rfft)
+BAND_EDGES = [(10, 26), (26, 64), (64, 140), (140, 244)]
+
+# Standard broadcast commercial spot durations (seconds) and prior weights
+STANDARD_SPOT_DURS: list[tuple[float, float]] = [
+    (30.0, 2.2),
+    (15.0, 1.9),
+    (60.0, 1.5),
+    (20.0, 1.0),
+    (45.0, 0.9),
+    (10.0, 0.8),
+]
+
+
+def extract_audio_8k(
+    video_path: str,
+    start_sec: float = 0.0,
+    duration_sec: float = 10800.0,
+) -> np.ndarray | None:
+    """Extract 8 kHz mono float32 audio from GPU VRAM first (zero disk reads), with FFmpeg fallback."""
+    try:
+        from .gpu_store import GpuVideoStore
+
+        store = GpuVideoStore.instance()
+        if store.available:
+            info = store.ingest_file(video_path)
+            handle = int(info["handle"])
+            pcm = store.extract_audio_f32(handle, max(0.0, float(start_sec)), float(duration_sec), sample_rate=SAMPLE_RATE)
+            if pcm is not None and len(pcm) >= SAMPLE_RATE // 2:
+                return np.asarray(pcm, dtype=np.float32)
+    except Exception:
+        pass
+
+    # Fallback: direct FFmpeg decode to float32 mono 8 kHz
+    try:
+        cmd = [
+            "ffmpeg", "-v", "error",
+            "-ss", f"{max(0.0, float(start_sec)):.3f}",
+            "-t", f"{max(0.5, float(duration_sec)):.3f}",
+            "-i", str(video_path),
+            "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+            "-f", "f32le", "-",
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        if res.returncode == 0 and len(res.stdout) >= 4 * (SAMPLE_RATE // 2):
+            return np.frombuffer(res.stdout, dtype=np.float32).copy()
+    except Exception:
+        pass
+    return None
+
+
+def _find_audio_silence_dips(pcm_8k: np.ndarray, hop_ms: float = 20.0) -> list[tuple[float, float]]:
+    """
+    Find audio silence/dip valleys inside a commercial break audio slice.
+    Returns list of (time_sec_relative_to_slice, dip_strength_db).
+    """
+    hop = max(1, int(round(SAMPLE_RATE * hop_ms / 1000.0)))
+    n_frames = len(pcm_8k) // hop
+    if n_frames < 10:
+        return []
+    blocks = pcm_8k[: n_frames * hop].reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(blocks * blocks, axis=1) + 1e-10)
+    db = 20.0 * np.log10(rms + 1e-8)
+
+    # Local 2-second rolling median baseline (ensure odd window so sliding_window_view matches n_frames)
+    win = max(5, int(round(2000.0 / hop_ms))) | 1
+    pad = win // 2
+    padded = np.pad(db, (pad, pad), mode="edge")
+    # Fast strided median via quantile-like percentile on sliding window
+    windows = np.lib.stride_tricks.sliding_window_view(padded, win)
+    local_med = np.median(windows, axis=1)
+    dip_db = local_med - db
+
+    # A valid ad-transition audio dip is either absolute quiet (<-38 dBFS) or >=12 dB below local median
+    is_dip = (db < -38.0) | (dip_db >= 12.0)
+
+    valleys: list[tuple[float, float]] = []
+    i = 0
+    while i < n_frames:
+        if is_dip[i]:
+            j = i
+            while j < n_frames and is_dip[j]:
+                j += 1
+            if (j - i) >= 2:  # >= 40 ms dip
+                best_k = i + int(np.argmin(db[i:j]))
+                t_sec = (best_k + 0.5) * (hop / float(SAMPLE_RATE))
+                strength = float(max(dip_db[best_k], -38.0 - db[best_k] + 10.0))
+                valleys.append((t_sec, strength))
+            i = j
+        else:
+            i += 1
+    return valleys
+
+
+def segment_break_into_spots(
+    break_start_sec: float,
+    break_end_sec: float,
+    break_pcm_8k: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Segment a human-verified commercial break `[break_start_sec, break_end_sec]` into
+    individual commercial spots using Dynamic Programming over standard broadcast lengths
+    (10, 15, 20, 30, 45, 60s) snapped to detected audio silence dips.
+
+    Strictly anchors the first spot to `break_start_sec` and the last spot to `break_end_sec`.
+    """
+    dur = float(break_end_sec) - float(break_start_sec)
+    if dur < 4.0:
+        return []
+
+    valleys = _find_audio_silence_dips(break_pcm_8k) if (break_pcm_8k is not None and len(break_pcm_8k) > 0) else []
+
+    # Very short breaks (<= 18s) are always a single spot
+    if dur <= 18.0:
+        return [{
+            "start_sec": round(break_start_sec, 3),
+            "end_sec": round(break_end_sec, 3),
+            "duration_sec": round(dur, 3),
+            "boundary_kind": "single_spot",
+            "snapped_silence": False,
+        }]
+
+    # Build discrete candidate boundary grid: 0.5s grid + exact silence valley timestamps + exact end
+    grid_pts: list[tuple[float, float]] = [(0.0, 0.0)]  # (t_rel, dip_bonus)
+    # Add silence valleys that are at least 7s from start and 7s from end
+    for vt, vstr in valleys:
+        if 7.0 <= vt <= dur - 7.0:
+            grid_pts.append((vt, min(2.4, 0.8 + vstr * 0.06)))
+    # Also add coarse 1.0s grid points so DP always finds a valid path even without silence dips
+    for sec in range(8, int(dur) - 6):
+        t_c = float(sec)
+        # Skip if a silence valley is already within 0.75s
+        if not any(abs(t_c - pt[0]) <= 0.75 for pt in grid_pts):
+            grid_pts.append((t_c, 0.0))
+    grid_pts.append((dur, 0.0))
+    grid_pts.sort(key=lambda x: x[0])
+
+    # Merge any candidate points closer than 0.6s (keeping the higher dip_bonus)
+    merged_pts: list[tuple[float, float]] = []
+    for t_c, b_c in grid_pts:
+        if merged_pts and abs(t_c - merged_pts[-1][0]) < 0.6 and t_c < dur - 0.1 and merged_pts[-1][0] > 0.1:
+            if b_c > merged_pts[-1][1]:
+                merged_pts[-1] = (t_c, b_c)
+        else:
+            merged_pts.append((t_c, b_c))
+    if merged_pts[-1][0] != dur:
+        merged_pts.append((dur, 0.0))
+
+    n = len(merged_pts)
+    neg_inf = -1e9
+    dp = [neg_inf] * n
+    prev_idx = [-1] * n
+    dp[0] = 0.0
+
+    for j in range(1, n):
+        tj, dip_bonus = merged_pts[j]
+        for i in range(j):
+            if dp[i] <= neg_inf * 0.5:
+                continue
+            seg_d = tj - merged_pts[i][0]
+            if seg_d < 7.5 or seg_d > 64.0:
+                continue
+            # Score closeness to standard broadcast spot durations (10, 15, 20, 30, 45, 60s),
+            # scaled by segment duration so splitting 30s into 3x10s does not earn 3x the prior bonus.
+            best_dur_score = -2.5 * (seg_d / 30.0)
+            for std_d, prior_w in STANDARD_SPOT_DURS:
+                err = abs(seg_d - std_d)
+                if err <= 2.2:
+                    sc = (prior_w - (err * 0.95)) * (seg_d / 30.0)
+                    if sc > best_dur_score:
+                        best_dur_score = sc
+            # Per-split cost (-2.4) ensures DP only splits at strong silence valleys into standard 15/30/60s spots
+            split_cost = 2.4 if j < n - 1 else 0.0
+            cand = dp[i] + best_dur_score + (dip_bonus if j < n - 1 else 0.0) - split_cost
+            if cand > dp[j]:
+                dp[j] = cand
+                prev_idx[j] = i
+
+    # Backtrack optimal spot boundaries
+    boundaries: list[tuple[float, bool]] = []
+    if prev_idx[n - 1] < 0:
+        # Fallback: uniform 30s chunks
+        t_cur = 0.0
+        while t_cur < dur - 1.0:
+            t_nxt = dur if (dur - t_cur) <= 40.0 else (t_cur + 30.0)
+            boundaries.append((t_cur, False))
+            t_cur = t_nxt
+        boundaries.append((dur, False))
+    else:
+        cur = n - 1
+        while cur >= 0:
+            boundaries.append((merged_pts[cur][0], merged_pts[cur][1] > 0.0))
+            cur = prev_idx[cur]
+        boundaries.reverse()
+
+    spots: list[dict[str, Any]] = []
+    num_spots = max(0, len(boundaries) - 1)
+    for k in range(num_spots):
+        s_rel = boundaries[k][0]
+        e_rel = boundaries[k + 1][0]
+        if num_spots == 1:
+            bkind = "single_spot"
+        elif k == 0:
+            bkind = "first_in_break"
+        elif k == num_spots - 1:
+            bkind = "last_in_break"
+        else:
+            bkind = "middle"
+        spots.append({
+            "start_sec": round(break_start_sec + s_rel, 3),
+            "end_sec": round(break_start_sec + e_rel, 3),
+            "duration_sec": round(e_rel - s_rel, 3),
+            "boundary_kind": bkind,
+            "snapped_silence": bool(boundaries[k][1] or boundaries[k + 1][1]),
+        })
+    return spots
+
+
+def extract_audio_landmarks(
+    pcm_8k: np.ndarray,
+    *,
+    spot_duration_sec: float | None = None,
+    fan_out: int = 3,
+) -> list[tuple[int, int, str]]:
+    """
+    Extract Shazam-style spectral-peak constellation landmark hashes from 8 kHz mono audio.
+    Returns list of `(hash_int, frame_offset_bin, zone)` where `frame_offset_bin` is in 32 ms units
+    and `zone` is `'start'` (<=5.5s), `'end'` (within 5.5s of end), or `'mid'`.
+    """
+    if pcm_8k is None or len(pcm_8k) < N_FFT * 4:
+        return []
+
+    n_frames = 1 + (len(pcm_8k) - N_FFT) // HOP_LENGTH
+    if n_frames < 6:
+        return []
+
+    # Vectorized Hann-windowed STFT (fast pure NumPy: ~0.7s for 84-min movie!)
+    win = np.hanning(N_FFT).astype(np.float32)
+    frames = np.lib.stride_tricks.sliding_window_view(pcm_8k, N_FFT)[::HOP_LENGTH]
+    spec = np.abs(np.fft.rfft(frames * win[None, :], axis=1))
+    log_spec = 20.0 * np.log10(spec + 1e-6)  # shape (n_frames, 257)
+
+    # Pick strongest local time-frequency peak in each of the 4 log-spaced sub-bands
+    peaks_per_frame: list[list[int]] = [[] for _ in range(n_frames)]
+    for b_lo, b_hi in BAND_EDGES:
+        sub = log_spec[:, b_lo:b_hi]
+        best_rel = np.argmax(sub, axis=1)
+        best_val = sub[np.arange(n_frames), best_rel]
+        band_mean = np.mean(sub, axis=1)
+        # Local temporal maximum over [t-1, t, t+1] AND clearly above band noise floor
+        prev_v = np.concatenate(([best_val[0] - 1.0], best_val[:-1]))
+        next_v = np.concatenate((best_val[1:], [best_val[-1] - 1.0]))
+        valid = (best_val >= prev_v) & (best_val > next_v) & (best_val > band_mean + 7.0) & (best_val > -42.0)
+        valid_frames = np.nonzero(valid)[0]
+        for fi in valid_frames:
+            f_bin = b_lo + int(best_rel[fi])
+            peaks_per_frame[int(fi)].append(f_bin)
+
+    # Flatten peaks sorted by (frame_idx, freq_bin)
+    all_peaks: list[tuple[int, int]] = []
+    for fi, fbins in enumerate(peaks_per_frame):
+        for fb in fbins:
+            all_peaks.append((fi, fb))
+
+    dur_sec = float(spot_duration_sec) if spot_duration_sec is not None else (n_frames * FRAME_SEC)
+    start_edge_frames = int(round(5.5 / FRAME_SEC))
+    end_edge_start = max(0, int(round((dur_sec - 5.5) / FRAME_SEC)))
+
+    hashes: list[tuple[int, int, str]] = []
+    n_p = len(all_peaks)
+    for i in range(n_p):
+        t1, f1 = all_peaks[i]
+        f1_q = (f1 >> 1) & 0x7F
+        zone = "start" if t1 <= start_edge_frames else ("end" if t1 >= end_edge_start else "mid")
+        paired = 0
+        for j in range(i + 1, n_p):
+            t2, f2 = all_peaks[j]
+            dt = t2 - t1
+            if dt < 2:
+                continue
+            if dt > 20:
+                break
+            f2_q = (f2 >> 1) & 0x7F
+            h_int = (f1_q << 14) | (f2_q << 7) | (dt & 0x7F)
+            hashes.append((h_int, t1, zone))
+            paired += 1
+            if paired >= fan_out:
+                break
+    return hashes
+
+
+def _find_duplicate_spot_in_db(
+    spot_hashes: list[tuple[int, int, str]],
+    db: VidCleanDB,
+    meta_map: dict[str, dict[str, Any]],
+) -> str | None:
+    """Check if a newly segmented commercial spot already exists in SQLite."""
+    if len(spot_hashes) < 20 or not meta_map:
+        return None
+    q_by_hash: dict[int, list[int]] = defaultdict(list)
+    for h_int, off_b, _ in spot_hashes:
+        q_by_hash[h_int].append(off_b)
+
+    db_hits = db.query_commercial_fp_hashes(list(q_by_hash.keys()))
+    if not db_hits:
+        return None
+
+    votes: dict[tuple[str, int], int] = defaultdict(int)
+    for h_int, ad_id, db_off, _ in db_hits:
+        for q_off in q_by_hash.get(h_int, ()):
+            delta_b = (q_off - db_off) // 3
+            votes[(ad_id, delta_b)] += 1
+
+    if not votes:
+        return None
+    (best_ad, _), best_v = max(votes.items(), key=lambda kv: kv[1])
+    ref_cnt = int((meta_map.get(best_ad) or {}).get("landmark_count") or len(spot_hashes))
+    min_req = max(14, int(0.18 * min(len(spot_hashes), ref_cnt)))
+    if best_v >= min_req:
+        return best_ad
+    return None
+
+
+def index_verified_commercials(
+    group_id: str,
+    video_path: str,
+    commercials: list[dict[str, Any]],
+    db: VidCleanDB,
+) -> dict[str, Any]:
+    """
+    Segment all human-verified commercial breaks for `group_id` into individual commercial
+    spots (10/15/20/30/45/60s + silence-dip snapping), extract start/mid/end spectral-peak
+    audio fingerprints, deduplicate against existing spots, and persist into SQLite.
+    """
+    t0 = time.perf_counter()
+    if not commercials:
+        return {
+            "group_id": group_id,
+            "breaks_indexed": 0,
+            "spots_segmented": 0,
+            "new_spots_added": 0,
+            "deduplicated_spots": 0,
+            "total_hashes_added": 0,
+            "elapsed_sec": 0.0,
+            "spots": [],
+        }
+
+    meta_map = db.get_commercial_fp_metadata_map()
+    breaks_indexed = 0
+    spots_segmented = 0
+    new_spots = 0
+    dedup_spots = 0
+    total_hashes = 0
+    indexed_spots_out: list[dict[str, Any]] = []
+
+    for b_idx, br in enumerate(commercials):
+        b_start = float(br.get("start_sec") or 0.0)
+        b_end = float(br.get("end_sec") or 0.0)
+        b_dur = b_end - b_start
+        if b_dur < 5.0:
+            continue
+
+        br_pcm = extract_audio_8k(video_path, start_sec=b_start, duration_sec=b_dur)
+        if br_pcm is None or len(br_pcm) < SAMPLE_RATE * 3:
+            continue
+        breaks_indexed += 1
+
+        spots = segment_break_into_spots(b_start, b_end, br_pcm)
+        for s_idx, sp in enumerate(spots):
+            s_rel0 = max(0.0, float(sp["start_sec"]) - b_start)
+            s_rel1 = min(b_dur, float(sp["end_sec"]) - b_start)
+            i0 = int(round(s_rel0 * SAMPLE_RATE))
+            i1 = min(len(br_pcm), int(round(s_rel1 * SAMPLE_RATE)))
+            if i1 - i0 < SAMPLE_RATE * 3:
+                continue
+
+            sp_pcm = br_pcm[i0:i1]
+            sp_dur = (i1 - i0) / float(SAMPLE_RATE)
+            landmarks = extract_audio_landmarks(sp_pcm, spot_duration_sec=sp_dur)
+            if len(landmarks) < 15:
+                continue
+            spots_segmented += 1
+
+            dup_id = _find_duplicate_spot_in_db(landmarks, db, meta_map)
+            if dup_id is not None:
+                db.increment_commercial_fp_seen(dup_id)
+                dedup_spots += 1
+                indexed_spots_out.append({
+                    **sp,
+                    "ad_fp_id": dup_id,
+                    "status": "deduplicated",
+                    "landmark_count": len(landmarks),
+                })
+                continue
+
+            h_key = hashlib.sha256(
+                f"{group_id}|{b_idx}|{s_idx}|{sp['start_sec']:.2f}|{len(landmarks)}".encode("utf-8")
+            ).hexdigest()[:14]
+            ad_fp_id = f"ad_{h_key}"
+            label = f"{int(round(sp_dur))}s spot ({sp['boundary_kind'].replace('_', ' ')})"
+            db.save_commercial_fingerprint(
+                ad_fp_id=ad_fp_id,
+                source_group_id=group_id,
+                source_break_idx=b_idx,
+                duration_sec=round(sp_dur, 3),
+                start_in_source_sec=float(sp["start_sec"]),
+                end_in_source_sec=float(sp["end_sec"]),
+                boundary_kind=str(sp["boundary_kind"]),
+                hashes=landmarks,
+                label=label,
+            )
+            meta_map[ad_fp_id] = {
+                "ad_fp_id": ad_fp_id,
+                "duration_sec": round(sp_dur, 3),
+                "landmark_count": len(landmarks),
+                "boundary_kind": sp["boundary_kind"],
+            }
+            new_spots += 1
+            total_hashes += len(landmarks)
+            indexed_spots_out.append({
+                **sp,
+                "ad_fp_id": ad_fp_id,
+                "status": "indexed",
+                "landmark_count": len(landmarks),
+            })
+
+    return {
+        "group_id": group_id,
+        "breaks_indexed": breaks_indexed,
+        "spots_segmented": spots_segmented,
+        "new_spots_added": new_spots,
+        "deduplicated_spots": dedup_spots,
+        "total_hashes_added": total_hashes,
+        "elapsed_sec": round(time.perf_counter() - t0, 3),
+        "spots": indexed_spots_out,
+        "db_stats": db.get_commercial_fp_stats(),
+    }
+
+
+def match_known_commercials_in_video(
+    video_path: str,
+    db: VidCleanDB,
+    *,
+    duration_sec: float = 10800.0,
+    record_stats: bool = True,
+) -> dict[str, Any]:
+    """
+    Scan a video's 8 kHz audio track against the SQLite Known Commercial Audio Fingerprint DB.
+    Returns exact `[start_sec, end_sec]` matches for every recognized commercial spot (~100 ms precision).
+    """
+    t0 = time.perf_counter()
+    meta_map = db.get_commercial_fp_metadata_map()
+    if not meta_map:
+        return {"matched_spots": [], "elapsed_sec": 0.0, "db_spots_checked": 0}
+
+    pcm = extract_audio_8k(video_path, start_sec=0.0, duration_sec=min(float(duration_sec or 10800.0), 10800.0))
+    if pcm is None or len(pcm) < SAMPLE_RATE * 5:
+        return {"matched_spots": [], "elapsed_sec": round(time.perf_counter() - t0, 3), "db_spots_checked": len(meta_map)}
+
+    movie_dur = len(pcm) / float(SAMPLE_RATE)
+    movie_landmarks = extract_audio_landmarks(pcm, spot_duration_sec=movie_dur)
+    if not movie_landmarks:
+        return {"matched_spots": [], "elapsed_sec": round(time.perf_counter() - t0, 3), "db_spots_checked": len(meta_map)}
+
+    # Build lookup map: hash_int -> list of movie frame offsets
+    m_by_hash: dict[int, list[int]] = defaultdict(list)
+    for h_int, m_off, _ in movie_landmarks:
+        m_by_hash[h_int].append(m_off)
+
+    db_hits = db.query_commercial_fp_hashes(list(m_by_hash.keys()))
+    if not db_hits:
+        return {"matched_spots": [], "elapsed_sec": round(time.perf_counter() - t0, 3), "db_spots_checked": len(meta_map)}
+
+    # Vote in 3-frame (~96 ms) temporal-offset buckets per ad_fp_id, tracking total, start-zone & end-zone votes
+    bucket_votes: dict[tuple[str, int], list[int]] = {}  # (ad_id, bucket) -> [total, start_v, end_v, exact_sum]
+    for h_int, ad_id, db_off, zone in db_hits:
+        m_offs = m_by_hash.get(h_int)
+        if not m_offs:
+            continue
+        is_s = 1 if zone == "start" else 0
+        is_e = 1 if zone == "end" else 0
+        for m_off in m_offs:
+            delta = m_off - db_off
+            b = delta // 3
+            key = (ad_id, b)
+            rec = bucket_votes.get(key)
+            if rec is None:
+                bucket_votes[key] = [1, is_s, is_e, delta]
+            else:
+                rec[0] += 1
+                rec[1] += is_s
+                rec[2] += is_e
+                rec[3] += delta
+
+    raw_matches: list[dict[str, Any]] = []
+    for (ad_id, b), rec in bucket_votes.items():
+        # Combine neighboring ±1 bucket (covers slight boundary rounding across 96ms bucket edge)
+        tot = rec[0]
+        sv = rec[1]
+        ev = rec[2]
+        esum = rec[3]
+        cnt = rec[0]
+        for nb in (b - 1, b + 1):
+            nrec = bucket_votes.get((ad_id, nb))
+            if nrec is not None:
+                tot += nrec[0]
+                sv += nrec[1]
+                ev += nrec[2]
+                esum += nrec[3]
+                cnt += nrec[0]
+
+        meta = meta_map.get(ad_id)
+        if not meta:
+            continue
+        lm_cnt = max(20, int(meta.get("landmark_count") or 100))
+        ad_dur = float(meta.get("duration_sec") or 30.0)
+        # Confirmed match: strong full-spot alignment OR strong start+end alignment
+        min_votes = max(14, int(0.12 * lm_cnt))
+        if tot < min_votes and not (sv >= 8 and ev >= 8):
+            continue
+
+        avg_delta_frames = esum / float(max(1, cnt))
+        start_s = max(0.0, avg_delta_frames * FRAME_SEC)
+        end_s = min(movie_dur, start_s + ad_dur)
+        if end_s - start_s < 4.0:
+            continue
+
+        conf = min(0.99, round(0.65 + 0.34 * min(1.0, tot / float(max(24, lm_cnt * 0.35))), 3))
+        raw_matches.append({
+            "ad_fp_id": ad_id,
+            "start_sec": round(start_s, 3),
+            "end_sec": round(end_s, 3),
+            "duration_sec": round(end_s - start_s, 3),
+            "votes": int(tot),
+            "start_zone_votes": int(sv),
+            "end_zone_votes": int(ev),
+            "confidence": conf,
+            "boundary_kind": str(meta.get("boundary_kind") or "middle"),
+            "label": str(meta.get("label") or ""),
+        })
+
+    # Non-maximum suppression: keep highest-vote non-overlapping matches
+    raw_matches.sort(key=lambda m: (m["votes"], m["confidence"]), reverse=True)
+    kept: list[dict[str, Any]] = []
+    for m in raw_matches:
+        overlaps = False
+        for k in kept:
+            inter = min(m["end_sec"], k["end_sec"]) - max(m["start_sec"], k["start_sec"])
+            if inter > 0.35 * min(m["duration_sec"], k["duration_sec"]):
+                overlaps = True
+                break
+        if not overlaps:
+            kept.append(m)
+
+    kept.sort(key=lambda m: m["start_sec"])
+    if record_stats and kept:
+        for m in kept:
+            try:
+                db.increment_commercial_fp_match(m["ad_fp_id"], 1)
+            except Exception:
+                pass
+
+    return {
+        "matched_spots": kept,
+        "elapsed_sec": round(time.perf_counter() - t0, 3),
+        "db_spots_checked": len(meta_map),
+    }
+
+
+def apply_commercial_fingerprint_matches(
+    detected_breaks: list[dict[str, Any]],
+    matched_spots: list[dict[str, Any]],
+    *,
+    snap_tolerance_sec: float = 20.0,
+    pod_merge_gap_sec: float = 12.0,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """
+    Use matched known commercial spots to:
+      1. Snap start_sec / end_sec of overlapping detected breaks to exact known commercial boundaries
+      2. Rescue completely missed commercial pods when strong known commercial sequences are found
+    """
+    if not matched_spots:
+        return list(detected_breaks), {"snapped_breaks": 0, "rescued_breaks": 0, "matched_spots": 0}
+
+    # 1. Cluster adjacent matched spots (gap <= pod_merge_gap_sec) into contiguous known-ad pods
+    pods: list[dict[str, Any]] = []
+    for sp in sorted(matched_spots, key=lambda x: x["start_sec"]):
+        if pods and sp["start_sec"] <= pods[-1]["end_sec"] + pod_merge_gap_sec:
+            pods[-1]["end_sec"] = max(pods[-1]["end_sec"], sp["end_sec"])
+            pods[-1]["spots"].append(sp)
+        else:
+            pods.append({
+                "start_sec": sp["start_sec"],
+                "end_sec": sp["end_sec"],
+                "spots": [sp],
+            })
+
+    out_breaks = [dict(b) for b in detected_breaks]
+    used_pods: set[int] = set()
+    snapped_count = 0
+
+    for b in out_breaks:
+        bs = float(b.get("start_sec") or 0.0)
+        be = float(b.get("end_sec") or 0.0)
+        matching_pods = []
+        for pi, pod in enumerate(pods):
+            # Overlaps or sits within snap_tolerance_sec of this break
+            if pod["end_sec"] >= bs - snap_tolerance_sec and pod["start_sec"] <= be + snap_tolerance_sec:
+                matching_pods.append((pi, pod))
+        if not matching_pods:
+            continue
+
+        all_sp = []
+        pod_s = min(p["start_sec"] for _, p in matching_pods)
+        pod_e = max(p["end_sec"] for _, p in matching_pods)
+        for pi, p in matching_pods:
+            used_pods.add(pi)
+            all_sp.extend(p["spots"])
+
+        # Snap start/end cleanly if the known commercial starts earlier or ends later (or tightens within ±15s)
+        new_s = bs
+        new_e = be
+        if abs(pod_s - bs) <= snap_tolerance_sec:
+            new_s = pod_s
+        elif pod_s < bs:
+            new_s = pod_s
+        if abs(pod_e - be) <= snap_tolerance_sec:
+            new_e = pod_e
+        elif pod_e > be:
+            new_e = pod_e
+
+        b["start_sec"] = round(new_s, 3)
+        b["end_sec"] = round(new_e, 3)
+        b["duration_sec"] = round(max(0.1, new_e - new_s), 3)
+        b["confidence"] = round(max(float(b.get("confidence") or 0.75), 0.96), 3)
+        b["fingerprint_matched"] = True
+        b["matched_ad_spots"] = [
+            {"ad_fp_id": s["ad_fp_id"], "start_sec": s["start_sec"], "end_sec": s["end_sec"], "votes": s["votes"]}
+            for s in all_sp
+        ]
+        snapped_count += 1
+
+    # 2. Rescue completely missed pods (high-confidence spot >= 24 votes OR >= 2 consecutive known commercials!)
+    rescued_count = 0
+    for pi, pod in enumerate(pods):
+        if pi in used_pods:
+            continue
+        sp_list = pod["spots"]
+        max_votes = max(int(s["votes"]) for s in sp_list)
+        pod_dur = pod["end_sec"] - pod["start_sec"]
+        if len(sp_list) >= 2 or (max_votes >= 24 and pod_dur >= 12.0):
+            out_breaks.append({
+                "id": f"ad_fp_{pi + 1}",
+                "start_sec": round(pod["start_sec"], 3),
+                "end_sec": round(pod["end_sec"], 3),
+                "duration_sec": round(pod_dur, 3),
+                "confidence": round(max(float(s["confidence"]) for s in sp_list), 3),
+                "source": "audio_fingerprint_db",
+                "fingerprint_matched": True,
+                "matched_ad_spots": [
+                    {"ad_fp_id": s["ad_fp_id"], "start_sec": s["start_sec"], "end_sec": s["end_sec"], "votes": s["votes"]}
+                    for s in sp_list
+                ],
+                "reason": f"Matched {len(sp_list)} known commercial spot(s) from Audio Fingerprint DB",
+            })
+            rescued_count += 1
+
+    out_breaks.sort(key=lambda b: float(b.get("start_sec") or 0.0))
+    return out_breaks, {
+        "snapped_breaks": snapped_count,
+        "rescued_breaks": rescued_count,
+        "matched_spots": len(matched_spots),
+    }

@@ -664,6 +664,12 @@ export default function App() {
   } | null>(null);
   const [recheckLoading, setRecheckLoading] = useState(false);
   const [recheckReport, setRecheckReport] = useState<CommercialRecheckReport | null>(null);
+  const [adFpStats, setAdFpStats] = useState<{
+    total_spots: number;
+    total_hashes: number;
+    total_matches: number;
+  } | null>(null);
+  const [adFpIndexing, setAdFpIndexing] = useState(false);
   const [diagData, setDiagData] = useState<any>(null);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagOpts, setDiagOpts] = useState({ run_syntax: true, run_dropouts: true, run_bugs: true });
@@ -801,8 +807,20 @@ export default function App() {
     }
   };
 
+  const fetchAdFpStats = async () => {
+    try {
+      const r = await fetch('/api/commercial-fingerprints?limit=1');
+      if (!r.ok) return;
+      const d = await r.json();
+      if (d?.stats) setAdFpStats(d.stats);
+    } catch {
+      /* ignore */
+    }
+  };
+
   useEffect(() => {
     fetchGroups();
+    fetchAdFpStats();
     fetch('/api/lab/plugins')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
@@ -1043,6 +1061,33 @@ export default function App() {
     if (r.ok) {
       const dr = await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/diagnostics`);
       if (dr.ok) setDiagData(await dr.json());
+    }
+  };
+
+  const indexVerifiedCommercials = async () => {
+    if (!group || adFpIndexing) return;
+    setAdFpIndexing(true);
+    setBusyMsg('Segmenting verified commercial breaks into 10/15/30/60s spots & indexing audio fingerprints...');
+    try {
+      const r = await fetch(
+        `/api/groups/${encodeURIComponent(group.group_id)}/index-commercial-fingerprints`,
+        { method: 'POST' },
+      );
+      if (!r.ok) {
+        const txt = await r.text();
+        setBusyMsg(`Ad audio indexing failed (HTTP ${r.status}): ${txt.slice(0, 200)}`);
+        return;
+      }
+      const d = await r.json();
+      if (d?.db_stats) setAdFpStats(d.db_stats);
+      else await fetchAdFpStats();
+      setBusyMsg(
+        `Indexed ${d.new_spots_added ?? 0} new ad spots (${d.deduplicated_spots ?? 0} already known) from ${d.breaks_indexed ?? 0} verified breaks · DB total: ${d.db_stats?.total_spots ?? '?'} spots.`,
+      );
+    } catch (e) {
+      setBusyMsg(`Ad audio indexing failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setAdFpIndexing(false);
     }
   };
 
@@ -1773,6 +1818,24 @@ export default function App() {
                       Interactive Commercial Timeline — Left-click to preview · Right-click for menu (Add / Move / Remove) · Drag edges
                     </div>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        className="btn btn-ghost"
+                        onClick={indexVerifiedCommercials}
+                        disabled={adFpIndexing || !sourceAvailable || commercials.length === 0}
+                        title={
+                          !sourceAvailable
+                            ? 'Source video is no longer available'
+                            : commercials.length === 0
+                              ? 'Add or verify at least one commercial break first'
+                              : `Segment verified commercial breaks into individual spots (10/15/30/60s) and store start/end audio fingerprints (DB: ${adFpStats?.total_spots ?? 0} spots, ${adFpStats?.total_matches ?? 0} matches)`
+                        }
+                        style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, borderColor: 'rgba(167,139,250,0.45)', color: '#c4b5fd' }}
+                      >
+                        {adFpIndexing ? <Loader2 size={13} className="spin" /> : <AudioWaveform size={13} />}
+                        {adFpIndexing
+                          ? 'Indexing Ads...'
+                          : `Index Verified Cuts (DB: ${adFpStats?.total_spots ?? 0})`}
+                      </button>
                       <button
                         className="btn btn-ghost"
                         onClick={() => runCommercialRecheck(false)}
