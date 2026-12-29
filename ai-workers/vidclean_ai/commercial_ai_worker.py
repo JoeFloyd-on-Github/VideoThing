@@ -166,29 +166,28 @@ def transcribe_commercial_audio(clip_path: str) -> tuple[str, str]:
                                 if txt:
                                     return txt, f"whisper.cpp:{ggml_models[0].name}"
 
-    # 2. Fallback to faster-whisper (if model is cached or downloadable)
+    # 2. Fallback to faster-whisper (decode 16kHz float32 directly via FFmpeg to avoid PyAV version issues)
     try:
+        import numpy as np
         from faster_whisper import WhisperModel  # type: ignore
 
-        with tempfile.TemporaryDirectory() as td:
-            wav_p = Path(td) / "ad.wav"
-            subprocess.run(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", clip_path,
-                 "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_p)],
-                check=False, timeout=20,
-            )
-            if wav_p.is_file():
-                model_name = os.environ.get("VIDCLEAN_WHISPER_MODEL", "base.en")
-                # Only use locally cached model unless explicitly allowed, to avoid surprise downloads
-                local_only = os.environ.get("VIDCLEAN_WHISPER_ALLOW_DOWNLOAD", "0") != "1"
-                try:
-                    wmodel = WhisperModel(model_name, device="cpu", compute_type="int8", local_files_only=local_only)
-                    segs, _ = wmodel.transcribe(str(wav_p), vad_filter=True)
-                    txt = " ".join(s.text.strip() for s in segs if s.text and s.text.strip())
-                    if txt:
-                        return txt, f"faster-whisper:{model_name}"
-                except Exception:
-                    pass
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-i", str(clip_path), "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20, check=False,
+        )
+        if res.returncode == 0 and len(res.stdout) >= 4 * 8000:
+            audio_f32 = np.frombuffer(res.stdout, dtype=np.float32).copy()
+            model_name = os.environ.get("VIDCLEAN_WHISPER_MODEL", "base.en")
+            local_only = os.environ.get("VIDCLEAN_WHISPER_ALLOW_DOWNLOAD", "1") != "1"
+            try:
+                wmodel = WhisperModel(model_name, device="cpu", compute_type="int8", local_files_only=local_only)
+                segs, _ = wmodel.transcribe(audio_f32, vad_filter=True)
+                txt = " ".join(s.text.strip() for s in segs if s.text and s.text.strip())
+                if txt:
+                    return txt, f"faster-whisper:{model_name}"
+            except Exception:
+                pass
     except Exception:
         pass
 
