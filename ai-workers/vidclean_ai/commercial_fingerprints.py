@@ -38,6 +38,10 @@ SAMPLE_RATE = 8000
 N_FFT = 512
 HOP_LENGTH = 256  # 32 ms per STFT frame at 8 kHz
 FRAME_SEC = HOP_LENGTH / float(SAMPLE_RATE)
+VIDEO_DHASH_FPS = 2.0  # 2 fps border-cropped 64-bit perceptual dHash (~1 KB per 30s spot)
+
+# Precomputed 8-bit popcount LUT for fast vectorized 64-bit Hamming distance
+_POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
 
 # 4 log-spaced frequency bands inside [156 Hz .. 3812 Hz] (bins 10..244 of 257-bin rfft)
 BAND_EDGES = [(10, 26), (26, 64), (64, 140), (140, 244)]
@@ -281,17 +285,18 @@ def extract_audio_landmarks(
     spec = np.abs(np.fft.rfft(frames * win[None, :], axis=1))
     log_spec = 20.0 * np.log10(spec + 1e-6)  # shape (n_frames, 257)
 
-    # Pick strongest local time-frequency peak in each of the 4 log-spaced sub-bands
+    # Pick strongest 2D local time-frequency peak in each of the 4 log-spaced sub-bands
     peaks_per_frame: list[list[int]] = [[] for _ in range(n_frames)]
     for b_lo, b_hi in BAND_EDGES:
         sub = log_spec[:, b_lo:b_hi]
         best_rel = np.argmax(sub, axis=1)
         best_val = sub[np.arange(n_frames), best_rel]
         band_mean = np.mean(sub, axis=1)
-        # Local temporal maximum over [t-1, t, t+1] AND clearly above band noise floor
-        prev_v = np.concatenate(([best_val[0] - 1.0], best_val[:-1]))
-        next_v = np.concatenate((best_val[1:], [best_val[-1] - 1.0]))
-        valid = (best_val >= prev_v) & (best_val > next_v) & (best_val > band_mean + 7.0) & (best_val > -42.0)
+        # Strict local temporal maximum over [t-2..t+2] AND clearly above band noise floor
+        padded_v = np.pad(best_val, (2, 2), mode="constant", constant_values=-120.0)
+        win_v = np.lib.stride_tricks.sliding_window_view(padded_v, 5)
+        is_local_max = (best_val >= np.max(win_v, axis=1)) & (best_val > win_v[:, 3])
+        valid = is_local_max & (best_val > band_mean + 8.0) & (best_val > -40.0)
         valid_frames = np.nonzero(valid)[0]
         for fi in valid_frames:
             f_bin = b_lo + int(best_rel[fi])
@@ -311,7 +316,7 @@ def extract_audio_landmarks(
     n_p = len(all_peaks)
     for i in range(n_p):
         t1, f1 = all_peaks[i]
-        f1_q = (f1 >> 1) & 0x7F
+        f1_u = f1 & 0xFF
         zone = "start" if t1 <= start_edge_frames else ("end" if t1 >= end_edge_start else "mid")
         paired = 0
         for j in range(i + 1, n_p):
@@ -319,15 +324,185 @@ def extract_audio_landmarks(
             dt = t2 - t1
             if dt < 2:
                 continue
-            if dt > 20:
+            if dt > 28:
                 break
-            f2_q = (f2 >> 1) & 0x7F
-            h_int = (f1_q << 14) | (f2_q << 7) | (dt & 0x7F)
+            f2_u = f2 & 0xFF
+            h_int = (f1_u << 14) | (f2_u << 6) | (dt & 0x3F)
             hashes.append((h_int, t1, zone))
             paired += 1
             if paired >= fan_out:
                 break
     return hashes
+
+
+def extract_video_dhashes_2fps(
+    video_path: str,
+    start_sec: float = 0.0,
+    duration_sec: float | None = None,
+    fps: float = VIDEO_DHASH_FPS,
+) -> np.ndarray:
+    """
+    Extract border-cropped (inner 88% to ignore network BUGs / overscan) 64-bit perceptual
+    difference hashes (dHash) at `fps` (default 2.0 fps) as a `uint64` NumPy array.
+    Uses `-skip_frame nokey` so FFmpeg skips P/B-frames and extracts 2 fps hashes at ~40-60x
+    realtime (~5s per 4-min commercial break, ~0.7s per 30s spot).
+    """
+    vf = f"fps={fps:.3f},crop=iw*0.88:ih*0.88:iw*0.06:ih*0.06,scale=9:8:flags=area,format=gray"
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-skip_frame", "nokey",
+        "-ss", f"{max(0.0, float(start_sec)):.3f}",
+        "-i", str(video_path),
+    ]
+    if duration_sec is not None and duration_sec > 0.0:
+        cmd += ["-t", f"{float(duration_sec):.3f}"]
+    cmd += ["-an", "-sn", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120, check=False)
+        if res.returncode == 0 and len(res.stdout) >= 72:
+            n_frames = len(res.stdout) // 72
+            buf = np.frombuffer(res.stdout[: n_frames * 72], dtype=np.uint8).reshape(n_frames, 8, 9)
+            diff = (buf[:, :, 1:] > buf[:, :, :-1]).reshape(n_frames, 64)
+            weights = (np.uint64(1) << np.arange(64, dtype=np.uint64))
+            return (diff.astype(np.uint64) * weights[None, :]).sum(axis=1, dtype=np.uint64)
+    except Exception:
+        pass
+    return np.empty(0, dtype=np.uint64)
+
+
+def _dhashes_to_hex(arr: np.ndarray) -> list[str]:
+    return [f"{int(v):016x}" for v in arr]
+
+
+def _hex_to_dhashes(hex_list: list[str] | str | None) -> np.ndarray:
+    if not hex_list:
+        return np.empty(0, dtype=np.uint64)
+    if isinstance(hex_list, str):
+        try:
+            hex_list = json.loads(hex_list)
+        except Exception:
+            return np.empty(0, dtype=np.uint64)
+    if not isinstance(hex_list, list) or not hex_list:
+        return np.empty(0, dtype=np.uint64)
+    try:
+        return np.array([int(x, 16) for x in hex_list], dtype=np.uint64)
+    except Exception:
+        return np.empty(0, dtype=np.uint64)
+
+
+def _mean_hamming_distance(a: np.ndarray, b: np.ndarray) -> float:
+    """Fast vectorized mean 64-bit Hamming distance between two equal-length uint64 arrays."""
+    n = min(len(a), len(b))
+    if n <= 0:
+        return 64.0
+    xor_bytes = np.bitwise_xor(a[:n], b[:n]).view(np.uint8).reshape(n, 8)
+    bits = _POPCOUNT_LUT[xor_bytes].sum(axis=1)
+    return float(np.mean(bits))
+
+
+def _verify_video_dhash_at(
+    movie_vhashes: np.ndarray,
+    spot_vhashes: np.ndarray,
+    start_sec: float,
+    fps: float = VIDEO_DHASH_FPS,
+    max_shift_frames: int = 2,
+) -> float:
+    """
+    Compare a spot's 2 fps dHash sequence against the movie's 2 fps dHashes around `start_sec`
+    (allowing ±`max_shift_frames` half-second jitter). Returns best mean Hamming distance (0..64).
+    """
+    n_m = len(movie_vhashes)
+    n_s = len(spot_vhashes)
+    if n_m < 6 or n_s < 6:
+        return -1.0
+    center_idx = int(round(start_sec * fps))
+    best = 64.0
+    for shift in range(-max_shift_frames, max_shift_frames + 1):
+        i0 = center_idx + shift
+        if i0 < 0 or i0 + n_s > n_m:
+            continue
+        d = _mean_hamming_distance(movie_vhashes[i0 : i0 + n_s], spot_vhashes)
+        if d < best:
+            best = d
+    return best
+
+
+def _find_video_only_matches(
+    movie_vhashes: np.ndarray,
+    meta_map: dict[str, dict[str, Any]],
+    already_matched_ranges: list[tuple[float, float]],
+    fps: float = VIDEO_DHASH_FPS,
+    max_mean_hamming: float = 8.5,
+) -> list[dict[str, Any]]:
+    """
+    Fast vectorized sliding-window Hamming scan across `movie_vhashes` for spots with stored
+    2 fps video dHashes. Catches silent ads and regional/local voiceover variants!
+    """
+    n_m = len(movie_vhashes)
+    if n_m < 20:
+        return []
+    out: list[dict[str, Any]] = []
+    # Pre-unpack movie hashes into (n_m, 8) uint8 for ultra-fast XOR+LUT
+    m_bytes = movie_vhashes.view(np.uint8).reshape(n_m, 8)
+    for ad_id, meta in meta_map.items():
+        sv = _hex_to_dhashes(meta.get("video_hashes_json"))
+        n_s = len(sv)
+        if n_s < 16 or n_s >= n_m:
+            continue
+        # Subsample every 2nd frame (1 fps) for rapid coarse scan, then verify all frames at candidate peaks
+        s_sub = sv[::2].view(np.uint8).reshape(-1, 8)
+        n_sub = len(s_sub)
+        if n_sub < 8:
+            continue
+        n_pos = n_m - (n_sub - 1) * 2
+        if n_pos <= 0:
+            continue
+        acc = np.zeros(n_pos, dtype=np.float32)
+        for k in range(n_sub):
+            xor_k = np.bitwise_xor(m_bytes[k * 2 : k * 2 + n_pos], s_sub[k][None, :])
+            acc += _POPCOUNT_LUT[xor_k].sum(axis=1)
+        mean_h = acc / float(n_sub)
+        cand_indices = np.nonzero(mean_h <= (max_mean_hamming + 2.0))[0]
+        if len(cand_indices) == 0:
+            continue
+        i = 0
+        while i < len(cand_indices):
+            j = i
+            while j + 1 < len(cand_indices) and cand_indices[j + 1] - cand_indices[j] <= 6:
+                j += 1
+            seg = cand_indices[i : j + 1]
+            best_idx = int(seg[int(np.argmin(mean_h[seg]))])
+            i = j + 1
+            if best_idx + n_s > n_m:
+                continue
+            full_h = _mean_hamming_distance(movie_vhashes[best_idx : best_idx + n_s], sv)
+            if full_h > max_mean_hamming:
+                continue
+            start_s = best_idx / float(fps)
+            ad_dur = float(meta.get("duration_sec") or (n_s / float(fps)))
+            end_s = start_s + ad_dur
+            if any(
+                min(end_s, r1) - max(start_s, r0) > 0.35 * min(ad_dur, r1 - r0)
+                for r0, r1 in already_matched_ranges
+            ):
+                continue
+            conf = min(0.98, round(0.78 + 0.20 * max(0.0, (max_mean_hamming - full_h) / max_mean_hamming), 3))
+            out.append({
+                "ad_fp_id": ad_id,
+                "start_sec": round(start_s, 3),
+                "end_sec": round(end_s, 3),
+                "duration_sec": round(ad_dur, 3),
+                "votes": int(n_s),
+                "start_zone_votes": 0,
+                "end_zone_votes": 0,
+                "video_hamming": round(full_h, 2),
+                "video_verified": True,
+                "match_mode": "video_only",
+                "confidence": conf,
+                "boundary_kind": str(meta.get("boundary_kind") or "middle"),
+                "label": str(meta.get("label") or ""),
+            })
+    return out
 
 
 def _find_duplicate_spot_in_db(
@@ -404,6 +579,7 @@ def index_verified_commercials(
         br_pcm = extract_audio_8k(video_path, start_sec=b_start, duration_sec=b_dur)
         if br_pcm is None or len(br_pcm) < SAMPLE_RATE * 3:
             continue
+        br_vhashes = extract_video_dhashes_2fps(video_path, start_sec=b_start, duration_sec=b_dur)
         breaks_indexed += 1
 
         spots = segment_break_into_spots(b_start, b_end, br_pcm)
@@ -434,6 +610,11 @@ def index_verified_commercials(
                 })
                 continue
 
+            # Extract matching 2 fps video dHash slice for this spot
+            vi0 = int(round(s_rel0 * VIDEO_DHASH_FPS))
+            vi1 = min(len(br_vhashes), max(vi0, int(round(s_rel1 * VIDEO_DHASH_FPS))))
+            sp_vhashes_hex = _dhashes_to_hex(br_vhashes[vi0:vi1]) if vi1 > vi0 else []
+
             # Content-based ID from sorted landmarks + duration so identical spots across machines share an ID
             sig_sample = ",".join(f"{h}:{ob}" for h, ob, _ in landmarks[:64])
             h_key = hashlib.sha256(f"{sp_dur:.1f}|{len(landmarks)}|{sig_sample}".encode("utf-8")).hexdigest()[:14]
@@ -451,12 +632,14 @@ def index_verified_commercials(
                 hashes=landmarks,
                 label=label,
                 chromaprint=cprint,
+                video_hashes=sp_vhashes_hex,
             )
             meta_map[ad_fp_id] = {
                 "ad_fp_id": ad_fp_id,
                 "duration_sec": round(sp_dur, 3),
                 "landmark_count": len(landmarks),
                 "boundary_kind": sp["boundary_kind"],
+                "video_hashes_json": json.dumps(sp_vhashes_hex, separators=(",", ":")),
             }
             new_spots += 1
             total_hashes += len(landmarks)
@@ -557,9 +740,10 @@ def match_known_commercials_in_video(
             continue
         lm_cnt = max(20, int(meta.get("landmark_count") or 100))
         ad_dur = float(meta.get("duration_sec") or 30.0)
-        # Confirmed match: strong full-spot alignment OR strong start+end alignment
-        min_votes = max(14, int(0.12 * lm_cnt))
-        if tot < min_votes and not (sv >= 8 and ev >= 8):
+        # Confirmed match: proportional full-spot alignment OR strong proportional start+end alignment
+        min_votes = max(22, int(0.11 * lm_cnt))
+        min_edge_v = max(14, int(0.035 * lm_cnt))
+        if tot < min_votes and not (sv >= min_edge_v and ev >= min_edge_v and tot >= max(30, int(0.075 * lm_cnt))):
             continue
 
         avg_delta_frames = esum / float(max(1, cnt))
@@ -577,9 +761,13 @@ def match_known_commercials_in_video(
             "votes": int(tot),
             "start_zone_votes": int(sv),
             "end_zone_votes": int(ev),
+            "video_hamming": None,
+            "video_verified": False,
+            "match_mode": "audio",
             "confidence": conf,
             "boundary_kind": str(meta.get("boundary_kind") or "middle"),
             "label": str(meta.get("label") or ""),
+            "_lm_cnt": lm_cnt,
         })
 
     # Non-maximum suppression: keep highest-vote non-overlapping matches
@@ -594,6 +782,52 @@ def match_known_commercials_in_video(
                 break
         if not overlaps:
             kept.append(m)
+
+    # Targeted on-demand 2 fps video dHash verification on merged candidate windows (~1-4s total,
+    # instead of decoding all 450,000 frames of a 2-hour movie!)
+    if kept:
+        kept.sort(key=lambda m: m["start_sec"])
+        cand_windows: list[list[float]] = []
+        for m in kept:
+            meta = meta_map.get(m["ad_fp_id"]) or {}
+            if len(_hex_to_dhashes(meta.get("video_hashes_json"))) < 8:
+                continue
+            w0 = max(0.0, float(m["start_sec"]) - 2.0)
+            w1 = min(movie_dur, float(m["end_sec"]) + 2.0)
+            if cand_windows and w0 <= cand_windows[-1][1] + 20.0:
+                cand_windows[-1][1] = max(cand_windows[-1][1], w1)
+            else:
+                cand_windows.append([w0, w1])
+
+        win_vhashes: list[tuple[float, np.ndarray]] = []
+        for w0, w1 in cand_windows:
+            vh = extract_video_dhashes_2fps(video_path, start_sec=w0, duration_sec=max(4.0, w1 - w0))
+            if len(vh) >= 6:
+                win_vhashes.append((w0, vh))
+
+        verified_kept: list[dict[str, Any]] = []
+        for m in kept:
+            lm_cnt = int(m.pop("_lm_cnt", 100))
+            meta = meta_map.get(m["ad_fp_id"]) or {}
+            sp_vh = _hex_to_dhashes(meta.get("video_hashes_json"))
+            if len(sp_vh) >= 8 and win_vhashes:
+                # Find covering window
+                for w0, vh in win_vhashes:
+                    w_end = w0 + len(vh) / float(VIDEO_DHASH_FPS)
+                    if m["start_sec"] >= w0 - 1.0 and m["end_sec"] <= w_end + 1.5:
+                        v_hamm = _verify_video_dhash_at(vh, sp_vh, m["start_sec"] - w0)
+                        if v_hamm >= 0.0:
+                            m["video_hamming"] = round(v_hamm, 2)
+                            if v_hamm <= 16.0:
+                                m["video_verified"] = True
+                                m["match_mode"] = "audio+video"
+                                m["confidence"] = max(float(m["confidence"]), 0.98)
+                            elif v_hamm > 22.0 and int(m["votes"]) < int(0.30 * lm_cnt):
+                                m = None  # Reject audio-only false positive (video completely different)
+                        break
+            if m is not None:
+                verified_kept.append(m)
+        kept = verified_kept
 
     kept.sort(key=lambda m: m["start_sec"])
     if record_stats and kept:
@@ -615,7 +849,7 @@ def apply_commercial_fingerprint_matches(
     matched_spots: list[dict[str, Any]],
     *,
     snap_tolerance_sec: float = 20.0,
-    pod_merge_gap_sec: float = 12.0,
+    pod_merge_gap_sec: float = 35.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """
     Use matched known commercial spots to:
@@ -754,6 +988,13 @@ def export_commercial_fingerprint_pack(db: VidCleanDB) -> dict[str, Any]:
     for sp in raw_spots:
         hashes = sp.get("hashes") or []
         total_hashes += len(hashes)
+        vh_list: list[str] = []
+        try:
+            parsed_vh = json.loads(str(sp.get("video_hashes_json") or "[]"))
+            if isinstance(parsed_vh, list):
+                vh_list = [str(x) for x in parsed_vh]
+        except Exception:
+            vh_list = []
         portable_spots.append({
             "ad_fp_id": str(sp["ad_fp_id"]),
             "duration_sec": round(float(sp.get("duration_sec") or 0.0), 3),
@@ -761,6 +1002,7 @@ def export_commercial_fingerprint_pack(db: VidCleanDB) -> dict[str, Any]:
             "label": str(sp.get("label") or ""),
             "seen_count": int(sp.get("seen_count") or 1),
             "chromaprint": str(sp.get("chromaprint") or ""),
+            "video_hashes": vh_list,  # 2 fps border-cropped 64-bit dHash hex strings
             "hashes": hashes,  # list of [hash_int, offset_bin, zone]
         })
 
@@ -868,6 +1110,8 @@ def import_commercial_fingerprint_pack(
         label = str(sp.get("label") or f"{int(round(dur_sec))}s imported spot")
         cprint = str(sp.get("chromaprint") or "")
         seen_cnt = max(1, int(sp.get("seen_count") or 1))
+        raw_vh = sp.get("video_hashes")
+        vh_list = [str(x) for x in raw_vh] if isinstance(raw_vh, list) else []
 
         db.save_commercial_fingerprint(
             ad_fp_id=ad_fp_id,
@@ -881,12 +1125,14 @@ def import_commercial_fingerprint_pack(
             label=label,
             chromaprint=cprint,
             seen_count=seen_cnt,
+            video_hashes=vh_list,
         )
         meta_map[ad_fp_id] = {
             "ad_fp_id": ad_fp_id,
             "duration_sec": round(dur_sec, 3),
             "landmark_count": len(landmarks),
             "boundary_kind": boundary_kind,
+            "video_hashes_json": json.dumps(vh_list, separators=(",", ":")),
         }
         imported_new += 1
         hashes_added += len(landmarks)

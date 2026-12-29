@@ -212,6 +212,7 @@ class VidCleanDB:
                     match_count INTEGER NOT NULL DEFAULT 0,
                     label TEXT NOT NULL DEFAULT '',
                     chromaprint TEXT NOT NULL DEFAULT '',
+                    video_hashes_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -228,10 +229,12 @@ class VidCleanDB:
                 CREATE INDEX IF NOT EXISTS idx_comm_fp_ad ON commercial_fp_hashes(ad_fp_id);
                 """
             )
-            # Safe schema migration for existing DBs without chromaprint column
+            # Safe schema migration for existing DBs without chromaprint / video_hashes_json columns
             cols = {r[1] for r in conn.execute("PRAGMA table_info(commercial_fingerprints)").fetchall()}
             if "chromaprint" not in cols:
                 conn.execute("ALTER TABLE commercial_fingerprints ADD COLUMN chromaprint TEXT NOT NULL DEFAULT ''")
+            if "video_hashes_json" not in cols:
+                conn.execute("ALTER TABLE commercial_fingerprints ADD COLUMN video_hashes_json TEXT NOT NULL DEFAULT '[]'")
 
     # === Crash / Interruption Recovery Helpers ===
     def mark_interrupted_runs(self, group_id: str | None = None) -> int:
@@ -1017,17 +1020,20 @@ class VidCleanDB:
         label: str = "",
         chromaprint: str = "",
         seen_count: int = 1,
+        video_hashes: list[str] | None = None,
     ) -> None:
-        """Persist a known commercial spot and its (hash_int, offset_bin, zone) audio landmarks."""
+        """Persist a known commercial spot, its audio landmarks, and optional 2 fps video dHashes."""
         now = _now_iso()
+        vh_json = json.dumps(list(video_hashes or []), separators=(",", ":"))
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO commercial_fingerprints (
                     ad_fp_id, source_group_id, source_break_idx, duration_sec,
                     start_in_source_sec, end_in_source_sec, boundary_kind,
-                    landmark_count, seen_count, match_count, label, chromaprint, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                    landmark_count, seen_count, match_count, label, chromaprint,
+                    video_hashes_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                 """,
                 (
                     ad_fp_id,
@@ -1041,6 +1047,7 @@ class VidCleanDB:
                     max(1, int(seen_count)),
                     str(label),
                     str(chromaprint or ""),
+                    vh_json,
                     now,
                     now,
                 ),
