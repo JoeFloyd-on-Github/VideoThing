@@ -889,8 +889,10 @@ def match_known_commercials_in_video(
                                 m["video_verified"] = True
                                 m["match_mode"] = "audio+video"
                                 m["confidence"] = max(float(m["confidence"]), 0.98)
-                            elif v_hamm > 22.0 and int(m["votes"]) < int(0.30 * lm_cnt):
-                                m = None  # Reject audio-only false positive (video completely different)
+                            elif v_hamm > 24.0:
+                                m = None  # Video is completely unrelated (~32/64 random): reject shared-music/credits false positive!
+                            elif v_hamm > 20.0 and int(m["votes"]) < int(0.30 * lm_cnt):
+                                m = None  # Weak audio + poor video agreement -> reject
                         break
             if m is not None:
                 verified_kept.append(m)
