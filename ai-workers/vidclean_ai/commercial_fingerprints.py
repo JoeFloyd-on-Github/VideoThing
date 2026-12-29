@@ -21,6 +21,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -545,18 +546,36 @@ def _find_duplicate_spot_in_db(
     return None
 
 
+def _infer_broadcast_date(text: str) -> str:
+    """Extract YYYY-MM-DD or YYYY broadcast date hint from a group title or filename."""
+    s = str(text or "")
+    m = re.search(r"(20\d{2}-\d{2}-\d{2})", s)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"\b(19\d{2}|20\d{2})\b", s)
+    return m2.group(1) if m2 else ""
+
+
 def index_verified_commercials(
     group_id: str,
     video_path: str,
     commercials: list[dict[str, Any]],
     db: VidCleanDB,
+    *,
+    show_title: str = "",
+    network: str = "",
+    broadcast_date: str = "",
+    stream_uid: str = "",
+    enqueue_ai: bool = False,
 ) -> dict[str, Any]:
     """
     Segment all human-verified commercial breaks for `group_id` into individual commercial
     spots (10/15/20/30/45/60s + silence-dip snapping), extract start/mid/end spectral-peak
-    audio fingerprints, deduplicate against existing spots, and persist into SQLite.
+    audio fingerprints + 2 fps video dHashes, deduplicate against existing spots, record
+    each airing in `commercial_airings`, and optionally enqueue new spots for idle AI summary.
     """
     t0 = time.perf_counter()
+    eff_date = str(broadcast_date or "").strip() or _infer_broadcast_date(show_title) or _infer_broadcast_date(video_path)
     if not commercials:
         return {
             "group_id": group_id,
@@ -565,6 +584,7 @@ def index_verified_commercials(
             "new_spots_added": 0,
             "deduplicated_spots": 0,
             "total_hashes_added": 0,
+            "queued_for_ai": 0,
             "elapsed_sec": 0.0,
             "spots": [],
         }
@@ -573,6 +593,7 @@ def index_verified_commercials(
     breaks_indexed = 0
     spots_segmented = 0
     new_spots = 0
+    queued_for_ai = 0
     dedup_spots = 0
     total_hashes = 0
     indexed_spots_out: list[dict[str, Any]] = []
@@ -609,6 +630,20 @@ def index_verified_commercials(
             dup_id = _find_duplicate_spot_in_db(landmarks, db, meta_map)
             if dup_id is not None:
                 db.increment_commercial_fp_seen(dup_id)
+                db.record_commercial_airing(
+                    dup_id,
+                    group_id=group_id,
+                    show_title=show_title,
+                    network=network,
+                    broadcast_date=eff_date,
+                    stream_uid=stream_uid,
+                    break_idx=b_idx,
+                    start_sec=float(sp["start_sec"]),
+                    end_sec=float(sp["end_sec"]),
+                    duration_sec=round(sp_dur, 3),
+                    match_mode="indexed_dedup",
+                    confidence=1.0,
+                )
                 dedup_spots += 1
                 indexed_spots_out.append({
                     **sp,
@@ -642,6 +677,29 @@ def index_verified_commercials(
                 chromaprint=cprint,
                 video_hashes=sp_vhashes_hex,
             )
+            db.record_commercial_airing(
+                ad_fp_id,
+                group_id=group_id,
+                show_title=show_title,
+                network=network,
+                broadcast_date=eff_date,
+                stream_uid=stream_uid,
+                break_idx=b_idx,
+                start_sec=float(sp["start_sec"]),
+                end_sec=float(sp["end_sec"]),
+                duration_sec=round(sp_dur, 3),
+                match_mode="indexed",
+                confidence=1.0,
+            )
+            if enqueue_ai:
+                try:
+                    from .commercial_ai_worker import enqueue_spot_clip_for_ai
+                    if enqueue_spot_clip_for_ai(
+                        ad_fp_id, video_path, float(sp["start_sec"]), float(sp["end_sec"]), db
+                    ):
+                        queued_for_ai += 1
+                except Exception:
+                    pass
             meta_map[ad_fp_id] = {
                 "ad_fp_id": ad_fp_id,
                 "duration_sec": round(sp_dur, 3),
@@ -663,6 +721,7 @@ def index_verified_commercials(
         "breaks_indexed": breaks_indexed,
         "spots_segmented": spots_segmented,
         "new_spots_added": new_spots,
+        "queued_for_ai": queued_for_ai,
         "deduplicated_spots": dedup_spots,
         "total_hashes_added": total_hashes,
         "elapsed_sec": round(time.perf_counter() - t0, 3),
@@ -1008,9 +1067,24 @@ def export_commercial_fingerprint_pack(db: VidCleanDB) -> dict[str, Any]:
             "duration_sec": round(float(sp.get("duration_sec") or 0.0), 3),
             "boundary_kind": str(sp.get("boundary_kind") or "middle"),
             "label": str(sp.get("label") or ""),
+            "brand": str(sp.get("brand") or ""),
+            "product": str(sp.get("product") or ""),
+            "category": str(sp.get("category") or ""),
+            "tagline": str(sp.get("tagline") or ""),
+            "summary": str(sp.get("summary") or ""),
+            "transcript": str(sp.get("transcript") or ""),
+            "visual_notes": str(sp.get("visual_notes") or ""),
+            "network": str(sp.get("network") or ""),
+            "first_aired_date": str(sp.get("first_aired_date") or ""),
+            "last_aired_date": str(sp.get("last_aired_date") or ""),
+            "is_promo": bool(sp.get("is_promo", 0)),
+            "is_local_ad": bool(sp.get("is_local_ad", 0)),
+            "ai_status": str(sp.get("ai_status") or "unprocessed"),
+            "ai_model": str(sp.get("ai_model") or ""),
             "seen_count": int(sp.get("seen_count") or 1),
             "chromaprint": str(sp.get("chromaprint") or ""),
             "video_hashes": vh_list,  # 2 fps border-cropped 64-bit dHash hex strings
+            "airings": sp.get("airings") or [],
             "hashes": hashes,  # list of [hash_int, offset_bin, zone]
         })
 
@@ -1135,6 +1209,32 @@ def import_commercial_fingerprint_pack(
             seen_count=seen_cnt,
             video_hashes=vh_list,
         )
+        # Restore rich research metadata & airings if present in portable pack
+        meta_fields = {
+            k: sp[k] for k in (
+                "brand", "product", "category", "tagline", "summary", "transcript",
+                "visual_notes", "network", "first_aired_date", "last_aired_date",
+                "is_promo", "is_local_ad", "ai_status", "ai_model",
+            )
+            if k in sp and sp[k] not in (None, "")
+        }
+        if meta_fields:
+            db.update_commercial_metadata(ad_fp_id, **meta_fields)
+        for ar in (sp.get("airings") or []):
+            if isinstance(ar, dict):
+                db.record_commercial_airing(
+                    ad_fp_id,
+                    group_id=source_tag,
+                    show_title=str(ar.get("show_title") or ""),
+                    network=str(ar.get("network") or ""),
+                    broadcast_date=str(ar.get("broadcast_date") or ""),
+                    break_idx=int(ar.get("break_idx") or 0),
+                    start_sec=float(ar.get("start_sec") or 0.0),
+                    end_sec=float(ar.get("end_sec") or 0.0),
+                    duration_sec=float(ar.get("duration_sec") or dur_sec),
+                    match_mode=str(ar.get("match_mode") or "imported"),
+                    confidence=float(ar.get("confidence") or 1.0),
+                )
         meta_map[ad_fp_id] = {
             "ad_fp_id": ad_fp_id,
             "duration_sec": round(dur_sec, 3),

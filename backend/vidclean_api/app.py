@@ -45,6 +45,10 @@ db = VidCleanDB(DEFAULT_DB_PATH)
 # Automatically mark any orphaned 'running' rows from an abrupt crash/reboot on startup
 db.mark_interrupted_runs()
 
+from vidclean_ai.commercial_ai_worker import CommercialAIIdleWorker
+_ad_ai_worker = CommercialAIIdleWorker(db, poll_interval_sec=30.0)
+_ad_ai_worker.start()
+
 app = FastAPI(title="VidClean Broadcast Mastering & AI Restoration API", version="0.3.0")
 
 app.add_middleware(
@@ -2462,11 +2466,75 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
 
 @app.get("/api/commercial-fingerprints")
 def list_commercial_fingerprints_endpoint(limit: int = 100) -> dict[str, Any]:
-    """List stats and indexed spots in the Known Commercial Audio Fingerprint DB."""
+    """List stats, queue summary, and indexed spots in the Known Commercial Fingerprint DB."""
     return {
         "stats": db.get_commercial_fp_stats(),
+        "queue": db.get_commercial_ai_queue_status(),
         "spots": db.list_commercial_fingerprints(limit=max(1, min(500, int(limit)))),
     }
+
+
+@app.patch("/api/commercial-fingerprints/{ad_fp_id}/metadata")
+def update_commercial_metadata_endpoint(ad_fp_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    """Update human or research metadata (brand, product, category, tagline, summary, network, etc.) on a commercial."""
+    ok = db.update_commercial_metadata(ad_fp_id, **body)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Commercial fingerprint not found or no valid fields supplied")
+    return {"ok": True, "ad_fp_id": ad_fp_id}
+
+
+@app.get("/api/commercial-airings")
+def list_commercial_airings_endpoint(
+    ad_fp_id: str | None = None,
+    broadcast_date: str | None = None,
+    network: str | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Query individual recorded broadcast airings of commercials (for research & analytics)."""
+    airings = db.list_commercial_airings(
+        ad_fp_id=ad_fp_id,
+        broadcast_date=broadcast_date,
+        network=network,
+        limit=max(1, min(2000, int(limit))),
+    )
+    return {"count": len(airings), "airings": airings}
+
+
+@app.get("/api/commercial-ai-queue")
+def get_commercial_ai_queue_endpoint() -> dict[str, Any]:
+    """Inspect the idle-only AI commercial summarization queue and host idle status."""
+    from vidclean_ai.commercial_ai_worker import is_machine_idle
+
+    idle, reason = is_machine_idle(db)
+    return {
+        "queue": db.get_commercial_ai_queue_status(),
+        "machine_idle": idle,
+        "idle_reason": reason,
+        "worker_status": _ad_ai_worker.last_status if _ad_ai_worker else "stopped",
+        "worker_paused": _ad_ai_worker._paused if _ad_ai_worker else True,
+    }
+
+
+@app.post("/api/commercial-ai-queue/pause")
+def pause_commercial_ai_queue_endpoint() -> dict[str, Any]:
+    if _ad_ai_worker:
+        _ad_ai_worker.set_paused(True)
+    return {"ok": True, "paused": True}
+
+
+@app.post("/api/commercial-ai-queue/resume")
+def resume_commercial_ai_queue_endpoint() -> dict[str, Any]:
+    if _ad_ai_worker:
+        _ad_ai_worker.set_paused(False)
+    return {"ok": True, "paused": False}
+
+
+@app.post("/api/commercial-ai-queue/process-one")
+def process_one_commercial_ai_endpoint(force: bool = False) -> dict[str, Any]:
+    """Process one pending commercial from the AI summary queue (respects idle gate unless force=true)."""
+    from vidclean_ai.commercial_ai_worker import process_one_queued_commercial
+
+    return process_one_queued_commercial(db, force=force)
 
 
 @app.get("/api/commercial-fingerprints/export")
@@ -2525,7 +2593,14 @@ def index_group_commercial_fingerprints(group_id: str) -> dict[str, Any]:
     commercials = list(v0.get("commercials") or [])
     if not commercials:
         raise HTTPException(status_code=400, detail="No commercial breaks saved for this group yet")
-    return index_verified_commercials(group_id, src_path, commercials, db)
+    return index_verified_commercials(
+        group_id,
+        src_path,
+        commercials,
+        db,
+        show_title=str(g.get("title") or ""),
+        enqueue_ai=True,
+    )
 
 
 @app.delete("/api/commercial-fingerprints/{ad_fp_id}")

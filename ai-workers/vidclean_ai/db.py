@@ -213,10 +213,28 @@ class VidCleanDB:
                     label TEXT NOT NULL DEFAULT '',
                     chromaprint TEXT NOT NULL DEFAULT '',
                     video_hashes_json TEXT NOT NULL DEFAULT '[]',
+                    brand TEXT NOT NULL DEFAULT '',
+                    product TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT '',
+                    tagline TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    transcript TEXT NOT NULL DEFAULT '',
+                    visual_notes TEXT NOT NULL DEFAULT '',
+                    network TEXT NOT NULL DEFAULT '',
+                    first_aired_date TEXT NOT NULL DEFAULT '',
+                    last_aired_date TEXT NOT NULL DEFAULT '',
+                    is_promo INTEGER NOT NULL DEFAULT 0,
+                    is_local_ad INTEGER NOT NULL DEFAULT 0,
+                    ai_status TEXT NOT NULL DEFAULT 'unprocessed',
+                    ai_model TEXT NOT NULL DEFAULT '',
+                    ai_updated_at TEXT NOT NULL DEFAULT '',
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_comm_fp_group ON commercial_fingerprints(source_group_id);
+                CREATE INDEX IF NOT EXISTS idx_comm_fp_brand ON commercial_fingerprints(brand);
+                CREATE INDEX IF NOT EXISTS idx_comm_fp_category ON commercial_fingerprints(category);
 
                 CREATE TABLE IF NOT EXISTS commercial_fp_hashes (
                     hash_int INTEGER NOT NULL,
@@ -228,14 +246,69 @@ class VidCleanDB:
                 CREATE INDEX IF NOT EXISTS idx_comm_fp_hash ON commercial_fp_hashes(hash_int);
                 CREATE INDEX IF NOT EXISTS idx_comm_fp_hash_cover ON commercial_fp_hashes(hash_int, ad_fp_id, offset_bin, zone);
                 CREATE INDEX IF NOT EXISTS idx_comm_fp_ad ON commercial_fp_hashes(ad_fp_id);
+
+                CREATE TABLE IF NOT EXISTS commercial_airings (
+                    airing_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ad_fp_id TEXT NOT NULL,
+                    group_id TEXT NOT NULL DEFAULT '',
+                    show_title TEXT NOT NULL DEFAULT '',
+                    network TEXT NOT NULL DEFAULT '',
+                    broadcast_date TEXT NOT NULL DEFAULT '',
+                    stream_uid TEXT NOT NULL DEFAULT '',
+                    break_idx INTEGER NOT NULL DEFAULT 0,
+                    start_sec REAL NOT NULL,
+                    end_sec REAL NOT NULL,
+                    duration_sec REAL NOT NULL,
+                    match_mode TEXT NOT NULL DEFAULT 'indexed',
+                    confidence REAL NOT NULL DEFAULT 1.0,
+                    video_hamming REAL,
+                    detected_at TEXT NOT NULL,
+                    FOREIGN KEY (ad_fp_id) REFERENCES commercial_fingerprints(ad_fp_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_comm_air_ad ON commercial_airings(ad_fp_id);
+                CREATE INDEX IF NOT EXISTS idx_comm_air_date ON commercial_airings(broadcast_date);
+                CREATE INDEX IF NOT EXISTS idx_comm_air_group ON commercial_airings(group_id);
+
+                CREATE TABLE IF NOT EXISTS commercial_ai_queue (
+                    ad_fp_id TEXT PRIMARY KEY,
+                    clip_path TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    enqueued_at TEXT NOT NULL,
+                    started_at TEXT NOT NULL DEFAULT '',
+                    finished_at TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY (ad_fp_id) REFERENCES commercial_fingerprints(ad_fp_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_comm_aiq_status ON commercial_ai_queue(status, priority DESC, enqueued_at ASC);
                 """
             )
-            # Safe schema migration for existing DBs without chromaprint / video_hashes_json columns
+            # Safe schema migration for existing DBs
             cols = {r[1] for r in conn.execute("PRAGMA table_info(commercial_fingerprints)").fetchall()}
-            if "chromaprint" not in cols:
-                conn.execute("ALTER TABLE commercial_fingerprints ADD COLUMN chromaprint TEXT NOT NULL DEFAULT ''")
-            if "video_hashes_json" not in cols:
-                conn.execute("ALTER TABLE commercial_fingerprints ADD COLUMN video_hashes_json TEXT NOT NULL DEFAULT '[]'")
+            migrations = [
+                ("chromaprint", "TEXT NOT NULL DEFAULT ''"),
+                ("video_hashes_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("brand", "TEXT NOT NULL DEFAULT ''"),
+                ("product", "TEXT NOT NULL DEFAULT ''"),
+                ("category", "TEXT NOT NULL DEFAULT ''"),
+                ("tagline", "TEXT NOT NULL DEFAULT ''"),
+                ("summary", "TEXT NOT NULL DEFAULT ''"),
+                ("transcript", "TEXT NOT NULL DEFAULT ''"),
+                ("visual_notes", "TEXT NOT NULL DEFAULT ''"),
+                ("network", "TEXT NOT NULL DEFAULT ''"),
+                ("first_aired_date", "TEXT NOT NULL DEFAULT ''"),
+                ("last_aired_date", "TEXT NOT NULL DEFAULT ''"),
+                ("is_promo", "INTEGER NOT NULL DEFAULT 0"),
+                ("is_local_ad", "INTEGER NOT NULL DEFAULT 0"),
+                ("ai_status", "TEXT NOT NULL DEFAULT 'unprocessed'"),
+                ("ai_model", "TEXT NOT NULL DEFAULT ''"),
+                ("ai_updated_at", "TEXT NOT NULL DEFAULT ''"),
+                ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE commercial_fingerprints ADD COLUMN {col_name} {col_def}")
 
     # === Crash / Interruption Recovery Helpers ===
     def mark_interrupted_runs(self, group_id: str | None = None) -> int:
@@ -1149,7 +1222,7 @@ class VidCleanDB:
             return cur.rowcount
 
     def export_all_commercial_fingerprints(self) -> list[dict[str, Any]]:
-        """Export every commercial spot with its compact (hash_int, offset_bin, zone) landmarks."""
+        """Export every commercial spot with its compact (hash_int, offset_bin, zone) landmarks and airing records."""
         with self._connect() as conn:
             spot_rows = conn.execute(
                 "SELECT * FROM commercial_fingerprints ORDER BY created_at ASC, ad_fp_id ASC"
@@ -1157,14 +1230,244 @@ class VidCleanDB:
             hash_rows = conn.execute(
                 "SELECT ad_fp_id, hash_int, offset_bin, zone FROM commercial_fp_hashes ORDER BY ad_fp_id, offset_bin"
             ).fetchall()
+            air_rows = conn.execute(
+                "SELECT ad_fp_id, show_title, network, broadcast_date, break_idx, start_sec, end_sec, duration_sec, match_mode, confidence, detected_at FROM commercial_airings ORDER BY broadcast_date ASC, detected_at ASC"
+            ).fetchall()
         by_ad: dict[str, list[list[Any]]] = {}
         for hr in hash_rows:
             by_ad.setdefault(str(hr["ad_fp_id"]), []).append(
                 [int(hr["hash_int"]), int(hr["offset_bin"]), str(hr["zone"])]
             )
+        air_by_ad: dict[str, list[dict[str, Any]]] = {}
+        for ar in air_rows:
+            d_ar = dict(ar)
+            ad_k = str(d_ar.pop("ad_fp_id"))
+            air_by_ad.setdefault(ad_k, []).append(d_ar)
         out: list[dict[str, Any]] = []
         for sr in spot_rows:
             d = dict(sr)
             d["hashes"] = by_ad.get(str(d["ad_fp_id"]), [])
+            d["airings"] = air_by_ad.get(str(d["ad_fp_id"]), [])
             out.append(d)
         return out
+
+    # === Commercial Research Metadata, Airings Log & Idle AI Queue Helpers ===
+
+    def update_commercial_metadata(self, ad_fp_id: str, **fields: Any) -> bool:
+        """Update human or AI-generated research metadata fields on a commercial spot."""
+        allowed = {
+            "label", "brand", "product", "category", "tagline", "summary",
+            "transcript", "visual_notes", "network", "first_aired_date", "last_aired_date",
+            "is_promo", "is_local_ad", "ai_status", "ai_model", "ai_updated_at", "metadata_json",
+        }
+        updates: list[str] = []
+        params: list[Any] = []
+        for k, v in fields.items():
+            if k not in allowed or v is None:
+                continue
+            if k == "metadata_json" and not isinstance(v, str):
+                v = json.dumps(v, separators=(",", ":"))
+            elif k in ("is_promo", "is_local_ad"):
+                v = 1 if bool(v) else 0
+            updates.append(f"{k} = ?")
+            params.append(v)
+        if not updates:
+            return False
+        updates.append("updated_at = ?")
+        params.append(_now_iso())
+        params.append(ad_fp_id)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE commercial_fingerprints SET {', '.join(updates)} WHERE ad_fp_id = ?",
+                params,
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def record_commercial_airing(
+        self,
+        ad_fp_id: str,
+        *,
+        group_id: str = "",
+        show_title: str = "",
+        network: str = "",
+        broadcast_date: str = "",
+        stream_uid: str = "",
+        break_idx: int = 0,
+        start_sec: float = 0.0,
+        end_sec: float = 0.0,
+        duration_sec: float = 0.0,
+        match_mode: str = "indexed",
+        confidence: float = 1.0,
+        video_hamming: float | None = None,
+    ) -> int:
+        """Record an individual broadcast airing of `ad_fp_id` (idempotent per group+start_sec ±3s)."""
+        now = _now_iso()
+        with self._connect() as conn:
+            existing = conn.execute(
+                """
+                SELECT airing_id FROM commercial_airings
+                WHERE ad_fp_id = ? AND group_id = ? AND ABS(start_sec - ?) <= 3.0
+                LIMIT 1
+                """,
+                (ad_fp_id, str(group_id), float(start_sec)),
+            ).fetchone()
+            if existing:
+                return int(existing["airing_id"])
+            cur = conn.execute(
+                """
+                INSERT INTO commercial_airings (
+                    ad_fp_id, group_id, show_title, network, broadcast_date, stream_uid,
+                    break_idx, start_sec, end_sec, duration_sec, match_mode, confidence,
+                    video_hamming, detected_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ad_fp_id, str(group_id), str(show_title), str(network), str(broadcast_date),
+                    str(stream_uid), int(break_idx), round(float(start_sec), 3), round(float(end_sec), 3),
+                    round(float(duration_sec or max(0.0, end_sec - start_sec)), 3),
+                    str(match_mode), float(confidence),
+                    float(video_hamming) if video_hamming is not None else None,
+                    now,
+                ),
+            )
+            # Update first_aired_date / last_aired_date / network on parent commercial spot
+            if broadcast_date:
+                row = conn.execute(
+                    "SELECT first_aired_date, last_aired_date, network FROM commercial_fingerprints WHERE ad_fp_id = ?",
+                    (ad_fp_id,),
+                ).fetchone()
+                if row:
+                    fa = str(row["first_aired_date"] or "")
+                    la = str(row["last_aired_date"] or "")
+                    net = str(row["network"] or "") or str(network)
+                    new_fa = broadcast_date if (not fa or broadcast_date < fa) else fa
+                    new_la = broadcast_date if (not la or broadcast_date > la) else la
+                    conn.execute(
+                        "UPDATE commercial_fingerprints SET first_aired_date = ?, last_aired_date = ?, network = ?, updated_at = ? WHERE ad_fp_id = ?",
+                        (new_fa, new_la, net, now, ad_fp_id),
+                    )
+            conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def list_commercial_airings(
+        self,
+        *,
+        ad_fp_id: str | None = None,
+        broadcast_date: str | None = None,
+        network: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if ad_fp_id:
+            clauses.append("a.ad_fp_id = ?")
+            params.append(ad_fp_id)
+        if broadcast_date:
+            clauses.append("a.broadcast_date LIKE ?")
+            params.append(f"{broadcast_date}%")
+        if network:
+            clauses.append("LOWER(a.network) LIKE LOWER(?)")
+            params.append(f"%{network}%")
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(int(limit))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT a.*, f.brand, f.product, f.category, f.label, f.summary
+                FROM commercial_airings a
+                LEFT JOIN commercial_fingerprints f ON a.ad_fp_id = f.ad_fp_id
+                {where_sql}
+                ORDER BY a.broadcast_date DESC, a.detected_at DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def enqueue_commercial_ai_job(self, ad_fp_id: str, clip_path: str, priority: int = 0) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO commercial_ai_queue (
+                    ad_fp_id, clip_path, status, priority, attempts, last_error, enqueued_at
+                ) VALUES (?, ?, 'pending', ?, 0, '', ?)
+                """,
+                (ad_fp_id, str(clip_path), int(priority), now),
+            )
+            conn.execute(
+                "UPDATE commercial_fingerprints SET ai_status = 'queued', updated_at = ? WHERE ad_fp_id = ? AND ai_status = 'unprocessed'",
+                (now, ad_fp_id),
+            )
+            conn.commit()
+
+    def claim_next_commercial_ai_job(self) -> dict[str, Any] | None:
+        now = _now_iso()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT q.*, f.duration_sec, f.network, f.first_aired_date, f.label
+                FROM commercial_ai_queue q
+                LEFT JOIN commercial_fingerprints f ON q.ad_fp_id = f.ad_fp_id
+                WHERE q.status = 'pending' AND q.attempts < 3
+                ORDER BY q.priority DESC, q.enqueued_at ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            if not row:
+                return None
+            ad_id = str(row["ad_fp_id"])
+            conn.execute(
+                "UPDATE commercial_ai_queue SET status = 'running', attempts = attempts + 1, started_at = ? WHERE ad_fp_id = ?",
+                (now, ad_id),
+            )
+            conn.execute(
+                "UPDATE commercial_fingerprints SET ai_status = 'running', updated_at = ? WHERE ad_fp_id = ?",
+                (now, ad_id),
+            )
+            conn.commit()
+            return dict(row)
+
+    def complete_commercial_ai_job(self, ad_fp_id: str, status: str = "done", error: str = "") -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE commercial_ai_queue SET status = ?, last_error = ?, finished_at = ? WHERE ad_fp_id = ?",
+                (str(status), str(error or ""), now, ad_fp_id),
+            )
+            conn.execute(
+                "UPDATE commercial_fingerprints SET ai_status = ?, updated_at = ? WHERE ad_fp_id = ?",
+                (str(status), now, ad_fp_id),
+            )
+            conn.commit()
+
+    def get_commercial_ai_queue_status(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM commercial_ai_queue GROUP BY status"
+            ).fetchall()
+            counts = {str(r["status"]): int(r["cnt"]) for r in rows}
+            airings_cnt = conn.execute("SELECT COUNT(*) FROM commercial_airings").fetchone()[0]
+            summarized_cnt = conn.execute(
+                "SELECT COUNT(*) FROM commercial_fingerprints WHERE ai_status = 'done'"
+            ).fetchone()[0]
+            return {
+                "pending": counts.get("pending", 0),
+                "running": counts.get("running", 0),
+                "done": counts.get("done", 0),
+                "failed": counts.get("failed", 0),
+                "total_airings": int(airings_cnt),
+                "summarized_spots": int(summarized_cnt),
+            }
+
+    def has_active_vidclean_jobs(self) -> bool:
+        """True if any VidClean media group is actively scanning, processing, or mastering."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM media_groups
+                WHERE status IN ('SCANNING', 'PROCESSING', 'MASTERING', 'INGESTING', 'RESTORING')
+                """
+            ).fetchone()
+            return bool(row and int(row[0]) > 0)
