@@ -275,13 +275,20 @@ def extract_audio_landmarks(
     if pcm_8k is None or len(pcm_8k) < N_FFT * 4:
         return []
 
-    n_frames = 1 + (len(pcm_8k) - N_FFT) // HOP_LENGTH
+    # RMS gain normalization so spectral peak thresholds are invariant to audio level differences (-24..0 dBFS)
+    pcm_work = pcm_8k.astype(np.float32, copy=False)
+    rms = float(np.sqrt(np.mean(pcm_work * pcm_work) + 1e-12))
+    if rms > 1e-4:
+        gain = min(50.0, 0.10 / rms)
+        pcm_work = np.clip(pcm_work * gain, -1.0, 1.0)
+
+    n_frames = 1 + (len(pcm_work) - N_FFT) // HOP_LENGTH
     if n_frames < 6:
         return []
 
     # Vectorized Hann-windowed STFT (fast pure NumPy: ~0.7s for 84-min movie!)
     win = np.hanning(N_FFT).astype(np.float32)
-    frames = np.lib.stride_tricks.sliding_window_view(pcm_8k, N_FFT)[::HOP_LENGTH]
+    frames = np.lib.stride_tricks.sliding_window_view(pcm_work, N_FFT)[::HOP_LENGTH]
     spec = np.abs(np.fft.rfft(frames * win[None, :], axis=1))
     log_spec = 20.0 * np.log10(spec + 1e-6)  # shape (n_frames, 257)
 
@@ -343,30 +350,31 @@ def extract_video_dhashes_2fps(
 ) -> np.ndarray:
     """
     Extract border-cropped (inner 88% to ignore network BUGs / overscan) 64-bit perceptual
-    difference hashes (dHash) at `fps` (default 2.0 fps) as a `uint64` NumPy array.
-    Uses `-skip_frame nokey` so FFmpeg skips P/B-frames and extracts 2 fps hashes at ~40-60x
-    realtime (~5s per 4-min commercial break, ~0.7s per 30s spot).
+    difference hashes (dHash) at exact `fps` (default 2.0 fps) as a `uint64` NumPy array.
+    Uses exact frame timestamps (no keyframe-skipping) so hashes match accurately across
+    different encoders, GOP sizes, resolutions, brightness/contrast/gamma/color shifts.
     """
     vf = f"fps={fps:.3f},crop=iw*0.88:ih*0.88:iw*0.06:ih*0.06,scale=9:8:flags=area,format=gray"
-    cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-        "-skip_frame", "nokey",
-        "-ss", f"{max(0.0, float(start_sec)):.3f}",
-        "-i", str(video_path),
-    ]
-    if duration_sec is not None and duration_sec > 0.0:
-        cmd += ["-t", f"{float(duration_sec):.3f}"]
-    cmd += ["-an", "-sn", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
-    try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120, check=False)
-        if res.returncode == 0 and len(res.stdout) >= 72:
-            n_frames = len(res.stdout) // 72
-            buf = np.frombuffer(res.stdout[: n_frames * 72], dtype=np.uint8).reshape(n_frames, 8, 9)
-            diff = (buf[:, :, 1:] > buf[:, :, :-1]).reshape(n_frames, 64)
-            weights = (np.uint64(1) << np.arange(64, dtype=np.uint64))
-            return (diff.astype(np.uint64) * weights[None, :]).sum(axis=1, dtype=np.uint64)
-    except Exception:
-        pass
+    for hw_flags in (["-hwaccel", "cuda"], []):
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+            *hw_flags,
+            "-ss", f"{max(0.0, float(start_sec)):.3f}",
+            "-i", str(video_path),
+        ]
+        if duration_sec is not None and duration_sec > 0.0:
+            cmd += ["-t", f"{float(duration_sec):.3f}"]
+        cmd += ["-an", "-sn", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
+        try:
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120, check=False)
+            if res.returncode == 0 and len(res.stdout) >= 72:
+                n_frames = len(res.stdout) // 72
+                buf = np.frombuffer(res.stdout[: n_frames * 72], dtype=np.uint8).reshape(n_frames, 8, 9)
+                diff = (buf[:, :, 1:] > buf[:, :, :-1]).reshape(n_frames, 64)
+                weights = (np.uint64(1) << np.arange(64, dtype=np.uint64))
+                return (diff.astype(np.uint64) * weights[None, :]).sum(axis=1, dtype=np.uint64)
+        except Exception:
+            continue
     return np.empty(0, dtype=np.uint64)
 
 

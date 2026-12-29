@@ -226,6 +226,7 @@ class VidCleanDB:
                     FOREIGN KEY (ad_fp_id) REFERENCES commercial_fingerprints(ad_fp_id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_comm_fp_hash ON commercial_fp_hashes(hash_int);
+                CREATE INDEX IF NOT EXISTS idx_comm_fp_hash_cover ON commercial_fp_hashes(hash_int, ad_fp_id, offset_bin, zone);
                 CREATE INDEX IF NOT EXISTS idx_comm_fp_ad ON commercial_fp_hashes(ad_fp_id);
                 """
             )
