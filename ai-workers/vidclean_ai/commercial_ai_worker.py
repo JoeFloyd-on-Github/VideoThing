@@ -179,7 +179,8 @@ def transcribe_commercial_audio(clip_path: str) -> tuple[str, str]:
         if res.returncode == 0 and len(res.stdout) >= 4 * 8000:
             audio_f32 = np.frombuffer(res.stdout, dtype=np.float32).copy()
             model_name = os.environ.get("VIDCLEAN_WHISPER_MODEL", "base.en")
-            local_only = os.environ.get("VIDCLEAN_WHISPER_ALLOW_DOWNLOAD", "1") != "1"
+            # Default to local_files_only=True so we never silently download >50 MB without owner approval
+            local_only = os.environ.get("VIDCLEAN_WHISPER_ALLOW_DOWNLOAD", "0") != "1"
             try:
                 wmodel = WhisperModel(model_name, device="cpu", compute_type="int8", local_files_only=local_only)
                 segs, _ = wmodel.transcribe(audio_f32, vad_filter=True)
