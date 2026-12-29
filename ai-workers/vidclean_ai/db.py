@@ -233,8 +233,6 @@ class VidCleanDB:
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_comm_fp_group ON commercial_fingerprints(source_group_id);
-                CREATE INDEX IF NOT EXISTS idx_comm_fp_brand ON commercial_fingerprints(brand);
-                CREATE INDEX IF NOT EXISTS idx_comm_fp_category ON commercial_fingerprints(category);
 
                 CREATE TABLE IF NOT EXISTS commercial_fp_hashes (
                     hash_int INTEGER NOT NULL,
@@ -309,6 +307,8 @@ class VidCleanDB:
             for col_name, col_def in migrations:
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE commercial_fingerprints ADD COLUMN {col_name} {col_def}")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_comm_fp_brand ON commercial_fingerprints(brand)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_comm_fp_category ON commercial_fingerprints(category)")
 
     # === Crash / Interruption Recovery Helpers ===
     def mark_interrupted_runs(self, group_id: str | None = None) -> int:
