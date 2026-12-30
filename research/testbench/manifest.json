@@ -355,6 +355,94 @@
       "reason": "Transitory in-program fake BUG overlaid by real network BUG (false-positive / selective removal test)",
       "baseline": {},
       "mined_at": 1798655041
+    },
+    {
+      "clip_id": "silver_bells_2016_top_hashtag_and_cast_credit_45s",
+      "category": "network_bug_top_hashtag_and_credit",
+      "source_name": "Silver Bells [aired 2016-12-11] from Tivo.mp4",
+      "source_timestamp_sec": 40.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/silver_bells_2016_top_hashtag_and_cast_credit_45s.mp4",
+      "duration_sec": 15.0,
+      "reason": "Top-right #HallmarkMoviesMysteries hashtag BUG alongside in-program opening cast credit (must not corrupt cast credit)",
+      "baseline": {},
+      "mined_at": 1798656600
+    },
+    {
+      "clip_id": "silver_bells_2016_sliding_ribbon_banner_5125s",
+      "category": "banner_sliding_lower_third",
+      "source_name": "Silver Bells [aired 2016-12-11] from Tivo.mp4",
+      "source_timestamp_sec": 5120.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/silver_bells_2016_sliding_ribbon_banner_5125s.mp4",
+      "duration_sec": 15.0,
+      "reason": "Animated/sliding candy-cane ribbon lower-third promo banner + top-right hashtag (unsolved benchmark)",
+      "baseline": {},
+      "mined_at": 1798656601
+    },
+    {
+      "clip_id": "boyfriend_2019_fullwidth_animated_banner_5706s",
+      "category": "banner_fullwidth_animated",
+      "source_name": "A Boyfriend for Christmas [aired 2019-12-06].mp4",
+      "source_timestamp_sec": 5700.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/boyfriend_2019_fullwidth_animated_banner_5706s.mp4",
+      "duration_sec": 15.0,
+      "reason": "Full-width animated lower-third promo banner ('Christmas at Dollywood' + wreath + ornament, unsolved benchmark)",
+      "baseline": {},
+      "mined_at": 1798656602
+    },
+    {
+      "clip_id": "boyfriend_2019_translucent_lower_third_1468s",
+      "category": "banner_translucent_lower_third",
+      "source_name": "A Boyfriend for Christmas [aired 2019-12-06].mp4",
+      "source_timestamp_sec": 1462.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/boyfriend_2019_translucent_lower_third_1468s.mp4",
+      "duration_sec": 15.0,
+      "reason": "Translucent lower-third promo banner ('A Christmas Love Story' + hanging ornaments, unsolved benchmark)",
+      "baseline": {},
+      "mined_at": 1798656603
+    },
+    {
+      "clip_id": "make_or_break_2025_qr_code_banner_150s",
+      "category": "banner_opaque_qr_code",
+      "source_name": "A Make or Break Holiday.mp4",
+      "source_timestamp_sec": 145.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/make_or_break_2025_qr_code_banner_150s.mp4",
+      "duration_sec": 15.0,
+      "reason": "Opaque lower-third promo banner with scannable QR code ('Hope Valley 1874 / HallmarkPlus.com', unsolved benchmark)",
+      "baseline": {},
+      "mined_at": 1798656604
+    },
+    {
+      "clip_id": "good_witchs_gift_2015_one_third_actor_banner_1173s",
+      "category": "banner_one_third_popout_actor",
+      "source_name": "The Good Witchs Gift [aired 2015-11-18].mp4",
+      "source_timestamp_sec": 1168.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/good_witchs_gift_2015_one_third_actor_banner_1173s.mp4",
+      "duration_sec": 15.0,
+      "reason": "1/3-screen animated promo banner with pop-up live-action actor cutout ('Merry Matrimony') + top-right #CountdownToChristmas",
+      "baseline": {},
+      "mined_at": 1798656605
+    },
+    {
+      "clip_id": "good_witchs_gift_2015_up_next_solid_banner_5844s",
+      "category": "banner_fullwidth_solid_up_next",
+      "source_name": "The Good Witchs Gift [aired 2015-11-18].mp4",
+      "source_timestamp_sec": 5838.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/good_witchs_gift_2015_up_next_solid_banner_5844s.mp4",
+      "duration_sec": 15.0,
+      "reason": "Full-width 100%-span solid green 'Up Next: Christmas Under Wraps' banner + top-right #CountdownToChristmas",
+      "baseline": {},
+      "mined_at": 1798656606
+    },
+    {
+      "clip_id": "call_me_mrs_miracle_2022_clean_no_bug_control_2720s",
+      "category": "network_bug_negative_control",
+      "source_name": "Call Me Mrs. Miracle [aired 2022-12-10].mp4",
+      "source_timestamp_sec": 2715.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/call_me_mrs_miracle_2022_clean_no_bug_control_2720s.mp4",
+      "duration_sec": 15.0,
+      "reason": "Clean negative control with zero BUGs or banners (do-no-harm gate: 0 pixels should be modified)",
+      "baseline": {},
+      "mined_at": 1798656607
     }
   ],
   "updated_at": 1798138098

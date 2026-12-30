@@ -279,17 +279,31 @@ Global tone curves cannot simultaneously lift a dark backlit actor and preserve 
 - **Semi-transparent (`deblendable == 1`):** Clone-Stamp is skipped (`!will_use_inv_alpha`); runs exact `fit_deblend_beta_kernel` + `apply_inverse_alpha_y_kernel` (100% bit-exact to `v2.0.0`).
 - **Opaque (`deblendable == 0`):** Fuses 49-frame temporal clean samples with the `v3.3.0` Clone-Stamp X-Y blend, followed by `verify_heatmap_roi_kernel` + `restore_roi_pixels_kernel`.
 
-### 6.3 Full 6-Case Head-to-Head BUG Regression Suite (`v2.0.0` vs. `v3.3.0`)
-Executed via [run_bug_regression.py](file:///home/jfloyd/GitHub/VideoThing/research/testbench/run_bug_regression.py) on GPU 0 (Tesla P40) across both **GOOD** (translucent, swapped promo, fake-overlay) and **BAD** (opaque multi-color + glow, TiVo broadcast, alternate promo) BUG sources:
+### 6.3 Full 14-Case 3-Tier BUG & Broadcast Overlay Regression Suite (`v2.0.0` vs. `v3.3.0`)
+Executed via [run_bug_regression.py](file:///home/jfloyd/GitHub/VideoThing/research/testbench/run_bug_regression.py) on GPU 0 (Tesla P40) across **3 tiers**:
+- **Tier 1 (`T1_REMOVABLE`):** Good & bad corner BUGs currently removable by `bug_removal`.
+- **Tier 2 (`T2_UNSOLVED_TRACKED`):** Banners, sliding ribbons, animated full-width promos, translucent lower-thirds, QR-code banners, **1/3-screen actor-cutout promos**, solid *"Up Next"* bars, and top-right hashtags alongside cast credits — tracked so future versions can measure real progress while verifying **zero false-positive corruption** today.
+- **Tier 3 (`T3_NEGATIVE_CONTROL`):** Clean zero-BUG scene (must remain 100% bit-exact untouched).
 
-| Regression Case | BUG Type | `v2.0.0` BUG Grad Drop | **`v3.3.0` BUG Grad Drop** | `v2.0.0` → `v3.3.0` SSIM | `v3.3.0` FPS | Outside-ROI Diff | Verdict |
-|---|---|---:|---:|---|---:|---:|---|
-| `boyfriend_605s_opaque_glow` | **BAD** — Opaque multi-color + radial white glow + static wood | `-60.3%` | **`-70.4%`** | `0.97794 → 0.97860` | `57.7 fps` | `0 px` | **PASS (+10.1% cleaner)** |
-| `ted_cooper_480s_dual_translucent` | **GOOD** — Translucent BR + opaque BL (progressive) | `-72.5%` | `-69.5%` (sharper chair rail) | `0.98836 → 0.98825` | `52.2 fps` | `0 px` | **PASS (sharp `89.26%` vs `88.80%`)** |
-| `ted_cooper_4752s_fake_overlay` | **GOOD** — Fake in-program BUG overlaid by real BUG | `-26.8%` | **`-26.8%`** | `0.98857 → 0.98835` | `61.2 fps` | `0 px` | **PASS (sharp `94.06%` vs `93.38%`)** |
-| `keller_700s_swapped_promo` | **GOOD** — Swapped transient BL promo over bright bokeh | `-83.2%` | **`-82.8%`** | `0.98502 → 0.98499` | `57.8 fps` | `0 px` | **PASS (parity)** |
-| `silver_bells_300s_tivo_broadcast` | **BAD** — TiVo broadcast dual-corner BUG | `-96.0%` | **`-95.9%`** | `0.98705 → 0.98704` | `73.5 fps` | `0 px` | **PASS (faster: `73.5` vs `70.5 fps`)** |
-| `boyfriend_2175s_opaque_promo` | **BAD** — Short-lived alternate promo bumper (unhinted) | `0.0%` | `0.0%` (clean passthrough) | `1.00000 → 1.00000` | `177.7 fps` | `0 px` | **PASS (0 false positives)** |
+| Tier | Regression Case | Overlay Type | `v2.0.0` Grad Drop | **`v3.3.0` Grad Drop** | `v3.3.0` SSIM | `v3.3.0` FPS | Outside-ROI Diff | Status |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| `T1` | `boyfriend_605s_opaque_glow` | **BAD** — Opaque multi-color + radial white glow + static wood | `-60.3%` | **`-70.4%`** | `0.97860` | `55.2 fps` | `0 px` | **PASS (+10.1% cleaner)** |
+| `T1` | `ted_cooper_480s_dual_translucent` | **GOOD** — Translucent BR + opaque BL (progressive) | `-72.5%` | `-69.5%` (sharper chair rail) | `0.98825` | `57.2 fps` | `0 px` | **PASS (`89.26%` vs `88.80%`)** |
+| `T1` | `ted_cooper_4752s_fake_overlay` | **GOOD** — Fake in-program BUG overlaid by real BUG | `-26.8%` | **`-26.8%`** | `0.98835` | `59.5 fps` | `0 px` | **PASS (`94.06%` vs `93.38%`)** |
+| `T1` | `keller_700s_swapped_promo` | **GOOD** — Swapped transient BL promo over bokeh | `-83.2%` | **`-82.8%`** | `0.98499` | `52.5 fps` | `0 px` | **PASS (parity)** |
+| `T1` | `silver_bells_300s_tivo_broadcast` | **BAD** — TiVo broadcast dual-corner BUG | `-96.0%` | **`-95.9%`** | `0.98704` | `74.0 fps` | `0 px` | **PASS (faster: `74.0` vs `68.7`)** |
+| `T2` | `boyfriend_2175s_opaque_promo` | Short-lived opaque promo bumper (*Heart of Christmas*) | `0.0%` | `0.0%` (`grad=19.89`) | `1.00000` | `186.4 fps` | `0 px` | **TRACKED (safe passthrough)** |
+| `T2` | `silver_bells_45s_top_hashtag_credit` | Top-right `#HallmarkMoviesMysteries` + cast credit | `0.0%` | `0.0%` (`grad=27.09`) | `1.00000` | `186.5 fps` | `0 px` | **TRACKED (credit untouched)** |
+| `T2` | `silver_bells_5125s_sliding_ribbon` | Animated/sliding candy-cane lower-third banner | `0.0%` | `0.0%` (`grad=26.62`) | `1.00000` | `173.2 fps` | `0 px` | **TRACKED (safe passthrough)** |
+| `T2` | `boyfriend_5706s_fullwidth_animated` | Full-width animated promo (*Christmas at Dollywood*) | `0.0%` | `0.0%` (`grad=51.44`) | `1.00000` | `174.4 fps` | `0 px` | **TRACKED (safe passthrough)** |
+| `T2` | `boyfriend_1468s_translucent_banner` | Translucent lower-third promo + hanging ornaments | `0.0%` | `0.0%` (`grad=40.64`) | `1.00000` | `164.7 fps` | `0 px` | **TRACKED (safe passthrough)** |
+| `T2` | `make_or_break_150s_qr_banner` | Opaque lower-third promo banner + QR code | `0.0%` | `0.0%` (`grad=52.76`) | `1.00000` | `162.2 fps` | `0 px` | **TRACKED (safe passthrough)** |
+| `T2` | `good_witch_1173s_one_third_actor` | **1/3-screen** animated banner + pop-up actor cutout | `0.0%` | `0.0%` (`grad=34.88`) | `1.00000` | `206.1 fps` | `0 px` | **TRACKED (safe passthrough)** |
+| `T2` | `good_witch_5844s_up_next_solid` | Full-width solid *"Up Next"* bar + top-right hashtag | `0.0%` | `0.0%` (`grad=23.29`) | `1.00000` | `193.7 fps` | `0 px` | **TRACKED (safe passthrough)** |
+| `T3` | `mrs_miracle_2720s_clean_control` | **CONTROL** — Clean zero-BUG scene | `0.0%` | **`0.0%`** | `1.00000` | `181.6 fps` | `0 px` | **PASS (bit-exact untouched)** |
+
+**Tier 2 Mined Broadcast Overlay Contact Sheet (1/3-Screen Actor Cutouts, Sliding Ribbons, Full-Width Animated Promos, QR Banners, Top-Right Hashtags):**
+![Mined Broadcast Overlay Contact Sheet](/home/jfloyd/.gemini/antigravity/brain/c0d14106-1455-4964-8e7e-86512729dad6/plugin_examples/bug_regression_full14/banner_contact_sheet.jpg)
 
 **Opaque multi-color BUG + White Radial Glow — *A Boyfriend for Christmas* @ 605s (`v2.0.0` `-60.3%` vs. `v3.3.0` `-70.4%`, `57.7 fps`, `out_px=0`):**
 ![bug_removal v2 vs v3.3 on A Boyfriend for Christmas @ 605s](/home/jfloyd/.gemini/antigravity/brain/c0d14106-1455-4964-8e7e-86512729dad6/plugin_examples/bug_regression_v33/bug_reg_boyfriend_605s_opaque_glow.jpg)
@@ -306,11 +320,8 @@ Executed via [run_bug_regression.py](file:///home/jfloyd/GitHub/VideoThing/resea
 
 ---
 
-## 7. Expanded Regression Testbench Collection (25 Clips)
+## 7. Expanded Regression Testbench Collection (33 Clips)
 
-All 9 newly added challenge clips are persisted in [research/testbench/clips/](file:///home/jfloyd/GitHub/VideoThing/research/testbench/clips) and indexed in [manifest.json](file:///home/jfloyd/GitHub/VideoThing/research/testbench/manifest.json) (25 clips total), plus the automated BUG regression suite [run_bug_regression.py](file:///home/jfloyd/GitHub/VideoThing/research/testbench/run_bug_regression.py):
-- `silver_bells_2016_bad_deinterlace_washed_300s` & `silver_bells_2016_compression_blocks_1800s` (*Silver Bells* TiVo 2016)
-- `boyfriend_for_christmas_2019_washed_snow_600s`, `boyfriend_for_christmas_2019_motion_deinterlace_2400s`, & `boyfriend_for_christmas_2019_opaque_promo_bug_2175s` (*A Boyfriend for Christmas* 2019)
-- `christmas_blessing_2015_worst_deinterlace_1430s` (*The Christmas Blessing* 2015)
-- `ted_cooper_2025_clean_progressive_dual_bug_480s` & `ted_cooper_2025_fake_overlay_bug_4752s` (*Merry Christmas Ted Cooper* 2025)
-- `keller_vacation_2025_swapped_promo_bug_700s` (*A Keller Christmas Vacation* 2025)
+All 17 newly added challenge clips are persisted in [research/testbench/clips/](file:///home/jfloyd/GitHub/VideoThing/research/testbench/clips) and indexed in [manifest.json](file:///home/jfloyd/GitHub/VideoThing/research/testbench/manifest.json) (33 clips total), plus the automated 14-case 3-tier BUG & broadcast overlay regression suite [run_bug_regression.py](file:///home/jfloyd/GitHub/VideoThing/research/testbench/run_bug_regression.py):
+- **Core Restoration & Corner BUGs:** *Silver Bells* (`300s`, `1800s`), *A Boyfriend for Christmas* (`600s`, `2400s`, `2175s`), *The Christmas Blessing* (`1430s`), *Merry Christmas Ted Cooper* (`480s`, `4752s`), *A Keller Christmas Vacation* (`700s`)
+- **Banners, Moving/Animated Promos, 1/3-Screen Cutouts & Controls:** `silver_bells_2016_top_hashtag_and_cast_credit_45s`, `silver_bells_2016_sliding_ribbon_banner_5125s`, `boyfriend_2019_fullwidth_animated_banner_5706s`, `boyfriend_2019_translucent_lower_third_1468s`, `make_or_break_2025_qr_code_banner_150s`, `good_witchs_gift_2015_one_third_actor_banner_1173s`, `good_witchs_gift_2015_up_next_solid_banner_5844s`, and `call_me_mrs_miracle_2022_clean_no_bug_control_2720s`
