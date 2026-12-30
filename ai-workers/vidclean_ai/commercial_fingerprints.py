@@ -52,6 +52,8 @@ STANDARD_SPOT_DURS: list[tuple[float, float]] = [
     (30.0, 2.2),
     (15.0, 1.9),
     (60.0, 1.5),
+    (90.0, 1.15),
+    (120.0, 1.05),
     (20.0, 1.0),
     (45.0, 0.9),
     (10.0, 0.8),
@@ -204,14 +206,15 @@ def segment_break_into_spots(
             if dp[i] <= neg_inf * 0.5:
                 continue
             seg_d = tj - merged_pts[i][0]
-            if seg_d < 7.5 or seg_d > 64.0:
+            if seg_d < 7.5 or seg_d > 124.0:
                 continue
-            # Score closeness to standard broadcast spot durations (10, 15, 20, 30, 45, 60s),
+            # Score closeness to standard broadcast spot durations (10, 15, 20, 30, 45, 60, 90, 120s),
             # scaled by segment duration so splitting 30s into 3x10s does not earn 3x the prior bonus.
             best_dur_score = -2.5 * (seg_d / 30.0)
             for std_d, prior_w in STANDARD_SPOT_DURS:
                 err = abs(seg_d - std_d)
-                if err <= 2.2:
+                tol = 3.0 if std_d >= 90.0 else 2.2
+                if err <= tol:
                     sc = (prior_w - (err * 0.95)) * (seg_d / 30.0)
                     if sc > best_dur_score:
                         best_dur_score = sc
@@ -518,8 +521,15 @@ def _find_duplicate_spot_in_db(
     spot_hashes: list[tuple[int, int, str]],
     db: VidCleanDB,
     meta_map: dict[str, dict[str, Any]],
+    *,
+    spot_duration_sec: float | None = None,
 ) -> str | None:
-    """Check if a newly segmented commercial spot already exists in SQLite."""
+    """
+    Check if a newly segmented commercial spot already exists in SQLite.
+    Sums ±1 adjacent 96 ms offset buckets (preventing bucket-edge vote splits),
+    uses the same 11% proportional landmark threshold as full-movie matching,
+    and requires compatible duration so 15s cutdowns stay distinct from 30s full spots.
+    """
     if len(spot_hashes) < 20 or not meta_map:
         return None
     q_by_hash: dict[int, list[int]] = defaultdict(list)
@@ -538,9 +548,25 @@ def _find_duplicate_spot_in_db(
 
     if not votes:
         return None
-    (best_ad, _), best_v = max(votes.items(), key=lambda kv: kv[1])
+
+    best_ad: str | None = None
+    best_v = 0
+    for (ad_id, b), v in votes.items():
+        comb = v + votes.get((ad_id, b - 1), 0) + votes.get((ad_id, b + 1), 0)
+        if comb <= best_v:
+            continue
+        meta = meta_map.get(ad_id) or {}
+        ref_dur = float(meta.get("duration_sec") or 0.0)
+        if spot_duration_sec is not None and ref_dur > 0.0:
+            if abs(float(spot_duration_sec) - ref_dur) > max(4.0, 0.25 * max(float(spot_duration_sec), ref_dur)):
+                continue
+        best_v = comb
+        best_ad = ad_id
+
+    if not best_ad:
+        return None
     ref_cnt = int((meta_map.get(best_ad) or {}).get("landmark_count") or len(spot_hashes))
-    min_req = max(14, int(0.18 * min(len(spot_hashes), ref_cnt)))
+    min_req = max(20, int(0.11 * min(len(spot_hashes), ref_cnt)))
     if best_v >= min_req:
         return best_ad
     return None
@@ -627,7 +653,7 @@ def index_verified_commercials(
                 continue
             spots_segmented += 1
 
-            dup_id = _find_duplicate_spot_in_db(landmarks, db, meta_map)
+            dup_id = _find_duplicate_spot_in_db(landmarks, db, meta_map, spot_duration_sec=sp_dur)
             if dup_id is not None:
                 db.increment_commercial_fp_seen(dup_id)
                 db.record_commercial_airing(
@@ -1180,7 +1206,7 @@ def import_commercial_fingerprint_pack(
             continue
 
         # 2. Acoustic hash deduplication (merges identical spots created on other machines)
-        dup_id = _find_duplicate_spot_in_db(landmarks, db, meta_map)
+        dup_id = _find_duplicate_spot_in_db(landmarks, db, meta_map, spot_duration_sec=dur_sec)
         if dup_id is not None:
             db.increment_commercial_fp_seen(dup_id)
             deduplicated += 1

@@ -333,6 +333,14 @@ class VidCleanDB:
                     """,
                     (now,),
                 )
+                # Also recover any commercial AI queue jobs stranded in 'running' across a server restart
+                conn.execute(
+                    "UPDATE commercial_ai_queue SET status = 'pending', started_at = '' WHERE status = 'running'"
+                )
+                conn.execute(
+                    "UPDATE commercial_fingerprints SET ai_status = 'queued', updated_at = ? WHERE ai_status = 'running'",
+                    (now,),
+                )
             return cur.rowcount
 
     def start_run(self, group_id: str, stage: str, target_ref: str, action_summary: str) -> int:
