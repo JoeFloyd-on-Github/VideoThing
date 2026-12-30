@@ -230,18 +230,44 @@ class AiTouchupHost:
         e_n = float(np.mean(np.sqrt(gx_n * gx_n + gy_n * gy_n)[m]))
         drop = (e_o - e_n) / max(1.0, e_o)
 
+        # Top/Bottom horizontal boundary seam check: detects consistent brightness/color band across mask edges!
+        ys_m, xs_m = np.where(m)
+        seam_signed = 0.0
+        seam_col = 0.0
+        if len(ys_m) > 100:
+            y_t = max(4, int(np.percentile(ys_m, 2)))
+            y_b = min(gen_bgr.shape[0] - 5, int(np.percentile(ys_m, 98)))
+            gen_lab = cv2.cvtColor(gen_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+            orig_lab = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+            # Compare 3px strip just outside top edge vs 3px strip just inside top edge
+            top_out = orig_lab[max(0, y_t - 4):y_t, :, 0]
+            top_in = gen_lab[y_t + 1:min(gen_bgr.shape[0], y_t + 5), :, 0]
+            if top_out.size > 0 and top_in.size > 0:
+                d_top = top_in.mean(axis=0) - top_out.mean(axis=0)
+                seam_signed = max(seam_signed, abs(float(np.mean(d_top))))
+                seam_col = max(seam_col, float(np.mean(np.abs(d_top))))
+            if y_b < gen_bgr.shape[0] - 6:
+                bot_in = gen_lab[max(0, y_b - 4):y_b, :, 0]
+                bot_out = orig_lab[y_b + 1:min(gen_bgr.shape[0], y_b + 5), :, 0]
+                if bot_in.size > 0 and bot_out.size > 0:
+                    d_bot = bot_in.mean(axis=0) - bot_out.mean(axis=0)
+                    seam_signed = max(seam_signed, abs(float(np.mean(d_bot))))
+                    seam_col = max(seam_col, float(np.mean(np.abs(d_bot))))
+        else:
+            gen_lab = cv2.cvtColor(gen_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+
         # Chroma-anomaly guard: reject hallucinated bright red/green specks that don't exist in the clean surround!
-        gen_lab = cv2.cvtColor(gen_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
         gen_chroma = np.abs(gen_lab[:, :, 1] - 128.0) + np.abs(gen_lab[:, :, 2] - 128.0)
         outer_c95 = float(np.percentile(gen_chroma[outer], 95)) if outer.any() else 25.0
         inner_c99 = float(np.percentile(gen_chroma[m], 99))
         chroma_excess = max(0.0, inner_c99 - (outer_c95 + 14.0))
 
+        seam_pen = max(0.0, (seam_signed - 3.5) * 0.03) + max(0.0, (seam_col - 10.0) * 0.015)
         score = max(
             0.0,
-            min(1.0, 0.65 + 0.35 * max(-0.2, drop) - max(0.0, (rim_diff - 8.0) * 0.025) - chroma_excess * 0.02),
+            min(1.0, 0.65 + 0.35 * max(-0.2, drop) - max(0.0, (rim_diff - 8.0) * 0.025) - chroma_excess * 0.02 - seam_pen),
         )
-        return score, f"drop={drop*100:.0f}% rim={rim_diff:.1f} cex={chroma_excess:.1f}"
+        return score, f"drop={drop*100:.0f}% rim={rim_diff:.1f} seam={seam_signed:.1f}/{seam_col:.1f} cex={chroma_excess:.1f}"
 
     def describe_scene_for_inpaint(self, orig_bgr: np.ndarray, mask_u8: np.ndarray) -> str:
         """Ask local Ollama vision model to look at the wide-context frame and describe what naturally

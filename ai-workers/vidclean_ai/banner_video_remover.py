@@ -262,33 +262,131 @@ def temporal_pixel_recovery_for_frame(
     return out_bgr, remaining_mask, rec_pct
 
 
+def measure_boundary_seam_error(
+    orig_bgr: np.ndarray,
+    cand_bgr: np.ndarray,
+    mask_u8: np.ndarray,
+) -> tuple[float, float]:
+    """
+    Measure top-edge and bottom-edge boundary seam error of a replaced banner region:
+      - signed_step: consistent directional L* brightness/color shift across the top/bottom edge
+                     (spikes when a visible dark/bright horizontal band exists!)
+      - col_err:     mean per-column |inside_edge(x) - outside_edge(x)| across the top/bottom edge
+                     (spikes when warped/AI content is misaligned with vertical scene structures!)
+    """
+    m = mask_u8 > 127
+    if int(m.sum()) < 200:
+        return 0.0, 0.0
+    h, w = mask_u8.shape[:2]
+    orig_lab = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    cand_lab = cv2.cvtColor(cand_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    # For every column that has masked pixels, find its exact local top edge y_t(x) and bottom edge y_b(x)
+    top_diffs: list[float] = []
+    bot_diffs: list[float] = []
+    for x in range(0, w, 4):
+        ys = np.where(m[:, x])[0]
+        if len(ys) < 10:
+            continue
+        yt, yb = int(ys[0]), int(ys[-1])
+        if yt >= 5 and yt + 4 < h:
+            out_v = float(np.mean(orig_lab[yt - 4:yt, x, 0]))
+            in_v = float(np.mean(cand_lab[yt + 1:yt + 5, x, 0]))
+            top_diffs.append(in_v - out_v)
+        if yb >= 5 and yb + 5 < h:
+            in_v = float(np.mean(cand_lab[yb - 4:yb, x, 0]))
+            out_v = float(np.mean(orig_lab[yb + 1:yb + 5, x, 0]))
+            bot_diffs.append(in_v - out_v)
+
+    s_top = abs(float(np.mean(top_diffs))) if top_diffs else 0.0
+    s_bot = abs(float(np.mean(bot_diffs))) if bot_diffs else 0.0
+    c_top = float(np.mean(np.abs(top_diffs))) if top_diffs else 0.0
+    c_bot = float(np.mean(np.abs(bot_diffs))) if bot_diffs else 0.0
+    return max(s_top, s_bot), max(c_top, c_bot)
+
+
+def columnwise_seam_align(
+    cur_bgr: np.ndarray,
+    pred_bgr: np.ndarray,
+    mask_u8: np.ndarray,
+) -> np.ndarray:
+    """
+    Smooth per-column vertical Poisson/Lab seam alignment:
+    Measures exact (orig - pred) error along the top clean edge and bottom clean edge of each
+    column x, smooths horizontally (sigma=25px), and linearly interpolates vertically across
+    the banner height so BOTH top and bottom boundaries match local brightness & color seamlessly!
+    """
+    m = mask_u8 > 127
+    if int(m.sum()) < 200:
+        return pred_bgr
+    h, w = mask_u8.shape[:2]
+    cur_lab = cv2.cvtColor(cur_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    prd_lab = cv2.cvtColor(pred_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    d_top = np.zeros((w, 3), dtype=np.float32)
+    d_bot = np.zeros((w, 3), dtype=np.float32)
+    has_top = np.zeros(w, dtype=np.float32)
+    has_bot = np.zeros(w, dtype=np.float32)
+    y_top_col = np.zeros(w, dtype=np.int32)
+    y_bot_col = np.full(w, h - 1, dtype=np.int32)
+
+    for x in range(w):
+        ys = np.where(m[:, x])[0]
+        if len(ys) < 8:
+            continue
+        yt, yb = int(ys[0]), int(ys[-1])
+        y_top_col[x] = yt
+        y_bot_col[x] = yb
+        if yt >= 6 and yt + 5 < h:
+            d_top[x] = np.mean(cur_lab[yt - 5:yt, x, :], axis=0) - np.mean(prd_lab[yt + 1:yt + 6, x, :], axis=0)
+            has_top[x] = 1.0
+        if yb >= 6 and yb + 6 < h:
+            d_bot[x] = np.mean(cur_lab[yb + 1:yb + 6, x, :], axis=0) - np.mean(prd_lab[yb - 5:yb, x, :], axis=0)
+            has_bot[x] = 1.0
+
+    # Smooth horizontally (sigma=25px) normalized by valid indicator so local illumination tracks smoothly
+    ksize = 101
+    ht_s = cv2.GaussianBlur(has_top.reshape(1, -1), (ksize, 1), 25.0).reshape(-1) + 1e-5
+    hb_s = cv2.GaussianBlur(has_bot.reshape(1, -1), (ksize, 1), 25.0).reshape(-1) + 1e-5
+    for c in range(3):
+        d_top[:, c] = np.clip(cv2.GaussianBlur(d_top[:, c].reshape(1, -1), (ksize, 1), 25.0).reshape(-1) / ht_s, -22.0, 22.0)
+        d_bot[:, c] = np.clip(cv2.GaussianBlur(d_bot[:, c].reshape(1, -1), (ksize, 1), 25.0).reshape(-1) / hb_s, -22.0, 22.0)
+
+    # Apply smooth vertical ramp per column inside the mask
+    out_lab = prd_lab.copy()
+    for x in range(w):
+        if has_top[x] < 0.5 and has_bot[x] < 0.5:
+            continue
+        yt, yb = y_top_col[x], y_bot_col[x]
+        span = max(1, yb - yt)
+        dt = d_top[x] if has_top[x] > 0.5 else d_bot[x]
+        db = d_bot[x] if has_bot[x] > 0.5 else d_top[x]
+        ys_col = np.arange(yt, yb + 1, dtype=np.float32)
+        t = ((ys_col - yt) / float(span))[:, None]  # (span+1, 1)
+        corr = dt[None, :] * (1.0 - t) + db[None, :] * t
+        out_lab[yt:yb + 1, x, :] = np.clip(out_lab[yt:yb + 1, x, :] + corr, 0.0, 255.0)
+
+    return cv2.cvtColor(out_lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
 def composite_warped_patch(
     cur_bgr: np.ndarray,
     anchor_bgr: np.ndarray,
     rem_mask: np.ndarray,
     affine_2x3: np.ndarray,
-) -> tuple[np.ndarray, float]:
-    """Warp anchor_bgr into cur_bgr's pose inside rem_mask; also returns rim photometric SAD."""
+) -> tuple[np.ndarray, float, float]:
+    """Warp anchor_bgr into cur_bgr's pose, apply per-column top/bottom seam alignment,
+    feather-blend inside rem_mask, and return (out_bgr, signed_seam_step, col_seam_err)."""
     h, w = cur_bgr.shape[:2]
     warped = cv2.warpAffine(anchor_bgr, affine_2x3, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-
+    # Measure raw seam alignment BEFORE correction (so drift detector knows true geometric alignment!)
+    raw_signed, raw_col = measure_boundary_seam_error(cur_bgr, warped, rem_mask)
+    # Apply smooth per-column top/bottom Lab seam alignment (eliminates horizontal band seams!)
+    warped_aligned = columnwise_seam_align(cur_bgr, warped, rem_mask)
     m_bin = (rem_mask > 127).astype(np.uint8)
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-    outer = (cv2.dilate(m_bin, k) > 0) & (m_bin == 0)
-    rim_sad = 0.0
-    if int(outer.sum()) >= 50:
-        cur_lab = cv2.cvtColor(cur_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-        wrp_lab = cv2.cvtColor(warped, cv2.COLOR_BGR2LAB).astype(np.float32)
-        rim_sad = float(np.mean(np.abs(cur_lab[:, :, 0][outer] - wrp_lab[:, :, 0][outer])))
-        for c in range(3):
-            delta = float(np.median(cur_lab[:, :, c][outer]) - np.median(wrp_lab[:, :, c][outer]))
-            delta = max(-14.0, min(14.0, delta))
-            wrp_lab[:, :, c] = np.clip(wrp_lab[:, :, c] + delta, 0.0, 255.0)
-        warped = cv2.cvtColor(wrp_lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
-
-    m_soft = cv2.GaussianBlur(m_bin.astype(np.float32), (25, 25), 0.0)[:, :, None]
-    out = np.clip(cur_bgr.astype(np.float32) * (1.0 - m_soft) + warped.astype(np.float32) * m_soft, 0, 255).astype(np.uint8)
-    return out, rim_sad
+    m_soft = cv2.GaussianBlur(m_bin.astype(np.float32), (29, 29), 0.0)[:, :, None]
+    out = np.clip(cur_bgr.astype(np.float32) * (1.0 - m_soft) + warped_aligned.astype(np.float32) * m_soft, 0, 255).astype(np.uint8)
+    return out, raw_signed, raw_col
 
 
 def process_banner_clip(video_path: str, out_dir: Path, max_ai_keyframes: int = 12) -> dict[str, Any]:
@@ -357,61 +455,97 @@ def process_banner_clip(video_path: str, out_dir: Path, max_ai_keyframes: int = 
             })
             continue
 
-        # PASS 2: Automatic Sparse AI Keyframe Triggering ONLY on remaining uncovered pixels `rem_masks[bi]`!
-        # Start with first frame that still has uncovered pixels; automatically trigger a new AI keyframe
-        # ONLY if camera motion drifts (rim_SAD > 14 or inlier_r < 0.50 or >10% new uncovered pixels)!
+        # PASS 2: Seam-Aware Sparse AI Keyframe Selection + Bidirectional Cross-Fading!
+        # Step 2a: Select sparse AI keyframes where top/bottom boundary seam error spikes (col_err > 15 or signed > 7)
         shot_kfs: list[tuple[int, np.ndarray]] = []
         for bi in banner_frames:
             rm = rem_masks[bi]
             rem_px = int(np.sum(rm > 127))
             if rem_px < 400:
-                out_frames[bi] = cv2.inpaint(temp_frames[bi], rm, 5, cv2.INPAINT_TELEA) if rem_px > 0 else temp_frames[bi]
                 continue
 
             need_new_kf = False
+            reason = ""
             if not shot_kfs:
                 need_new_kf = True
                 reason = "initial_uncovered"
             else:
                 kf_i, kf_bgr = shot_kfs[-1]
                 M, inlier_r, dy = estimate_clean_affine(frames[kf_i], frames[bi])
-                cand_out, rim_sad = composite_warped_patch(temp_frames[bi], kf_bgr, rm, M)
-                if (bi - kf_i) >= 30 and (inlier_r < 0.42 or rim_sad > 22.0 or abs(dy) > 36.0):
+                _, raw_signed, raw_col = composite_warped_patch(temp_frames[bi], kf_bgr, rm, M)
+                if (bi - kf_i) >= 24 and (inlier_r < 0.45 or raw_col > 16.0 or raw_signed > 8.0 or abs(dy) > 32.0):
                     need_new_kf = True
-                    reason = f"drift(inlier={inlier_r:.2f},rim={rim_sad:.1f},dy={dy:.1f})"
-                else:
-                    out_frames[bi] = cand_out
+                    reason = f"seam_drift(col={raw_col:.1f},signed={raw_signed:.1f},inlier={inlier_r:.2f},dy={dy:.1f})"
 
             if need_new_kf and ai_calls < max_ai_keyframes:
                 print(
                     f"  -> [Auto-AI Trigger] Shot {si} f={bi} ({reason}, uncovered={rem_px} px, real_temp={rec_pcts[banner_frames.index(bi)]:.1f}%)",
                     flush=True,
                 )
-                # Feed `temp_frames[bi]` (which already has all temporally-recovered real pixels!) and mask ONLY `rm`!
                 res = host.repaint_banner_with_context(
                     temp_frames[bi], rm, max_attempts=2, init_strength=0.68,
-                    debug_prefix=str(out_dir / f"v2_shot{si}_kf{bi}"),
+                    debug_prefix=str(out_dir / f"v3_shot{si}_kf{bi}"),
                 )
+                # Apply per-column top/bottom seam alignment right on the AI keyframe too!
+                kf_aligned = columnwise_seam_align(temp_frames[bi], res["out_bgr"], rm)
+                m_s = cv2.GaussianBlur((rm > 127).astype(np.float32), (29, 29), 0.0)[:, :, None]
+                kf_clean = np.clip(temp_frames[bi].astype(np.float32) * (1.0 - m_s) + kf_aligned.astype(np.float32) * m_s, 0, 255).astype(np.uint8)
+                s_post, c_post = measure_boundary_seam_error(temp_frames[bi], kf_clean, rm)
+                print(f"     [Seam Post-Align] signed={s_post:.2f} col={c_post:.2f}", flush=True)
                 ai_calls += 1
-                shot_kfs.append((bi, res["out_bgr"]))
-                out_frames[bi] = res["out_bgr"]
-            elif need_new_kf:
-                # Budget exhausted fallback: warp last keyframe if available or Telea
-                if shot_kfs:
-                    kf_i, kf_bgr = shot_kfs[-1]
-                    M, _, _ = estimate_clean_affine(frames[kf_i], frames[bi])
-                    out_frames[bi], _ = composite_warped_patch(temp_frames[bi], kf_bgr, rm, M)
-                else:
-                    out_frames[bi] = cv2.inpaint(temp_frames[bi], rm, 7, cv2.INPAINT_TELEA)
+                shot_kfs.append((bi, kf_clean))
+
+        # Step 2b: Bidirectional Keyframe Warping & Seam-Weighted Cross-Fade for EVERY banner frame in this shot!
+        # Eliminates stale forward-only warp jumps (like f=240 right before f=248 re-keyframed in v2!).
+        for bi in banner_frames:
+            rm = rem_masks[bi]
+            rem_px = int(np.sum(rm > 127))
+            if rem_px < 400:
+                out_frames[bi] = cv2.inpaint(temp_frames[bi], rm, 5, cv2.INPAINT_TELEA) if rem_px > 0 else temp_frames[bi]
+                continue
+            if not shot_kfs:
+                out_frames[bi] = cv2.inpaint(temp_frames[bi], rm, 7, cv2.INPAINT_TELEA)
+                continue
+
+            # Find bracketing keyframes: prev_kf <= bi <= next_kf
+            prev_kf = max([k for k in shot_kfs if k[0] <= bi], key=lambda k: k[0], default=shot_kfs[0])
+            next_kf = min([k for k in shot_kfs if k[0] >= bi], key=lambda k: k[0], default=shot_kfs[-1])
+
+            if prev_kf[0] == bi:
+                out_frames[bi] = prev_kf[1]
+            elif next_kf[0] == bi:
+                out_frames[bi] = next_kf[1]
+            elif prev_kf[0] == next_kf[0]:
+                M, _, _ = estimate_clean_affine(frames[prev_kf[0]], frames[bi])
+                out_frames[bi], _, _ = composite_warped_patch(temp_frames[bi], prev_kf[1], rm, M)
+            else:
+                M_f, _, _ = estimate_clean_affine(frames[prev_kf[0]], frames[bi])
+                M_b, _, _ = estimate_clean_affine(frames[next_kf[0]], frames[bi])
+                out_f, _, col_f = composite_warped_patch(temp_frames[bi], prev_kf[1], rm, M_f)
+                out_b, _, col_b = composite_warped_patch(temp_frames[bi], next_kf[1], rm, M_b)
+                # Blend by temporal proximity weighted by inverse seam error (automatically favors cleaner anchor!)
+                alpha_t = float(bi - prev_kf[0]) / max(1.0, float(next_kf[0] - prev_kf[0]))
+                w_f = (1.0 - alpha_t) / max(2.0, col_f)
+                w_b = alpha_t / max(2.0, col_b)
+                wb = w_b / max(1e-5, w_f + w_b)
+                out_frames[bi] = np.clip(out_f.astype(np.float32) * (1.0 - wb) + out_b.astype(np.float32) * wb, 0, 255).astype(np.uint8)
+
+        # Measure final mean post-blend boundary seam error across this shot
+        shot_seams = [measure_boundary_seam_error(temp_frames[bi], out_frames[bi], rem_masks[bi]) for bi in banner_frames if int(np.sum(rem_masks[bi] > 127)) >= 400]
+        mean_s = float(np.mean([x[0] for x in shot_seams])) if shot_seams else 0.0
+        mean_c = float(np.mean([x[1] for x in shot_seams])) if shot_seams else 0.0
+        print(f"[Shot {si} Done] Final mean boundary seam: signed={mean_s:.2f}, col={mean_c:.2f}", flush=True)
 
         stats.append({
-            "shot": si, "range": [s0, s1], "mode": "temporal_plus_auto_ai",
+            "shot": si, "range": [s0, s1], "mode": "temporal_plus_seam_bidir_ai",
             "mean_temporal_recovery_pct": round(mean_rec, 1),
             "ai_keyframes": [k[0] for k in shot_kfs],
+            "final_seam_signed": round(mean_s, 2),
+            "final_seam_col": round(mean_c, 2),
         })
 
     # 3. Render side-by-side Before/After MP4
-    out_mp4 = out_dir / "good_witch_1173s_multiframe_v2.mp4"
+    out_mp4 = out_dir / "good_witch_1173s_multiframe_v3.mp4"
     enc_cmd = [
         "ffmpeg", "-y", "-v", "error",
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "1920x540", "-r", f"{fps:.3f}", "-i", "-",
@@ -446,7 +580,7 @@ def process_banner_clip(video_path: str, out_dir: Path, max_ai_keyframes: int = 
         cv2.putText(r, f"OUT v2 f={fi} ({fi/fps:.2f}s)", (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (140, 255, 160), 1)
         rows.append(np.hstack([l, r]))
     filmstrip = np.vstack(rows)
-    strip_path = out_dir / "good_witch_1173s_temporal_filmstrip_v2.jpg"
+    strip_path = out_dir / "good_witch_1173s_temporal_filmstrip_v3.jpg"
     cv2.imwrite(str(strip_path), filmstrip, [cv2.IMWRITE_JPEG_QUALITY, 92])
 
     summary = {
