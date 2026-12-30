@@ -1,0 +1,361 @@
+{
+  "schema_version": 1,
+  "clips": [
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_combing_interlacing_4305s",
+      "category": "combing_interlacing",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 4320.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_combing_interlacing_4305s.mp4",
+      "duration_sec": 30.0,
+      "reason": "Peak combing energy (0.6300) at 4320.0s",
+      "baseline": {
+        "comb": 0.62996,
+        "block": 1.05709,
+        "sharpness": 11595.33,
+        "bug_edge": 15.4
+      },
+      "mined_at": 1798138090
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_combing_interlacing_4095s",
+      "category": "combing_interlacing",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 4110.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_combing_interlacing_4095s.mp4",
+      "duration_sec": 30.0,
+      "reason": "Peak combing energy (0.4300) at 4110.0s",
+      "baseline": {
+        "comb": 0.43005,
+        "block": 1.17229,
+        "sharpness": 5658.258,
+        "bug_edge": 19.1
+      },
+      "mined_at": 1798138091
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_combing_interlacing_2115s",
+      "category": "combing_interlacing",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 2130.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_combing_interlacing_2115s.mp4",
+      "duration_sec": 30.0,
+      "reason": "Peak combing energy (0.3592) at 2130.0s",
+      "baseline": {
+        "comb": 0.35919,
+        "block": 1.09987,
+        "sharpness": 8138.997,
+        "bug_edge": 12.27
+      },
+      "mined_at": 1798138091
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_combing_interlacing_3525s",
+      "category": "combing_interlacing",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 3540.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_combing_interlacing_3525s.mp4",
+      "duration_sec": 30.0,
+      "reason": "Peak combing energy (0.3487) at 3540.0s",
+      "baseline": {
+        "comb": 0.34869,
+        "block": 1.00416,
+        "sharpness": 15488.414,
+        "bug_edge": 6.39
+      },
+      "mined_at": 1798138092
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_compression_artifacts_3495s",
+      "category": "compression_artifacts",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 3510.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_compression_artifacts_3495s.mp4",
+      "duration_sec": 30.0,
+      "reason": "Peak 8x8 blockiness (3.1549) at 3510.0s",
+      "baseline": {
+        "comb": 0.01222,
+        "block": 3.15486,
+        "sharpness": 11.306,
+        "bug_edge": 1.81
+      },
+      "mined_at": 1798138092
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_compression_artifacts_3075s",
+      "category": "compression_artifacts",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 3090.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_compression_artifacts_3075s.mp4",
+      "duration_sec": 30.0,
+      "reason": "Peak 8x8 blockiness (1.6989) at 3090.0s",
+      "baseline": {
+        "comb": 0.09608,
+        "block": 1.6989,
+        "sharpness": 1380.268,
+        "bug_edge": 11.89
+      },
+      "mined_at": 1798138093
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_compression_artifacts_3705s",
+      "category": "compression_artifacts",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 3720.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_compression_artifacts_3705s.mp4",
+      "duration_sec": 30.0,
+      "reason": "Peak 8x8 blockiness (1.6668) at 3720.0s",
+      "baseline": {
+        "comb": 0.06043,
+        "block": 1.66678,
+        "sharpness": 176.61,
+        "bug_edge": 1.72
+      },
+      "mined_at": 1798138093
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_compression_artifacts_2175s",
+      "category": "compression_artifacts",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 2190.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_compression_artifacts_2175s.mp4",
+      "duration_sec": 30.0,
+      "reason": "Peak 8x8 blockiness (1.6232) at 2190.0s",
+      "baseline": {
+        "comb": 0.09933,
+        "block": 1.62318,
+        "sharpness": 2702.519,
+        "bug_edge": 3.48
+      },
+      "mined_at": 1798138094
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_progressive_detail_trap_3645s",
+      "category": "progressive_detail_trap",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 3660.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_progressive_detail_trap_3645s.mp4",
+      "duration_sec": 30.0,
+      "reason": "High fine detail (7588.6) with low comb (0.1445) at 3660.0s",
+      "baseline": {
+        "comb": 0.14447,
+        "block": 1.01891,
+        "sharpness": 7588.634,
+        "bug_edge": 30.1
+      },
+      "mined_at": 1798138094
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_progressive_detail_trap_3525s",
+      "category": "progressive_detail_trap",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 3540.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_progressive_detail_trap_3525s.mp4",
+      "duration_sec": 30.0,
+      "reason": "High fine detail (15488.4) with low comb (0.3487) at 3540.0s",
+      "baseline": {
+        "comb": 0.34869,
+        "block": 1.00416,
+        "sharpness": 15488.414,
+        "bug_edge": 6.39
+      },
+      "mined_at": 1798138094
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_progressive_detail_trap_4185s",
+      "category": "progressive_detail_trap",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 4200.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_progressive_detail_trap_4185s.mp4",
+      "duration_sec": 30.0,
+      "reason": "High fine detail (6943.8) with low comb (0.1922) at 4200.0s",
+      "baseline": {
+        "comb": 0.19224,
+        "block": 1.17722,
+        "sharpness": 6943.825,
+        "bug_edge": 10.95
+      },
+      "mined_at": 1798138095
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_progressive_detail_trap_2955s",
+      "category": "progressive_detail_trap",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 2970.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_progressive_detail_trap_2955s.mp4",
+      "duration_sec": 30.0,
+      "reason": "High fine detail (5860.2) with low comb (0.1679) at 2970.0s",
+      "baseline": {
+        "comb": 0.16788,
+        "block": 0.94311,
+        "sharpness": 5860.187,
+        "bug_edge": 19.47
+      },
+      "mined_at": 1798138095
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_bug_overlay_345s",
+      "category": "bug_overlay",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 360.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_bug_overlay_345s.mp4",
+      "duration_sec": 30.0,
+      "reason": "Strong corner BUG edge activity (67.2) at 360.0s",
+      "baseline": {
+        "comb": 0.2396,
+        "block": 1.15983,
+        "sharpness": 2650.027,
+        "bug_edge": 67.15
+      },
+      "mined_at": 1798138096
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_bug_overlay_945s",
+      "category": "bug_overlay",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 960.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_bug_overlay_945s.mp4",
+      "duration_sec": 30.0,
+      "reason": "Strong corner BUG edge activity (52.5) at 960.0s",
+      "baseline": {
+        "comb": 0.31938,
+        "block": 1.06733,
+        "sharpness": 4262.39,
+        "bug_edge": 52.53
+      },
+      "mined_at": 1798138096
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_bug_overlay_2535s",
+      "category": "bug_overlay",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 2550.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_bug_overlay_2535s.mp4",
+      "duration_sec": 30.0,
+      "reason": "Strong corner BUG edge activity (52.0) at 2550.0s",
+      "baseline": {
+        "comb": 0.19769,
+        "block": 1.00001,
+        "sharpness": 2908.847,
+        "bug_edge": 51.96
+      },
+      "mined_at": 1798138097
+    },
+    {
+      "clip_id": "the_christmas_blessing_aired_2015_11_07_bug_overlay_1665s",
+      "category": "bug_overlay",
+      "source_name": "The Christmas Blessing [aired 2015-11-07]_processed_orig.mp4",
+      "source_timestamp_sec": 1680.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/the_christmas_blessing_aired_2015_11_07_bug_overlay_1665s.mp4",
+      "duration_sec": 30.0,
+      "reason": "Strong corner BUG edge activity (51.8) at 1680.0s",
+      "baseline": {
+        "comb": 0.11966,
+        "block": 1.03043,
+        "sharpness": 1357.633,
+        "bug_edge": 51.79
+      },
+      "mined_at": 1798138098
+    },
+    {
+      "clip_id": "silver_bells_2016_bad_deinterlace_washed_300s",
+      "category": "combing_interlacing",
+      "source_name": "Silver Bells [aired 2016-12-11] from Tivo.mp4",
+      "source_timestamp_sec": 300.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/silver_bells_2016_bad_deinterlace_washed_300s.mp4",
+      "duration_sec": 20.0,
+      "reason": "TiVo progressive-encoded source with baked combing, softness, and washed-out contrast",
+      "baseline": {},
+      "mined_at": 1798652190
+    },
+    {
+      "clip_id": "silver_bells_2016_compression_blocks_1800s",
+      "category": "compression_artifacts",
+      "source_name": "Silver Bells [aired 2016-12-11] from Tivo.mp4",
+      "source_timestamp_sec": 1800.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/silver_bells_2016_compression_blocks_1800s.mp4",
+      "duration_sec": 20.0,
+      "reason": "TiVo dark/indoor scene with 8x8 macroblock artifacts and low contrast",
+      "baseline": {},
+      "mined_at": 1798652191
+    },
+    {
+      "clip_id": "boyfriend_for_christmas_2019_washed_snow_600s",
+      "category": "washed_out_color",
+      "source_name": "A Boyfriend for Christmas [aired 2019-12-06].mp4",
+      "source_timestamp_sec": 600.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/boyfriend_for_christmas_2019_washed_snow_600s.mp4",
+      "duration_sec": 20.0,
+      "reason": "Washed-out winter/indoor broadcast color, flat contrast, and Hallmark BUG",
+      "baseline": {},
+      "mined_at": 1798652191
+    },
+    {
+      "clip_id": "boyfriend_for_christmas_2019_motion_deinterlace_2400s",
+      "category": "combing_interlacing",
+      "source_name": "A Boyfriend for Christmas [aired 2019-12-06].mp4",
+      "source_timestamp_sec": 2400.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/boyfriend_for_christmas_2019_motion_deinterlace_2400s.mp4",
+      "duration_sec": 20.0,
+      "reason": "Broadcast motion scene with interlacing/field-blend artifacts and muted color",
+      "baseline": {},
+      "mined_at": 1798652192
+    },
+    {
+      "clip_id": "christmas_blessing_2015_worst_deinterlace_1430s",
+      "category": "combing_interlacing",
+      "source_name": "The Christmas Blessing [aired 2015-11-07].mp4",
+      "source_timestamp_sec": 1425.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/christmas_blessing_2015_worst_deinterlace_1430s.mp4",
+      "duration_sec": 20.0,
+      "reason": "Worst-case baked bad deinterlacing / combing + washed-out outdoor scene",
+      "baseline": {},
+      "mined_at": 1798652193
+    },
+    {
+      "clip_id": "ted_cooper_2025_clean_progressive_dual_bug_480s",
+      "category": "network_bug_and_progressive_ref",
+      "source_name": "Merry Christmas Ted Cooper 2025_vidclean.mp4",
+      "source_timestamp_sec": 475.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/ted_cooper_2025_clean_progressive_dual_bug_480s.mp4",
+      "duration_sec": 20.0,
+      "reason": "Clean progressive do-no-harm reference with dual semi-transparent corner BUGs",
+      "baseline": {},
+      "mined_at": 1798652209
+    },
+    {
+      "clip_id": "keller_vacation_2025_swapped_promo_bug_700s",
+      "category": "network_bug_swapped_promo",
+      "source_name": "A Keller Christmas Vacation.mp4",
+      "source_timestamp_sec": 695.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/keller_vacation_2025_swapped_promo_bug_700s.mp4",
+      "duration_sec": 20.0,
+      "reason": "Swapped transient bottom-left promo BUG ('4 Days Until When Calls the Heart') over bright bokeh",
+      "baseline": {},
+      "mined_at": 1798652210
+    },
+    {
+      "clip_id": "boyfriend_for_christmas_2019_opaque_promo_bug_2175s",
+      "category": "network_bug_opaque_promo",
+      "source_name": "A Boyfriend for Christmas [aired 2019-12-06].mp4",
+      "source_timestamp_sec": 2170.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/boyfriend_for_christmas_2019_opaque_promo_bug_2175s.mp4",
+      "duration_sec": 15.0,
+      "reason": "Alternate opaque Hallmark Heart of Christmas promo BUG over interlaced dark scene",
+      "baseline": {},
+      "mined_at": 1798655040
+    },
+    {
+      "clip_id": "ted_cooper_2025_fake_overlay_bug_4752s",
+      "category": "network_bug_fake_overlay",
+      "source_name": "Merry Christmas Ted Cooper 2025_vidclean.mp4",
+      "source_timestamp_sec": 4747.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/ted_cooper_2025_fake_overlay_bug_4752s.mp4",
+      "duration_sec": 15.0,
+      "reason": "Transitory in-program fake BUG overlaid by real network BUG (false-positive / selective removal test)",
+      "baseline": {},
+      "mined_at": 1798655041
+    }
+  ],
+  "updated_at": 1798138098
+}

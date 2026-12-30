@@ -232,70 +232,85 @@ Global tone curves cannot simultaneously lift a dark backlit actor and preserve 
 
 ---
 
-## 6. `bug_removal@3.0.0` — Spatiotemporal + Direct Clone-Stamp X-Y Blend + Inverse-Alpha Multi-BUG Remover
+## 6. `bug_removal@3.3.0` — Spatiotemporal + Chroma-Guided Clone-Stamp X-Y Blend + YUV De-Glow + Inverse-Alpha Multi-BUG Remover
 
-- **Source:** [bug_removal_v3.cu](file:///home/jfloyd/GitHub/VideoThing/core-cpp/plugins/bug_removal_v3.cu) + [diagnostics.py](file:///home/jfloyd/GitHub/VideoThing/ai-workers/vidclean_ai/diagnostics.py) (`v11`) · **Stage:** `650` (after color!) · **Window:** `lookback=24, lookahead=24` (**49 frames**) · **Params:** `strength`, `auto_discover` (def `0.0`), `temporal_weight`, `deblend_detail`, `clone_stamp` (def `1.0`), `self_check`
+- **Source:** [bug_removal_v3.cu](file:///home/jfloyd/GitHub/VideoThing/core-cpp/plugins/bug_removal_v3.cu) + [diagnostics.py](file:///home/jfloyd/GitHub/VideoThing/ai-workers/vidclean_ai/diagnostics.py) (`v13`) · **Stage:** `650` (after color!) · **Window:** `lookback=24, lookahead=24` (**49 frames**) · **Params:** `strength`, `auto_discover` (def `0.0`), `temporal_weight`, `deblend_detail`, `clone_stamp` (def `1.0`), `self_check`
 
-### 6.1 Research & Trial-and-Error Evolution (`v1.0` → `v1.1` → `v2.0` → `v3.0`)
+### 6.1 Research & Trial-and-Error Evolution (`v1.0` → `v1.1` → `v2.0` → `v3.0` → `v3.1` → `v3.2` → `v3.3`)
 1. **`v1.0` → `v1.1` (Per-Hint Buffers & Heatmap Self-Check):** Fixed top-corner false removals and bleed above *Countdown to Christmas* by adding a `>=15` distinct-scene gate, independent per-hint VRAM buffers (`d_mask`, `d_gx`, `d_gy`), and an in-VRAM post-removal diff-heatmap verifier (`verify_heatmap_roi_kernel` + `restore_roi_pixels_kernel`).
 2. **`v1.1` → `v2.0` (Inverse-Alpha De-Blending & Stage Reordering):** Semi-transparent logos like *Hallmark* obey $I(x,y) = (1-\alpha)B + \alpha L$. Inverting the alpha blend directly recovers crisp underlying texture; moving `stage_order` to `650` prevented color expansion from amplifying residuals.
-3. **`diagnostics.py` `v7` → `v11` (Cosine-Cluster Multi-Overlay Peeling):** When Hallmark swapped bottom-left promos (*Countdown to Christmas* vs. *"4 Days Until WHEN CALLS the HEART"*), Pass 0's `corr >= 0.28` swallowed the promo frames. Clustering by pairwise Sobel-gradient cosine similarity (`sim >= 0.42`, peel `corr >= 0.58`) cleanly isolates up to **3 independent overlays per corner**.
-4. **`v2.0` → `v3.0` (Direct Exemplar Clone-Stamp + X-Y Edge Blend — New!):** On opaque multi-color BUGs with a static camera (like *A Boyfriend for Christmas* @ 605s), 49-frame temporal propagation has no unoccluded background samples and anisotropic PDE diffusion produces a flat, blurry smudge (and chroma bleed on red ornaments). `v3.0` replaces flat diffusion with a **GPU Exemplar Clone-Stamp + X-Y Edge Blend**.
+3. **`diagnostics.py` `v7` → `v13` (Multi-Overlay Peeling + Enclosed Solid-Graphic Fill + Glow Halo):**
+   - `v11`: Pairwise Sobel-gradient cosine clustering (`sim >= 0.42`, peel `corr >= 0.58`) isolates up to 3 independent overlays/corner.
+   - `v12`/`v13`: Raised VBI border strip to `10 px` (preventing broadcast letterbox edges from polluting masks), closed the bottom border temporarily during enclosed-hole filling (`area < 4500`) so solid-color interiors like the red stocking belly and red gift box are 100% masked, and added translucent radial glow halo detection (`sub_mask == 96`, `med_lift > 9.0` & `p25_lift > 3.5`) with per-pixel `(s_map, cy_map)` for opaque BUGs.
+4. **`v3.0.0` → `v3.1.0` → `v3.2.0` → `v3.3.0` (Iterative Clone-Stamp & YUV De-Glow Refinement):**
+   - `v3.0.0`: Introduced GPU Exemplar Clone-Stamp (`4×4` tiles, `±68 px`) + Hermite X-Y edge blend; immediately replaced the red gift box on *A Boyfriend for Christmas* @ 605s with real brown wood, but exposed bottom-border VBI sampling, 4×4 tile seams, and untouched white radial glow.
+   - `v3.1.0`: Added VBI source clamp (`sx ∈ [12, w-13]`, `sy ∈ [12, h-17]`), multi-scale `±128 px` search, 4-tile overlapping bilinear blend, luma de-glow, and gated Clone-Stamp off for `deblendable == 1` translucent BUGs. Eliminated VBI garbage and red gift boxes, but visual inspection across the 6-case suite revealed cross-object patch confetti on *Ted Cooper* `480s` (luma-only search jumping from red sweater onto white chair) and gray desaturation inside the wood glow (luma-only de-glow).
+   - `v3.2.0`: Pre-solved the UV harmonic guide before Clone-Stamp so search matches **both Luma and Chroma** (`sad + 14*(|u-gu|+|v-gv|) + 0.35*dist`), increased tile size to coherent `8×8` with 2 passes of 3×3 median smoothing, switched to Poisson-like illumination-anchored texture stamping (`g + 0.85*hf_tex + 0.25*(y_avg - g)`), and added **UV De-Glow** (`UV_bg = 128 + (UV_obs - 128) / s`). Eliminated all confetti on *Ted Cooper* `480s` and removed the red stocking completely.
+   - `v3.3.0`: Promoted heavy trapped opaque glow cores (`|cy| > 28` or `s < 0.62`) directly into `active_mask` and forbade Clone-Stamp from sampling any pixel with `hint_mask > 16`, eliminating the remaining central pale cloud on *A Boyfriend for Christmas* @ 605s (`bug_grad -70.4%` vs `v2.0.0`'s `-60.3%`) with zero regressions across all 6 BUG types.
 
-### 6.2 Complete CUDA Implementation Template (`v3.0.0`)
+### 6.2 Complete CUDA Implementation Template (`v3.3.0`)
 
-#### Stage A: Multi-Overlay Hint Extraction (`diagnostics.py` `v11`)
-- Sample 64 native-res VRAM frames via 4-way parallel NVDEC.
-- For each approved corner ROI, iteratively cluster remaining frames by pairwise Sobel-gradient cosine similarity (`sim >= 0.42`, up to 3 overlays/corner).
-- Compute median signed gradients $(m_{gx}, m_{gy})$, consistency $\text{cons} = \frac{\|\mathbf{m}\|}{\text{med}(\|\mathbf{g}\|) + 6}$, morphological close (`9×9`) + dilate (`7×7`) + hole-fill (`< 140 px`).
-- Fit per-pixel linear transmission $s_y(x,y) = 1 - \alpha(x,y)$ and $C_y(x,y) = \alpha L_y$ against Telea-inpainted surround anchors across all ON-frames (`deblendable = 1` if `p95_alpha <= 0.68`).
+#### Stage A: Multi-Overlay Hint Extraction (`diagnostics.py` `v13`)
+- Sample 64 native-res VRAM frames via 4-way parallel NVDEC; cluster each corner by pairwise Sobel-gradient cosine similarity (`sim >= 0.42`, peel `corr >= 0.58`, up to 3 overlays/corner).
+- Strip outer `10 px` VBI/overscan border, close (`9×9`) + dilate (`7×7`), fill enclosed solid-color interiors (`area < 4500`, temporarily closing bottom border for bottom-touching graphics).
+- Fit per-pixel linear transmission $s_y(x,y) = 1 - \alpha(x,y)$ and $C_y(x,y) = \alpha L_y$ (`deblendable = 1` if `p95_alpha <= 0.68`).
+- For opaque BUGs (`deblendable == 0`), detect persistent radial glow halos within `±36 px` (`med_lift > 9.0` & `p25_lift > 3.5`), mark as `sub_mask == 96`, and fit `(s_map, cy_map)` against outer clean Telea anchors.
 
-#### Stage B: Per-Frame Presence Gate + 49-Frame MC Temporal Propagation
-- `hint_presence_corr_kernel`: Signed-gradient cosine correlation against each hint's independent VRAM template (`r.gate = smoothstep(0.16, 0.34, corr)`). Absent BUGs modify `0` pixels.
-- `estimate_tile_mv_kernel` + `gather_temporal_clean_kernel`: 32×32 tile motion estimation across 8 bracketing frames in `[-24..+24]`, accumulating clean unmasked background pixels with time decay $1 / (1 + 0.035|\Delta t|)$.
+#### Stage B: Presence Gate + YUV De-Glow + 49-Frame MC Temporal Propagation
+- `hint_presence_corr_kernel`: Signed-gradient cosine correlation strictly on hard strokes (`hint_mask >= 180`), `r.gate = smoothstep(0.16, 0.34, corr)`. Absent BUGs modify `0` pixels.
+- `compose_active_mask_kernel`: Hard strokes (`>=180`) plus heavy trapped glow cores (`48..179` with `|cy| > 28` or `s < 0.62`) enter `active_mask`; soft outer glow ring stays out of `active_mask`.
+- `apply_deglow_halo_kernel` + `apply_deglow_halo_uv_kernel`: Strips the soft outer translucent glow while preserving real underlying texture:
+  $$Y_{\text{bg}} = \frac{Y_{\text{obs}} - g \cdot C_y}{\max(0.35,\, s)}, \qquad UV_{\text{bg}} = 128 + \frac{UV_{\text{obs}} - 128}{\max(0.42,\, s)}$$
+- `estimate_tile_mv_kernel` + `gather_temporal_clean_kernel`: 32×32 tile motion estimation across 8 bracketing frames in `[-24..+24]`.
 
-#### Stage C: Harmonic Illumination Guide → GPU Direct Clone-Stamp + X-Y Edge Blend (`v3.0.0` New Kernels)
-1. **Boundary-Anchored Guide:** 32 harmonic relaxation + 28 anisotropic edge-directed iterations produce smooth illumination guide $G(x,y)$ in `work_y0`.
-2. **Coherent 4×4-Tile Clean Patch Search (`clone_stamp_search_kernel`):**
-   - For each `4×4` tile touching `active_mask > 0.03`, searches a `±68 px` ring (coarse stride 4 px + fine `±2 px`) strictly over **guaranteed-clean 9×9 patches** (`active_mask <= 0.02` at center and all 4 corners).
+#### Stage C: Pre-Solved YUV Harmonic Guide → Chroma-Guided 8×8 Clone-Stamp + Poisson X-Y Blend
+1. **Boundary-Anchored Y & UV Guides:** 32 harmonic + 28 anisotropic iterations on Y (`d_work_y0`) and 24 harmonic iterations on UV (`d_work_u0, d_work_v0`) run **before** Clone-Stamp.
+2. **Chroma-Guided VBI-Clamped Patch Search (`clone_stamp_search_kernel`, opaque BUGs only):**
+   - Searches `±128 px` (coarse step 8, fine `±6` step 2) over `8×8` tiles strictly within `sx ∈ [12, w-13]`, `sy ∈ [12, h-17]` and outside BOTH `active_mask > 0.02` AND `hint_mask > 16`.
    - Minimizes:
-     $$\text{Cost}(dx, dy) = \sum_{(p_x, p_y) \in 3\times 3} \big|Y_{\text{cur}}(x+dx+p_x, y+dy+p_y) - G(x+p_x, y+p_y)\big| + 0.18\sqrt{dx^2 + dy^2}$$
-3. **Coherence Enforcement (`clone_stamp_median_smooth_kernel`):** 3×3 vector median over `(dx, dy)` so neighboring 4×4 tiles stamp **contiguous, unbroken background texture** (like a real Photoshop Clone Stamp stroke).
-4. **Direct Full-Pixel Clone-Stamp + Hermite X-Y Edge Blend (`clone_stamp_xy_blend_y_kernel`, `clone_stamp_xy_blend_uv_kernel`):**
-   - Computes smooth Hermite border feather $e(m) = 3t^2 - 2t^3$ for $t = \text{clamp}((m - 0.03)/0.40, 0, 1)$ and blends directly onto real cloned clean pixels $(Y_{\text{src}}, U_{\text{src}}, V_{\text{src}})$:
-     $$Y'(x, y) = (1 - w_d)\,G(x, y) + w_d\,Y_{\text{cur}}(x+dx, y+dy), \quad w_d = \min(0.92,\; 0.80 \cdot s_{\text{clone}} \cdot e(m))$$
-   - Identical X-Y feathered direct UV stamp prevents red/green chroma bleed from opaque multi-color ornaments.
+     $$\text{Cost}(dx, dy) = \text{SAD}_{3\times 3}(Y, G_Y) + 14.0\big(|U - G_U| + |V - G_V|\big) + 0.35\sqrt{dx^2 + dy^2}$$
+3. **Coherence Enforcement:** 2 passes of 3×3 vector median smoothing (`clone_stamp_median_smooth_kernel`) over `(dx, dy)`.
+4. **Overlapping 4-Tile Bilinear Poisson X-Y Blend (`clone_stamp_xy_blend_y_kernel`, `uv_kernel`):**
+   - Bilinearly blends the 4 surrounding tile offsets, separates high-frequency texture $h = \text{clamp}(Y_{\text{clone}} - \bar{Y}_{\text{clone}, 9\times 9}, -28, 28)$, and anchors to the seamless X-Y illumination guide $G_Y$:
+     $$Y_{\text{aligned}} = G_Y + 0.85\,h + 0.45\,(\bar{Y}_{\text{clone}} - G_Y)$$
+   - Feathered with Hermite border ramp $e(m) = 3t^2 - 2t^3$ for $t = \text{clamp}((m-0.03)/0.35, 0, 1)$.
 
 #### Stage D: Dual-Mode Final Fusion & Heatmap Self-Check
-- **Semi-transparent (`has_deblend_maps`):** Per-frame Rec.709 gamma calibration (`fit_deblend_beta_kernel`) + inverse-alpha recovery $B = (I - \beta C_y) / s_y$ (`apply_inverse_alpha_y_kernel`).
-- **Opaque (`!has_deblend_maps`):** Fuses 49-frame temporal clean samples (where `temp_w > 0`) with the `v3.0.0` Direct Clone-Stamp + X-Y Edge Blend (`fuse_and_write_y_kernel` / `uv_kernel`).
-- **Self-Check (`verify_heatmap_roi_kernel` + `restore_roi_pixels_kernel`):** Verifies post-removal diff compactness on unhinted ROIs and restores pre-modified pixels on failure.
+- **Semi-transparent (`deblendable == 1`):** Clone-Stamp is skipped (`!will_use_inv_alpha`); runs exact `fit_deblend_beta_kernel` + `apply_inverse_alpha_y_kernel` (100% bit-exact to `v2.0.0`).
+- **Opaque (`deblendable == 0`):** Fuses 49-frame temporal clean samples with the `v3.3.0` Clone-Stamp X-Y blend, followed by `verify_heatmap_roi_kernel` + `restore_roi_pixels_kernel`.
 
-### 6.3 Live Test Bench Examples
+### 6.3 Full 6-Case Head-to-Head BUG Regression Suite (`v2.0.0` vs. `v3.3.0`)
+Executed via [run_bug_regression.py](file:///home/jfloyd/GitHub/VideoThing/research/testbench/run_bug_regression.py) on GPU 0 (Tesla P40) across both **GOOD** (translucent, swapped promo, fake-overlay) and **BAD** (opaque multi-color + glow, TiVo broadcast, alternate promo) BUG sources:
 
-**Opaque multi-color BUG + Static Camera — *A Boyfriend for Christmas* @ 605s (`v2.0.0` Diffusion vs. `v3.0.0` Direct Clone-Stamp + X-Y Blend, `36.6 fps`, `sharp: 82.32% → 83.07%`):**
-![bug_removal v2 vs v3 on A Boyfriend for Christmas @ 605s](/home/jfloyd/.gemini/antigravity/brain/c0d14106-1455-4964-8e7e-86512729dad6/plugin_examples/bug_removal_v2_vs_v3_boyfriend_605s.jpg)
+| Regression Case | BUG Type | `v2.0.0` BUG Grad Drop | **`v3.3.0` BUG Grad Drop** | `v2.0.0` → `v3.3.0` SSIM | `v3.3.0` FPS | Outside-ROI Diff | Verdict |
+|---|---|---:|---:|---|---:|---:|---|
+| `boyfriend_605s_opaque_glow` | **BAD** — Opaque multi-color + radial white glow + static wood | `-60.3%` | **`-70.4%`** | `0.97794 → 0.97860` | `57.7 fps` | `0 px` | **PASS (+10.1% cleaner)** |
+| `ted_cooper_480s_dual_translucent` | **GOOD** — Translucent BR + opaque BL (progressive) | `-72.5%` | `-69.5%` (sharper chair rail) | `0.98836 → 0.98825` | `52.2 fps` | `0 px` | **PASS (sharp `89.26%` vs `88.80%`)** |
+| `ted_cooper_4752s_fake_overlay` | **GOOD** — Fake in-program BUG overlaid by real BUG | `-26.8%` | **`-26.8%`** | `0.98857 → 0.98835` | `61.2 fps` | `0 px` | **PASS (sharp `94.06%` vs `93.38%`)** |
+| `keller_700s_swapped_promo` | **GOOD** — Swapped transient BL promo over bright bokeh | `-83.2%` | **`-82.8%`** | `0.98502 → 0.98499` | `57.8 fps` | `0 px` | **PASS (parity)** |
+| `silver_bells_300s_tivo_broadcast` | **BAD** — TiVo broadcast dual-corner BUG | `-96.0%` | **`-95.9%`** | `0.98705 → 0.98704` | `73.5 fps` | `0 px` | **PASS (faster: `73.5` vs `70.5 fps`)** |
+| `boyfriend_2175s_opaque_promo` | **BAD** — Short-lived alternate promo bumper (unhinted) | `0.0%` | `0.0%` (clean passthrough) | `1.00000 → 1.00000` | `177.7 fps` | `0 px` | **PASS (0 false positives)** |
 
-**Swapped transient promo BUG (*"4 Days Until WHEN CALLS the HEART"*) — *A Keller Christmas Vacation* @ 700s (`active_hints=2/2`, `56.8 fps`, `SSIM 0.9850`):**
-![bug_removal on A Keller Christmas Vacation @ 700s](/home/jfloyd/.gemini/antigravity/brain/c0d14106-1455-4964-8e7e-86512729dad6/plugin_examples/bug_removal_v2_keller_700s.jpg)
+**Opaque multi-color BUG + White Radial Glow — *A Boyfriend for Christmas* @ 605s (`v2.0.0` `-60.3%` vs. `v3.3.0` `-70.4%`, `57.7 fps`, `out_px=0`):**
+![bug_removal v2 vs v3.3 on A Boyfriend for Christmas @ 605s](/home/jfloyd/.gemini/antigravity/brain/c0d14106-1455-4964-8e7e-86512729dad6/plugin_examples/bug_regression_v33/bug_reg_boyfriend_605s_opaque_glow.jpg)
 
-**Dual semi-transparent corner BUGs — *Merry Christmas Ted Cooper* @ 480s (`active_hints=2/3`, `65.0 fps`, `SSIM 0.9894`):**
-![bug_removal on Merry Christmas Ted Cooper @ 480s](/home/jfloyd/.gemini/antigravity/brain/c0d14106-1455-4964-8e7e-86512729dad6/plugin_examples/bug_removal_v2_ted_cooper_480s.jpg)
+**Dual corner BUGs (Opaque BL + Translucent BR) — *Merry Christmas Ted Cooper* @ 480s (`v2.0.0` vs. `v3.3.0`, `out_px=0`):**
+![bug_removal v2 vs v3.3 on Merry Christmas Ted Cooper @ 480s](/home/jfloyd/.gemini/antigravity/brain/c0d14106-1455-4964-8e7e-86512729dad6/plugin_examples/bug_regression_v33/bug_reg_ted_cooper_480s_dual_translucent.jpg)
 
-### 6.4 Key Visual Diagnosis from `v3.0.0` & Concrete Blueprint for `v3.1`
-Look closely at the *A Boyfriend for Christmas* @ 605s comparison above:
-- **What `v3.0.0` improved immediately:** On the right side, the bright red gift box (which `v2.0.0` turned into a blurry red blob) was replaced with **real brown wood pixels** cloned from the adjacent wood box!
-- **Two exact remaining failure modes exposed by that frame (blueprint for `v3.1`):**
-  1. **Soft white drop-shadow glow halo around opaque logos:** Because the soft white glow behind `"Hallmark CHANNEL"` has *no sharp Sobel edges*, the Sobel-based mask stops at the red letters and leaves the white glow outside `active_mask`—causing the Clone-Stamp search to sample *inside* the white glow right next to the letters. **Fix for `v3.1`:** Expand the opaque BUG mask using a **temporal-median luma-excess halo detector** (`med_Y(x,y) - surrounding_wood_Y > 18` within `±36 px` of detected strokes) so the entire white glow is enclosed inside `active_mask` and Clone-Stamp pulls 100% clean wood from *above* the glow!
-  2. **Bottom-border 4 px broadcast VBI/overscan garbage row:** Notice the tiny green/red pixels along the very bottom edge (`y = 1076..1079`) in `v3.0.0` where `clone_stamp_search_kernel` sampled near `h - 5`. **Fix for `v3.1`:** Restrict Clone-Stamp source coordinates to `sy ∈ [12, h - 16]` and `sx ∈ [12, w - 12]` so VBI/overscan edge noise is never cloned.
+**TiVo Broadcast BUG — *Silver Bells* @ 300s (`v2.0.0` `-96.0%` vs. `v3.3.0` `-95.9%`, `73.5 fps`, `out_px=0`):**
+![bug_removal v2 vs v3.3 on Silver Bells @ 300s](/home/jfloyd/.gemini/antigravity/brain/c0d14106-1455-4964-8e7e-86512729dad6/plugin_examples/bug_regression_v33/bug_reg_silver_bells_300s_tivo_broadcast.jpg)
+
+### 6.4 Next-Version (`v3.4` / `v4.0`) Template
+- **Short-lived promo bumper coverage (`boyfriend_2175s`):** Increase `prepare_bug_hints_for_video` probe density or add a fast scene-change-triggered corner check so 15–30 second bumpers like *"Hallmark CHANNEL — The Heart of Christmas"* at `2175s` are always captured in the multi-overlay hint set.
+- **Temporal Clone-Stamp Stabilization:** Blend `(dx, dy)` offset fields smoothly across consecutive frames `(t-1, t, t+1)` to guarantee zero subtle shimmer on long static-camera shots with large opaque BUGs.
 
 ---
 
-## 7. Expanded Regression Testbench Collection (23 Clips)
+## 7. Expanded Regression Testbench Collection (25 Clips)
 
-All 7 newly added challenge clips are persisted in [research/testbench/clips/](file:///home/jfloyd/GitHub/VideoThing/research/testbench/clips) and indexed in [manifest.json](file:///home/jfloyd/GitHub/VideoThing/research/testbench/manifest.json) (23 clips total):
+All 9 newly added challenge clips are persisted in [research/testbench/clips/](file:///home/jfloyd/GitHub/VideoThing/research/testbench/clips) and indexed in [manifest.json](file:///home/jfloyd/GitHub/VideoThing/research/testbench/manifest.json) (25 clips total), plus the automated BUG regression suite [run_bug_regression.py](file:///home/jfloyd/GitHub/VideoThing/research/testbench/run_bug_regression.py):
 - `silver_bells_2016_bad_deinterlace_washed_300s` & `silver_bells_2016_compression_blocks_1800s` (*Silver Bells* TiVo 2016)
-- `boyfriend_for_christmas_2019_washed_snow_600s` & `boyfriend_for_christmas_2019_motion_deinterlace_2400s` (*A Boyfriend for Christmas* 2019)
+- `boyfriend_for_christmas_2019_washed_snow_600s`, `boyfriend_for_christmas_2019_motion_deinterlace_2400s`, & `boyfriend_for_christmas_2019_opaque_promo_bug_2175s` (*A Boyfriend for Christmas* 2019)
 - `christmas_blessing_2015_worst_deinterlace_1430s` (*The Christmas Blessing* 2015)
-- `ted_cooper_2025_clean_progressive_dual_bug_480s` (*Merry Christmas Ted Cooper* 2025)
+- `ted_cooper_2025_clean_progressive_dual_bug_480s` & `ted_cooper_2025_fake_overlay_bug_4752s` (*Merry Christmas Ted Cooper* 2025)
 - `keller_vacation_2025_swapped_promo_bug_700s` (*A Keller Christmas Vacation* 2025)

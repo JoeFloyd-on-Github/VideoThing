@@ -644,7 +644,7 @@ def prepare_bug_hints_for_video(
             if isinstance(bb, list) and len(bb) == 4:
                 approved_boxes.append((int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])))
 
-    cache_key_src = f"v11|{video_path}|{size_bytes}|{approved_boxes}"
+    cache_key_src = f"v13|{video_path}|{size_bytes}|{approved_boxes}"
     cache_key = hashlib.sha256(cache_key_src.encode("utf-8")).hexdigest()[:20]
     cache_dir = Path("/tmp/vidclean_bug_priors") / cache_key
     hints_json_path = cache_dir / "hints.json"
@@ -797,29 +797,49 @@ def prepare_bug_hints_for_video(
             min_agree = 0.55
             edge_bin = ((persist >= min_persist) & (cons >= min_cons) & (agree_frac >= min_agree)).astype(np.uint8)
             if ry == 0:
-                edge_bin[:6, :] = 0
+                edge_bin[:10, :] = 0
             if ry + rh >= src_h:
-                edge_bin[-6:, :] = 0
+                edge_bin[-10:, :] = 0
             if rx == 0:
-                edge_bin[:, :6] = 0
+                edge_bin[:, :10] = 0
             if rx + rw >= src_w:
-                edge_bin[:, -6:] = 0
+                edge_bin[:, -10:] = 0
 
             if int(edge_bin.sum()) < 60:
                 break
 
             stroke = cv2.morphologyEx(edge_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
             stroke = cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
-            inv = (stroke == 0).astype(np.uint8)
+            # Temporarily close bottom border during hole-fill so bottom-touching solid graphics
+            # (e.g. red stocking / gift boxes) still have their solid interiors detected as enclosed holes!
+            stroke_for_holes = stroke.copy()
+            if ry + rh >= src_h:
+                stroke_for_holes[-11:, :] = np.maximum(stroke_for_holes[-11:, :], stroke_for_holes[-12:-11, :])
+            inv = (stroke_for_holes == 0).astype(np.uint8)
             nh, h_lbls, h_stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=4)
+            # Identify largest background component so we never fill the open surround
+            bg_lbl = max(range(1, nh), key=lambda k: int(h_stats[k, cv2.CC_STAT_AREA])) if nh > 1 else -1
             for hl in range(1, nh):
-                if h_stats[hl, cv2.CC_STAT_AREA] < 140:
+                if hl == bg_lbl:
+                    continue
+                hx = int(h_stats[hl, cv2.CC_STAT_LEFT])
+                hy = int(h_stats[hl, cv2.CC_STAT_TOP])
+                hw = int(h_stats[hl, cv2.CC_STAT_WIDTH])
+                hh = int(h_stats[hl, cv2.CC_STAT_HEIGHT])
+                h_area = int(h_stats[hl, cv2.CC_STAT_AREA])
+                touches_outer = (hx <= 0 or hy <= 0 or (hx + hw) >= rw)
+                if h_area < 140 or (not touches_outer and h_area < 4500):
                     stroke[h_lbls == hl] = 1
             n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(stroke, connectivity=8)
             clean_mask = np.zeros_like(stroke)
             for l in range(1, n_lbl):
                 if stats[l, cv2.CC_STAT_AREA] >= 55:
                     clean_mask[lbls == l] = 255
+            # Prevent morphological dilation from bleeding back into VBI / letterbox border rows
+            if ry + rh >= src_h:
+                clean_mask[-8:, :] = 0
+            if ry == 0:
+                clean_mask[:8, :] = 0
 
             ys, xs = np.where(clean_mask > 0)
             if len(xs) < 120 or (pass_k > 0 and len(xs) > int(0.45 * rw * rh)):
@@ -880,6 +900,53 @@ def prepare_bug_hints_for_video(
             p95_alpha = float(np.percentile(alpha_vals, 95))
             # Semi-transparent BUGs (like Hallmark, p95_alpha ~ 0.51) use exact inverse-alpha de-blending!
             deblendable = 1 if (p95_alpha <= 0.68 and est_alpha >= 0.22) else 0
+
+            # v12: For opaque BUGs (deblendable == 0), detect any persistent translucent radial white/dark
+            # glow halo around the hard strokes (e.g., Hallmark drop-shadow glow on Boyfriend for Christmas).
+            # Encode halo pixels as sub_mask == 96 (hard opaque strokes stay 255) and fit (s_map, cy_map)
+            # against outer clean anchors so bug_removal@3.1+ can inverse-alpha de-glow while keeping real texture!
+            if deblendable == 0 and len(on_frames_k) >= 4:
+                ex0 = max(0, tx0 - 36)
+                ey0 = max(0, ty0 - 36)
+                ex1 = min(rw, tx1 + 36)
+                ey1 = min(rh, ty1 + 36)
+                exp_mask = np.ascontiguousarray(clean_mask[ey0:ey1, ex0:ex1], dtype=np.uint8)
+                full_dil = cv2.dilate(exp_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (65, 65)), iterations=1)
+                halo_cand = (full_dil > 0) & (exp_mask == 0)
+                if int(halo_cand.sum()) >= 200:
+                    ie_list, be_list = [], []
+                    for fi in on_frames_k:
+                        sge = grays[fi][ey0:ey1, ex0:ex1]
+                        b_out = cv2.inpaint(np.clip(sge, 0, 255).astype(np.uint8), full_dil, 5, cv2.INPAINT_TELEA).astype(np.float32)
+                        ie_list.append(sge)
+                        be_list.append(b_out)
+                    Ie = np.stack(ie_list, axis=0)
+                    Be = np.stack(be_list, axis=0)
+                    diff_e = Ie - Be
+                    med_lift = np.median(diff_e, axis=0)
+                    p25_lift = np.percentile(diff_e, 25, axis=0)
+                    p75_lift = np.percentile(diff_e, 75, axis=0)
+                    # Detect either consistent bright radial glow (white) OR consistent dark drop-shadow
+                    glow_bin = (halo_cand & (((med_lift > 9.0) & (p25_lift > 3.5)) | ((med_lift < -9.0) & (p75_lift < -3.5)))).astype(np.uint8)
+                    glow_bin = cv2.morphologyEx(glow_bin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+                    glow_bin = cv2.morphologyEx(glow_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+                    glow_bin = cv2.dilate(glow_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
+                    glow_bin = (glow_bin > 0) & (exp_mask == 0)
+                    if ry + ey1 >= src_h:
+                        glow_bin[-8:, :] = False
+                    if int(glow_bin.sum()) >= 300:
+                        Iec = Ie - Ie.mean(axis=0, keepdims=True)
+                        Bec = Be - Be.mean(axis=0, keepdims=True)
+                        s_exp = np.clip(np.sum(Iec * Bec, axis=0) / (np.sum(Bec * Bec, axis=0) + 1.0), 0.25, 1.0).astype(np.float32)
+                        cy_exp = (Ie.mean(axis=0) - s_exp * Be.mean(axis=0)).astype(np.float32)
+                        active_exp = (exp_mask > 0) | glow_bin
+                        s_map = np.where(active_exp, s_exp, 1.0).astype(np.float32)
+                        cy_map = np.where(active_exp, cy_exp, 0.0).astype(np.float32)
+                        sub_mask = np.where(exp_mask > 0, 255, np.where(glow_bin, 96, 0)).astype(np.uint8)
+                        sub_gx = np.ascontiguousarray(mgx[ey0:ey1, ex0:ex1], dtype=np.float32)
+                        sub_gy = np.ascontiguousarray(mgy[ey0:ey1, ex0:ex1], dtype=np.float32)
+                        tx0, ty0, tx1, ty1 = ex0, ey0, ex1, ey1
+                        tw, th = tx1 - tx0, ty1 - ty0
 
             tag = f"{idx_r}_{pass_k}"
             m_path = cache_dir / f"mask_{tag}.bin"

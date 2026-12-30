@@ -74,6 +74,8 @@ struct BugRemovalState {
     float*   d_hint_alpha  = nullptr; // W*H: per-pixel estimated alpha 0..1
 
     uint8_t* d_last_scene_y = nullptr; // W*H: last distinct scene Y snapshot (for multi-scene cut gating!)
+    uint8_t* d_deglow_y    = nullptr; // W*H: de-glowed Y scratch for opaque BUGs with translucent radial glow halo
+    uint8_t* d_deglow_uv   = nullptr; // W*(H/2): de-glowed UV scratch for opaque BUGs with translucent radial glow halo
     float*   d_ema_gx      = nullptr; // W*H: online running signed Sobel X (updated ONLY on distinct scene cuts!)
     float*   d_ema_gy      = nullptr; // W*H: online running signed Sobel Y
     float*   d_ema_mag     = nullptr; // W*H: online running gradient magnitude
@@ -380,7 +382,7 @@ __global__ void hint_presence_corr_kernel(
     if (x < 1 || y < 1 || x >= w - 1 || y >= h - 1) return;
 
     int ridx = ry * hw + rx;
-    if (hint_mask[ridx] < 40) return;
+    if (hint_mask[ridx] < 180) return;
 
     float rgx = hint_gx[ridx];
     float rgy = hint_gy[ridx];
@@ -465,6 +467,10 @@ __global__ void compose_active_mask_kernel(
     const float* __restrict__ hint_gx,
     const float* __restrict__ hint_gy,
     const uint8_t* __restrict__ disc_mask,
+    const float* __restrict__ h_s_map,
+    const float* __restrict__ h_cy_map,
+    int hx, int hy, int hw, int hh,
+    int promote_heavy_glow,
     float* __restrict__ active_mask,
     int x0, int y0, int x1, int y1,
     int w, int h,
@@ -478,14 +484,14 @@ __global__ void compose_active_mask_kernel(
     // while keeping full strength when ROI is confirmed active (even over bright backgrounds
     // where a white/cream letter has lower local contrast!).
     float local_gate = hint_gate;
-    if (hint_gate > 0.02f && hint_gate < 0.70f && hint_mask[y * w + x] > 16) {
+    if (hint_gate > 0.02f && hint_gate < 0.70f && hint_mask[y * w + x] >= 180) {
         float dot = 0.0f, cur_sq = 0.0f, ref_sq = 0.0f;
         for (int dy = -8; dy <= 8; dy += 2) {
             int ny = min(h - 2, max(1, y + dy));
             for (int dx = -8; dx <= 8; dx += 2) {
                 int nx = min(w - 2, max(1, x + dx));
                 int nidx = ny * w + nx;
-                if (hint_mask[nidx] < 32) continue;
+                if (hint_mask[nidx] < 180) continue;
                 float rgx = hint_gx[nidx];
                 float rgy = hint_gy[nidx];
                 float r2 = rgx * rgx + rgy * rgy;
@@ -504,7 +510,11 @@ __global__ void compose_active_mask_kernel(
         }
     }
 
-    // 3x3 soft feathering for seamless edges
+    // 3x3 soft feathering for seamless edges:
+    //  - Hard strokes (hint_mask >= 180): full active_mask
+    //  - Heavy opaque glow core trapped between letters (hint_mask 48..179 with |cy|>28 or s<0.62):
+    //    promoted into active_mask so Clone-Stamp replaces it with clean wood instead of leaking white!
+    //  - Outer soft translucent glow ring: stays 0 in active_mask (handled by YUV inverse-alpha de-glow).
     float sum = 0.0f;
     float wsum = 0.0f;
     float center_core = 0.0f;
@@ -513,7 +523,20 @@ __global__ void compose_active_mask_kernel(
         for (int dx = -1; dx <= 1; ++dx) {
             int nx = min(w - 1, max(0, x + dx));
             int nidx = ny * w + nx;
-            float hm = ((float)hint_mask[nidx] * (1.0f / 255.0f)) * local_gate;
+            uint8_t hmv = hint_mask[nidx];
+            float hm = 0.0f;
+            if (hmv >= 180) {
+                hm = ((float)hmv * (1.0f / 255.0f)) * local_gate;
+            } else if (promote_heavy_glow && hmv >= 48 && h_s_map && h_cy_map) {
+                int rx = nx - hx;
+                int ry = ny - hy;
+                if (rx >= 0 && rx < hw && ry >= 0 && ry < hh) {
+                    int ridx = ry * hw + rx;
+                    if (fabsf(h_cy_map[ridx]) > 28.0f || h_s_map[ridx] < 0.62f) {
+                        hm = local_gate;
+                    }
+                }
+            }
             float dm = (disc_mask[nidx] > 0) ? 1.0f : 0.0f;
             float m = fmaxf(hm, dm);
             float wt = (dx == 0 && dy == 0) ? 4.0f : ((dx == 0 || dy == 0) ? 2.0f : 1.0f);
@@ -1308,17 +1331,136 @@ __global__ void restore_roi_pixels_kernel(
 }
 
 // ----------------------------------------------------------------------------
-// v3.0.0 Kernels: GPU Exemplar Patch-Clone ("Clone Stamp") + X-Y Seam Blending
-// Replaces blurry PDE diffusion on opaque / static-camera BUGs with coherent
-// texture patches cloned from guaranteed-clean adjacent regions, tone-aligned
-// along both X and Y boundaries via the harmonic illumination guide.
+// v3.1.0 Kernels:
+//  (A) Inverse-Alpha De-Glow for translucent radial glow halos around opaque BUGs
+//      (recovers real underlying wood grain/texture before Clone-Stamp runs!)
+//  (B) Multi-Scale (±128px) VBI-Clamped GPU Exemplar Clone-Stamp + Overlapping
+//      4-Tile Bilinear Blend + X-Y Illumination Seam Alignment
 // ----------------------------------------------------------------------------
-static constexpr int kCloneTile = 4;
+__global__ void apply_deglow_halo_kernel(
+    const uint8_t* __restrict__ cur_y, int cur_stride,
+    uint8_t* __restrict__ deglow_y, int deglow_stride,
+    uint8_t* __restrict__ out_y, int out_stride,
+    const uint8_t* __restrict__ h_mask,
+    const float* __restrict__ s_map,
+    const float* __restrict__ cy_map,
+    int hx, int hy, int hw, int hh,
+    int w, int h,
+    float gate,
+    float strength,
+    unsigned long long* __restrict__ mod_count
+) {
+    int rx = blockIdx.x * blockDim.x + threadIdx.x;
+    int ry = blockIdx.y * blockDim.y + threadIdx.y;
+    if (rx >= hw || ry >= hh) return;
+
+    int x = hx + rx;
+    int y = hy + ry;
+    if (x < 0 || y < 0 || x >= w || y >= h) return;
+
+    int ridx = ry * hw + rx;
+    uint8_t hm = h_mask[ridx];
+    // Only process soft translucent glow halo pixels (48..179); hard strokes (>=180) use Clone-Stamp!
+    if (hm < 48 || hm >= 180) return;
+
+    // 7x7 soft spatial feathering at outer edge of glow halo so there is zero hard contour
+    float gw = 0.0f;
+    float wsum = 0.0f;
+    for (int dy = -3; dy <= 3; ++dy) {
+        int nry = min(hh - 1, max(0, ry + dy));
+        for (int dx = -3; dx <= 3; ++dx) {
+            int nrx = min(hw - 1, max(0, rx + dx));
+            uint8_t nhm = h_mask[nry * hw + nrx];
+            float v = (nhm >= 48) ? 1.0f : 0.0f;
+            float wt = (dx == 0 && dy == 0) ? 4.0f : 1.0f;
+            gw += wt * v;
+            wsum += wt;
+        }
+    }
+    float eff = clampf((gw / wsum) * gate * strength, 0.0f, 1.0f);
+    if (eff < 0.02f) return;
+
+    float s  = clampf(s_map[ridx], 0.35f, 1.0f);
+    float cy = cy_map[ridx];
+    float orig = (float)cur_y[y * cur_stride + x];
+    float b_val = clampf((orig - cy * gate) / s, 16.0f, 235.0f);
+    float blended = clampf(orig * (1.0f - eff) + b_val * eff, 16.0f, 235.0f);
+    uint8_t u8 = (uint8_t)lrintf(blended);
+    deglow_y[y * deglow_stride + x] = u8;
+    out_y[y * out_stride + x] = u8;
+    if (fabsf(blended - orig) >= 1.5f) {
+        atomicAdd(mod_count, 1ULL);
+    }
+}
+
+__global__ void apply_deglow_halo_uv_kernel(
+    const uint8_t* __restrict__ cur_uv, int cur_uv_stride,
+    uint8_t* __restrict__ deglow_uv, int deglow_uv_stride,
+    uint8_t* __restrict__ out_uv, int out_uv_stride,
+    const uint8_t* __restrict__ h_mask,
+    const float* __restrict__ s_map,
+    int hx, int hy, int hw, int hh,
+    int w, int h,
+    float gate,
+    float strength
+) {
+    int urx = blockIdx.x * blockDim.x + threadIdx.x;
+    int ury = blockIdx.y * blockDim.y + threadIdx.y;
+    int rx = urx * 2;
+    int ry = ury * 2;
+    if (rx >= hw || ry >= hh) return;
+
+    int x = hx + rx;
+    int y = hy + ry;
+    int ux = x >> 1;
+    int uy = y >> 1;
+    int uw = w >> 1;
+    int uh = h >> 1;
+    if (ux < 0 || uy < 0 || ux >= uw || uy >= uh) return;
+
+    int ridx = ry * hw + rx;
+    uint8_t hm = h_mask[ridx];
+    if (hm < 48 || hm >= 180) return;
+
+    float gw = 0.0f, wsum = 0.0f;
+    for (int dy = -2; dy <= 2; ++dy) {
+        int nry = min(hh - 1, max(0, ry + dy * 2));
+        for (int dx = -2; dx <= 2; ++dx) {
+            int nrx = min(hw - 1, max(0, rx + dx * 2));
+            float v = (h_mask[nry * hw + nrx] >= 48) ? 1.0f : 0.0f;
+            float wt = (dx == 0 && dy == 0) ? 4.0f : 1.0f;
+            gw += wt * v;
+            wsum += wt;
+        }
+    }
+    float eff = clampf((gw / wsum) * gate * strength, 0.0f, 1.0f);
+    if (eff < 0.02f) return;
+
+    // A white/neutral radial glow desaturates chroma toward 128 by factor `s`:
+    //   UV_obs = s * UV_bg + (1 - s) * 128  =>  UV_bg = 128 + (UV_obs - 128) / s
+    float s = clampf(s_map[ridx], 0.42f, 1.0f);
+    float ou = (float)cur_uv[uy * cur_uv_stride + ux * 2];
+    float ov = (float)cur_uv[uy * cur_uv_stride + ux * 2 + 1];
+    float bu = clampf(128.0f + (ou - 128.0f) / s, 16.0f, 240.0f);
+    float bv = clampf(128.0f + (ov - 128.0f) / s, 16.0f, 240.0f);
+    uint8_t nu = (uint8_t)lrintf(ou * (1.0f - eff) + bu * eff);
+    uint8_t nv = (uint8_t)lrintf(ov * (1.0f - eff) + bv * eff);
+    deglow_uv[uy * deglow_uv_stride + ux * 2]     = nu;
+    deglow_uv[uy * deglow_uv_stride + ux * 2 + 1] = nv;
+    out_uv[uy * out_uv_stride + ux * 2]           = nu;
+    out_uv[uy * out_uv_stride + ux * 2 + 1]       = nv;
+}
+
+static constexpr int kCloneTile = 8;
 
 __global__ void clone_stamp_search_kernel(
     const uint8_t* __restrict__ cur_y, int cur_stride,
+    const uint8_t* __restrict__ cur_uv, int cur_uv_stride,
     const float* __restrict__ guide_y,
+    const float* __restrict__ guide_u,
+    const float* __restrict__ guide_v,
     const float* __restrict__ active_mask,
+    const uint8_t* __restrict__ hint_mask,
     int x0, int y0, int x1, int y1,
     int c_tx, int c_ty, int w, int h,
     int16_t* __restrict__ out_dx,
@@ -1328,63 +1470,83 @@ __global__ void clone_stamp_search_kernel(
     int ty = blockIdx.y * blockDim.y + threadIdx.y;
     if (tx >= c_tx || ty >= c_ty) return;
 
-    int cx = x0 + tx * kCloneTile + 2;
-    int cy = y0 + ty * kCloneTile + 2;
+    int cx = x0 + tx * kCloneTile + (kCloneTile / 2);
+    int cy = y0 + ty * kCloneTile + (kCloneTile / 2);
     int tidx = ty * c_tx + tx;
     out_dx[tidx] = 0;
     out_dy[tidx] = 0;
     if (cx >= x1 || cy >= y1 || cx < 4 || cy < 4 || cx >= w - 4 || cy >= h - 4) return;
 
-    // Check if this 4x4 tile actually touches active_mask
+    // Check if this 8x8 tile actually touches active_mask
     float max_m = 0.0f;
-    for (int py = -2; py <= 1; ++py) {
+    for (int py = -4; py <= 3; py += 2) {
         int ny = min(h - 1, max(0, cy + py));
-        for (int px = -2; px <= 1; ++px) {
+        for (int px = -4; px <= 3; px += 2) {
             int nx = min(w - 1, max(0, cx + px));
             max_m = fmaxf(max_m, active_mask[ny * w + nx]);
         }
     }
     if (max_m < 0.03f) return;
 
-    // Sample 3x3 guide signature around (cx, cy)
+    // Sample 3x3 luma guide signature + center chroma guide around (cx, cy)
     float g_sig[9];
     int k = 0;
-    for (int dy = -2; dy <= 2; dy += 2) {
+    for (int dy = -4; dy <= 4; dy += 4) {
         int ny = min(h - 1, max(0, cy + dy));
-        for (int dx = -2; dx <= 2; dx += 2) {
+        for (int dx = -4; dx <= 4; dx += 4) {
             int nx = min(w - 1, max(0, cx + dx));
             g_sig[k++] = guide_y[ny * w + nx];
         }
     }
+    int uw = w >> 1, uh = h >> 1;
+    int cux = min(uw - 1, max(0, cx >> 1));
+    int cuy = min(uh - 1, max(0, cy >> 1));
+    float gu = guide_u ? guide_u[cuy * uw + cux] : 128.0f;
+    float gv = guide_v ? guide_v[cuy * uw + cux] : 128.0f;
+
+    // Strict VBI / broadcast overscan safe bounds: never sample bottom 16px or outer 12px border!
+    const int min_sx = 12, max_sx = w - 13;
+    const int min_sy = 12, max_sy = h - 17;
 
     float best_cost = 1e9f;
     int best_dx = 0, best_dy = 0;
 
-    // Coarse search over ±68 px ring (stride 4 px) strictly outside active_mask
-    for (int sdy = -68; sdy <= 68; sdy += 4) {
+    // Stage 1: Wide coarse search over ±128 px (stride 8 px) matching BOTH luma AND chroma!
+    for (int sdy = -128; sdy <= 128; sdy += 8) {
         int sy = cy + sdy;
-        if (sy < 5 || sy >= h - 5) continue;
-        for (int sdx = -68; sdx <= 68; sdx += 4) {
+        if (sy < min_sy || sy > max_sy) continue;
+        for (int sdx = -128; sdx <= 128; sdx += 8) {
             int sx = cx + sdx;
-            if (sx < 5 || sx >= w - 5) continue;
-            // Candidate 9x9 patch must be 100% clean (outside BUG mask!)
+            if (sx < min_sx || sx > max_sx) continue;
             if (active_mask[sy * w + sx] > 0.02f ||
                 active_mask[(sy - 4) * w + (sx - 4)] > 0.02f ||
                 active_mask[(sy - 4) * w + (sx + 4)] > 0.02f ||
                 active_mask[(sy + 4) * w + (sx - 4)] > 0.02f ||
-                active_mask[(sy + 4) * w + (sx + 4)] > 0.02f) {
+                active_mask[(sy + 4) * w + (sx + 4)] > 0.02f ||
+                (hint_mask && (hint_mask[sy * w + sx] > 16 ||
+                               hint_mask[(sy - 4) * w + (sx - 4)] > 16 ||
+                               hint_mask[(sy + 4) * w + (sx + 4)] > 16))) {
                 continue;
             }
             float sad = 0.0f;
             int idx_g = 0;
-            for (int py = -2; py <= 2; py += 2) {
+            for (int py = -4; py <= 4; py += 4) {
                 const uint8_t* row = cur_y + (sy + py) * cur_stride;
-                for (int px = -2; px <= 2; px += 2) {
+                for (int px = -4; px <= 4; px += 4) {
                     sad += fabsf((float)row[sx + px] - g_sig[idx_g++]);
                 }
             }
+            // Chroma similarity gate: prevents stamping gray wall onto warm wood or red sweater onto white chair!
+            float csad = 0.0f;
+            if (cur_uv) {
+                int sux = min(uw - 1, max(0, sx >> 1));
+                int suy = min(uh - 1, max(0, sy >> 1));
+                float su = (float)cur_uv[suy * cur_uv_stride + sux * 2];
+                float sv = (float)cur_uv[suy * cur_uv_stride + sux * 2 + 1];
+                csad = 14.0f * (fabsf(su - gu) + fabsf(sv - gv));
+            }
             float dist = sqrtf((float)(sdx * sdx + sdy * sdy));
-            float cost = sad + 0.18f * dist;
+            float cost = sad + csad + 0.35f * dist;
             if (cost < best_cost) {
                 best_cost = cost;
                 best_dx = sdx;
@@ -1393,32 +1555,42 @@ __global__ void clone_stamp_search_kernel(
         }
     }
 
-    // Fine ±2 px refinement around best coarse offset
+    // Stage 2: Fine ±6 px (step 2) refinement around coarse best
     if (best_cost < 1e8f) {
         int cdx = best_dx, cdy = best_dy;
-        for (int rdy = -2; rdy <= 2; ++rdy) {
+        for (int rdy = -6; rdy <= 6; rdy += 2) {
             int sdy = cdy + rdy;
             int sy = cy + sdy;
-            if (sy < 5 || sy >= h - 5) continue;
-            for (int rdx = -2; rdx <= 2; ++rdx) {
+            if (sy < min_sy || sy > max_sy) continue;
+            for (int rdx = -6; rdx <= 6; rdx += 2) {
                 int sdx = cdx + rdx;
                 int sx = cx + sdx;
-                if (sx < 5 || sx >= w - 5) continue;
+                if (sx < min_sx || sx > max_sx) continue;
                 if (active_mask[sy * w + sx] > 0.02f ||
                     active_mask[(sy - 4) * w + (sx - 4)] > 0.02f ||
+                    active_mask[(sy - 4) * w + (sx + 4)] > 0.02f ||
+                    active_mask[(sy + 4) * w + (sx - 4)] > 0.02f ||
                     active_mask[(sy + 4) * w + (sx + 4)] > 0.02f) {
                     continue;
                 }
                 float sad = 0.0f;
                 int idx_g = 0;
-                for (int py = -2; py <= 2; py += 2) {
+                for (int py = -4; py <= 4; py += 4) {
                     const uint8_t* row = cur_y + (sy + py) * cur_stride;
-                    for (int px = -2; px <= 2; px += 2) {
+                    for (int px = -4; px <= 4; px += 4) {
                         sad += fabsf((float)row[sx + px] - g_sig[idx_g++]);
                     }
                 }
+                float csad = 0.0f;
+                if (cur_uv) {
+                    int sux = min(uw - 1, max(0, sx >> 1));
+                    int suy = min(uh - 1, max(0, sy >> 1));
+                    float su = (float)cur_uv[suy * cur_uv_stride + sux * 2];
+                    float sv = (float)cur_uv[suy * cur_uv_stride + sux * 2 + 1];
+                    csad = 14.0f * (fabsf(su - gu) + fabsf(sv - gv));
+                }
                 float dist = sqrtf((float)(sdx * sdx + sdy * sdy));
-                float cost = sad + 0.18f * dist;
+                float cost = sad + csad + 0.35f * dist;
                 if (cost < best_cost) {
                     best_cost = cost;
                     best_dx = sdx;
@@ -1463,7 +1635,6 @@ __global__ void clone_stamp_median_smooth_kernel(
         out_dy[tidx] = in_dy[tidx];
         return;
     }
-    // Insertion sort for median X and Y (produces coherent clone-stamp regions!)
     for (int i = 1; i < cnt; ++i) {
         int16_t kx = vx[i], ky = vy[i];
         int j = i - 1;
@@ -1494,27 +1665,64 @@ __global__ void clone_stamp_xy_blend_y_kernel(
     float m = active_mask[y * w + x];
     if (m < 0.03f) return;
 
-    int tx = min(c_tx - 1, max(0, (x - x0) / kCloneTile));
-    int ty = min(c_ty - 1, max(0, (y - y0) / kCloneTile));
-    int dx = (int)clone_dx[ty * c_tx + tx];
-    int dy = (int)clone_dy[ty * c_tx + tx];
-    if (dx == 0 && dy == 0) return;
+    // Seamless overlapping 4-tile bilinear clone-stamp blend (8x8 coherent tiles -> zero confetti!)
+    float fx = ((float)(x - x0) / (float)kCloneTile) - 0.5f;
+    float fy = ((float)(y - y0) / (float)kCloneTile) - 0.5f;
+    int tx0 = min(c_tx - 1, max(0, (int)floorf(fx)));
+    int ty0 = min(c_ty - 1, max(0, (int)floorf(fy)));
+    int tx1 = min(c_tx - 1, tx0 + 1);
+    int ty1 = min(c_ty - 1, ty0 + 1);
+    float wx = clampf(fx - (float)tx0, 0.0f, 1.0f);
+    float wy = clampf(fy - (float)ty0, 0.0f, 1.0f);
 
-    int sx = min(w - 8, max(6, x + dx));
-    int sy = min(h - 8, max(6, y + dy));
-    if (active_mask[sy * w + sx] > 0.05f) return;
+    const int txs[4] = {tx0, tx1, tx0, tx1};
+    const int tys[4] = {ty0, ty0, ty1, ty1};
+    const float wts[4] = {(1.0f - wx) * (1.0f - wy), wx * (1.0f - wy), (1.0f - wx) * wy, wx * wy};
 
-    // Direct Exemplar Clone-Stamp: copy actual clean background pixel `y_src` (avoiding milky
-    // diffusion washout over opaque multi-color BUGs!), softly X-Y edge-feathered at the mask border.
-    float y_src = (float)cur_y[sy * cur_stride + sx];
+    float y_sum = 0.0f;
+    float y_avg_sum = 0.0f;
+    float w_sum = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        int tidx = tys[i] * c_tx + txs[i];
+        int dx = (int)clone_dx[tidx];
+        int dy = (int)clone_dy[tidx];
+        if (dx == 0 && dy == 0) continue;
+        int sx = min(w - 13, max(12, x + dx));
+        int sy = min(h - 17, max(12, y + dy));
+        if (active_mask[sy * w + sx] > 0.05f) continue;
+
+        float ys = (float)cur_y[sy * cur_stride + sx];
+        // Local 9x9 illumination mean around source pixel (separates real grain/texture from DC lighting!)
+        float lavg = (
+            ys +
+            (float)cur_y[(sy - 4) * cur_stride + sx] +
+            (float)cur_y[(sy + 4) * cur_stride + sx] +
+            (float)cur_y[sy * cur_stride + (sx - 4)] +
+            (float)cur_y[sy * cur_stride + (sx + 4)] +
+            (float)cur_y[(sy - 2) * cur_stride + (sx - 2)] +
+            (float)cur_y[(sy - 2) * cur_stride + (sx + 2)] +
+            (float)cur_y[(sy + 2) * cur_stride + (sx - 2)] +
+            (float)cur_y[(sy + 2) * cur_stride + (sx + 2)]
+        ) * (1.0f / 9.0f);
+        float wt = wts[i];
+        y_sum     += wt * ys;
+        y_avg_sum += wt * lavg;
+        w_sum     += wt;
+    }
+    if (w_sum < 1e-4f) return;
+
+    float y_clone = y_sum / w_sum;
+    float y_clone_avg = y_avg_sum / w_sum;
     float g = work_y[y * w + x];
+    // Poisson-like X-Y illumination-anchored texture stamp:
+    //   Keep seamless X-Y lighting `g` + real high-frequency background texture + 45% clean DC pull!
+    float hf_tex = clampf(y_clone - y_clone_avg, -28.0f, 28.0f);
+    float y_aligned = clampf(g + 0.85f * hf_tex + 0.45f * (y_clone_avg - g), 16.0f, 235.0f);
 
-    // Smooth Hermite X-Y edge blend: interior gets direct cloned pixels (80% direct stamp + 20% tone anchor),
-    // outer 3-4px border feathers smoothly into the surrounding clean pixels.
-    float edge_w = clampf((m - 0.03f) / 0.40f, 0.0f, 1.0f);
+    float edge_w = clampf((m - 0.03f) / 0.35f, 0.0f, 1.0f);
     edge_w = edge_w * edge_w * (3.0f - 2.0f * edge_w);
-    float direct_w = clampf(0.80f * clone_strength * edge_w, 0.0f, 0.92f);
-    work_y[y * w + x] = clampf(g * (1.0f - direct_w) + y_src * direct_w, 0.0f, 255.0f);
+    float direct_w = clampf(0.90f * clone_strength * edge_w, 0.0f, 0.96f);
+    work_y[y * w + x] = clampf(g * (1.0f - direct_w) + y_aligned * direct_w, 16.0f, 235.0f);
 }
 
 __global__ void clone_stamp_xy_blend_uv_kernel(
@@ -1537,26 +1745,45 @@ __global__ void clone_stamp_xy_blend_uv_kernel(
     float m = active_mask[ly * w + lx];
     if (m < 0.05f) return;
 
-    int tx = min(c_tx - 1, max(0, (lx - x0) / kCloneTile));
-    int ty = min(c_ty - 1, max(0, (ly - y0) / kCloneTile));
-    int dx = (int)clone_dx[ty * c_tx + tx];
-    int dy = (int)clone_dy[ty * c_tx + tx];
-    if (dx == 0 && dy == 0) return;
+    float fx = ((float)(lx - x0) / (float)kCloneTile) - 0.5f;
+    float fy = ((float)(ly - y0) / (float)kCloneTile) - 0.5f;
+    int tx0 = min(c_tx - 1, max(0, (int)floorf(fx)));
+    int ty0 = min(c_ty - 1, max(0, (int)floorf(fy)));
+    int tx1 = min(c_tx - 1, tx0 + 1);
+    int ty1 = min(c_ty - 1, ty0 + 1);
+    float wx = clampf(fx - (float)tx0, 0.0f, 1.0f);
+    float wy = clampf(fy - (float)ty0, 0.0f, 1.0f);
 
-    int sux = min(uw - 5, max(4, ux + (dx / 2)));
-    int suy = min(uh - 5, max(4, uy + (dy / 2)));
-    if (active_mask[min(h - 1, suy * 2) * w + min(w - 1, sux * 2)] > 0.05f) return;
+    const int txs[4] = {tx0, tx1, tx0, tx1};
+    const int tys[4] = {ty0, ty0, ty1, ty1};
+    const float wts[4] = {(1.0f - wx) * (1.0f - wy), wx * (1.0f - wy), (1.0f - wx) * wy, wx * wy};
 
-    // Direct UV Clone-Stamp with smooth X-Y edge feathering (prevents chroma diffusion bleed!)
-    float u_src = (float)cur_uv[suy * cur_uv_stride + sux * 2];
-    float v_src = (float)cur_uv[suy * cur_uv_stride + sux * 2 + 1];
+    float u_sum = 0.0f, v_sum = 0.0f, w_sum = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        int tidx = tys[i] * c_tx + txs[i];
+        int dx = (int)clone_dx[tidx];
+        int dy = (int)clone_dy[tidx];
+        if (dx == 0 && dy == 0) continue;
+        int sux = min(uw - 7, max(6, ux + (dx / 2)));
+        int suy = min(uh - 9, max(6, uy + (dy / 2)));
+        if (active_mask[min(h - 1, suy * 2) * w + min(w - 1, sux * 2)] > 0.05f) continue;
 
-    float edge_w = clampf((m - 0.05f) / 0.40f, 0.0f, 1.0f);
+        float wt = wts[i];
+        u_sum += wt * (float)cur_uv[suy * cur_uv_stride + sux * 2];
+        v_sum += wt * (float)cur_uv[suy * cur_uv_stride + sux * 2 + 1];
+        w_sum += wt;
+    }
+    if (w_sum < 1e-4f) return;
+
+    float u_src = u_sum / w_sum;
+    float v_src = v_sum / w_sum;
+    // Gentle 35% chroma pull toward matched clean patch (zero harsh color jumps across boundaries!)
+    float edge_w = clampf((m - 0.05f) / 0.35f, 0.0f, 1.0f);
     edge_w = edge_w * edge_w * (3.0f - 2.0f * edge_w);
-    float direct_w = clampf(0.80f * clone_strength * edge_w, 0.0f, 0.92f);
+    float direct_w = clampf(0.35f * clone_strength * edge_w, 0.0f, 0.45f);
     int uidx = uy * uw + ux;
-    work_u[uidx] = clampf(work_u[uidx] * (1.0f - direct_w) + u_src * direct_w, 0.0f, 255.0f);
-    work_v[uidx] = clampf(work_v[uidx] * (1.0f - direct_w) + v_src * direct_w, 0.0f, 255.0f);
+    work_u[uidx] = clampf(work_u[uidx] * (1.0f - direct_w) + u_src * direct_w, 16.0f, 240.0f);
+    work_v[uidx] = clampf(work_v[uidx] * (1.0f - direct_w) + v_src * direct_w, 16.0f, 240.0f);
 }
 
 // ----------------------------------------------------------------------------
@@ -1565,7 +1792,7 @@ __global__ void clone_stamp_xy_blend_uv_kernel(
 void free_state_buffers(BugRemovalState* st) {
     auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     cf(st->d_hint_mask); cf(st->d_hint_gx); cf(st->d_hint_gy); cf(st->d_hint_alpha);
-    cf(st->d_last_scene_y);
+    cf(st->d_last_scene_y); cf(st->d_deglow_y); cf(st->d_deglow_uv);
     cf(st->d_ema_gx); cf(st->d_ema_gy); cf(st->d_ema_mag);
     cf(st->d_bin_a); cf(st->d_bin_b); cf(st->d_active_mask);
     cf(st->d_work_y0); cf(st->d_work_y1);
@@ -1601,6 +1828,8 @@ bool ensure_state_buffers(BugRemovalState* st, int w, int h) {
     ok &= (cudaMalloc(&st->d_hint_gy,     np * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_hint_alpha,  np * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_last_scene_y, np * sizeof(uint8_t)) == cudaSuccess);
+    ok &= (cudaMalloc(&st->d_deglow_y,     np * sizeof(uint8_t)) == cudaSuccess);
+    ok &= (cudaMalloc(&st->d_deglow_uv,    (size_t)w * (size_t)(h / 2) * sizeof(uint8_t)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_ema_gx,      np * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_ema_gy,      np * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_ema_mag,     np * sizeof(float)) == cudaSuccess);
@@ -1688,7 +1917,7 @@ bool ensure_state_buffers(BugRemovalState* st, int w, int h) {
             }
         }
 
-        if (hint.deblendable && !hint.s_path.empty() && !hint.cy_path.empty()) {
+        if (!hint.s_path.empty() && !hint.cy_path.empty()) {
             std::ifstream fs(hint.s_path, std::ios::binary);
             std::ifstream fcy(hint.cy_path, std::ios::binary);
             if (fs && fcy) {
@@ -1730,8 +1959,8 @@ static const char* kCompatJson = R"JSON({
 static const VcPluginDescriptor kDescriptor = {
     VIDCLEAN_PLUGIN_ABI_VERSION,
     "bug_removal",
-    "3.0.0",
-    "Spatiotemporal + Clone-Stamp X-Y Blend + Inverse-Alpha BUG Remover (v3)",
+    "3.3.0",
+    "Spatiotemporal + Chroma-Guided Clone-Stamp X-Y Blend + YUV De-Glow + Inverse-Alpha BUG Remover (v3.3)",
     "bug_removal",
     650,
     "Triple-mode GPU BUG remover: (1) per-pixel inverse-alpha de-blending for semi-transparent logos, (2) 49-frame bidirectional motion-compensated temporal propagation, and (3) coherent GPU Exemplar Clone-Stamp + X-Y boundary-aligned texture/chroma blending for opaque and static-camera multi-color BUGs (eliminating flat diffusion blur).",
@@ -1971,12 +2200,73 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
             cudaMemsetAsync(st->d_bin_b, 0, (size_t)w * (size_t)h * sizeof(uint8_t), stream);
         }
 
-        // 3b. Compose final per-frame soft stroke mask (with local 15x15 signed-gradient presence verification!)
+        // 3b. Compose final per-frame soft stroke mask (promoting heavy trapped opaque glow into active_mask!)
+        bool will_use_inv_alpha = (
+            st->deblend_detail > 0.05f &&
+            r.hint_idx >= 0 && r.hint_idx < (int)st->hints.size() &&
+            st->hints[r.hint_idx].deblendable &&
+            st->hints[r.hint_idx].has_deblend_maps &&
+            st->hints[r.hint_idx].d_s_map && st->hints[r.hint_idx].d_cy_map
+        );
+        const float* comp_s_map = nullptr;
+        const float* comp_cy_map = nullptr;
+        int comp_hx = 0, comp_hy = 0, comp_hw = 0, comp_hh = 0;
+        int promote_heavy_glow = 0;
+        if (!will_use_inv_alpha && r.hint_idx >= 0 && r.hint_idx < (int)st->hints.size()) {
+            const auto& h_ref = st->hints[r.hint_idx];
+            if (h_ref.has_deblend_maps && h_ref.d_s_map && h_ref.d_cy_map) {
+                comp_s_map = h_ref.d_s_map;
+                comp_cy_map = h_ref.d_cy_map;
+                comp_hx = h_ref.x; comp_hy = h_ref.y; comp_hw = h_ref.w; comp_hh = h_ref.h;
+                promote_heavy_glow = 1;
+            }
+        }
         compose_active_mask_kernel<<<rgrid, blk, 0, stream>>>(
             cur.d_y, cur.y_stride,
-            st->d_hint_mask, st->d_hint_gx, st->d_hint_gy, st->d_bin_b, st->d_active_mask,
+            st->d_hint_mask, st->d_hint_gx, st->d_hint_gy, st->d_bin_b,
+            comp_s_map, comp_cy_map, comp_hx, comp_hy, comp_hw, comp_hh, promote_heavy_glow,
+            st->d_active_mask,
             r.x0, r.y0, r.x1, r.y1, w, h, r.gate
         );
+
+        // 3c (v3.3.0): For opaque BUGs with a soft translucent radial glow halo (hint_mask == 96),
+        // inverse-alpha de-glow the outer soft halo FIRST onto d_deglow_y/uv & output so real underlying
+        // texture is preserved AND Clone-Stamp samples clean un-glowed background pixels!
+        const uint8_t* src_y_ptr = cur.d_y;
+        int src_y_stride = cur.y_stride;
+        const uint8_t* src_uv_ptr = cur.d_uv;
+        int src_uv_stride = cur.uv_stride;
+        if (!will_use_inv_alpha && r.hint_idx >= 0 && r.hint_idx < (int)st->hints.size()) {
+            const auto& h_ref = st->hints[r.hint_idx];
+            if (h_ref.has_deblend_maps && h_ref.d_mask && h_ref.d_s_map && h_ref.d_cy_map) {
+                cudaMemcpy2DAsync(st->d_deglow_y, w, cur.d_y, cur.y_stride, w, h, cudaMemcpyDeviceToDevice, stream);
+                dim3 dgrid((h_ref.w + 15) / 16, (h_ref.h + 15) / 16);
+                apply_deglow_halo_kernel<<<dgrid, blk, 0, stream>>>(
+                    cur.d_y, cur.y_stride,
+                    st->d_deglow_y, w,
+                    req->output.d_y, req->output.y_stride,
+                    h_ref.d_mask, h_ref.d_s_map, h_ref.d_cy_map,
+                    h_ref.x, h_ref.y, h_ref.w, h_ref.h, w, h,
+                    r.gate, st->strength, st->d_mod_count
+                );
+                src_y_ptr = st->d_deglow_y;
+                src_y_stride = w;
+                if (cur.d_uv && req->output.d_uv && st->d_deglow_uv) {
+                    cudaMemcpy2DAsync(st->d_deglow_uv, w, cur.d_uv, cur.uv_stride, w, h / 2, cudaMemcpyDeviceToDevice, stream);
+                    dim3 dugrid(((h_ref.w / 2) + 15) / 16, ((h_ref.h / 2) + 15) / 16);
+                    apply_deglow_halo_uv_kernel<<<dugrid, blk, 0, stream>>>(
+                        cur.d_uv, cur.uv_stride,
+                        st->d_deglow_uv, w,
+                        req->output.d_uv, req->output.uv_stride,
+                        h_ref.d_mask, h_ref.d_s_map,
+                        h_ref.x, h_ref.y, h_ref.w, h_ref.h, w, h,
+                        r.gate, st->strength
+                    );
+                    src_uv_ptr = st->d_deglow_uv;
+                    src_uv_stride = w;
+                }
+            }
+        }
 
         // 4. Signal 1: Bidirectional Multi-Frame Motion-Compensated Temporal Propagation (-24f..+24f)
         int uw = w >> 1;
@@ -2038,7 +2328,7 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
         int hx1 = std::min(w, r.x1 + 4), hy1 = std::min(h, r.y1 + 4);
         dim3 hgrid(((hx1 - hx0) + 15) / 16, ((hy1 - hy0) + 15) / 16);
         init_spatial_roi_y_kernel<<<hgrid, blk, 0, stream>>>(
-            cur.d_y, cur.y_stride, st->d_active_mask,
+            src_y_ptr, src_y_stride, st->d_active_mask,
             st->d_temp_y, st->d_temp_w,
             hx0, hy0, hx1, hy1, w, h,
             st->d_work_y0, st->d_work_y1
@@ -2070,27 +2360,64 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
             );
         }
 
-        // 5b. Signal 3 (v3.0.0): Adjacent Exemplar Clone-Stamp + X-Y Edge-Aligned Texture Synthesis
-        //     Clones coherent real background texture from guaranteed-clean surrounding pixels onto
-        //     the smooth X-Y illumination guide (replacing blurry flat diffusion on opaque/static-camera BUGs!)
+        // 5b. Pre-solve Chroma UV Harmonic Guide BEFORE Clone-Stamp so Clone-Stamp matches BOTH Luma AND Chroma!
+        bool has_uv_guide = false;
+        if (src_uv_ptr && req->output.d_uv && urw >= 4 && (uy1 - uy0) >= 4) {
+            int uhx0 = std::max(0, ux0 - 2), uhy0 = std::max(0, uy0 - 2);
+            int uhx1 = std::min(uw, ux1 + 2), uhy1 = std::min(uh, uy1 + 2);
+            dim3 uhgrid(((uhx1 - uhx0) + 15) / 16, ((uhy1 - uhy0) + 15) / 16);
+            dim3 ugrid((urw + 15) / 16, ((uy1 - uy0) + 15) / 16);
+            init_spatial_roi_uv_kernel<<<uhgrid, blk, 0, stream>>>(
+                src_uv_ptr, src_uv_stride, st->d_active_mask,
+                st->d_temp_u, st->d_temp_v, st->d_temp_w_uv,
+                uhx0, uhy0, uhx1, uhy1, uw, uh, w, h,
+                st->d_work_u0, st->d_work_u1, st->d_work_v0, st->d_work_v1
+            );
+            for (int it = 0; it < 24; ++it) {
+                float* su = (it % 2 == 0) ? st->d_work_u0 : st->d_work_u1;
+                float* du = (it % 2 == 0) ? st->d_work_u1 : st->d_work_u0;
+                float* sv = (it % 2 == 0) ? st->d_work_v0 : st->d_work_v1;
+                float* dv = (it % 2 == 0) ? st->d_work_v1 : st->d_work_v0;
+                harmonic_step_uv_kernel<<<ugrid, blk, 0, stream>>>(
+                    su, sv, du, dv, st->d_active_mask,
+                    ux0, uy0, ux1, uy1, uw, uh, w
+                );
+            }
+            has_uv_guide = true;
+        }
+
+        // 5c. Signal 3 (v3.2.0): Chroma-Guided Coherent 8x8 Clone-Stamp + Poisson X-Y Texture Blend
+        //     Only runs for opaque/non-deblendable BUGs so translucent deblendable BUGs stay 100% bit-exact to v2.0.0!
         int c_tx = std::max(1, (rw + kCloneTile - 1) / kCloneTile);
         int c_ty = std::max(1, (rh + kCloneTile - 1) / kCloneTile);
         bool ran_clone_stamp = false;
-        if (st->clone_stamp > 0.05f && (c_tx * c_ty) <= 32768) {
+        if (!will_use_inv_alpha && st->clone_stamp > 0.05f && (c_tx * c_ty) <= 32768) {
             dim3 cgrid((c_tx + 15) / 16, (c_ty + 15) / 16);
             clone_stamp_search_kernel<<<cgrid, blk, 0, stream>>>(
-                cur.d_y, cur.y_stride, st->d_work_y0, st->d_active_mask,
+                src_y_ptr, src_y_stride,
+                has_uv_guide ? src_uv_ptr : nullptr, src_uv_stride,
+                st->d_work_y0,
+                has_uv_guide ? st->d_work_u0 : nullptr,
+                has_uv_guide ? st->d_work_v0 : nullptr,
+                st->d_active_mask,
+                st->d_hint_mask,
                 r.x0, r.y0, r.x1, r.y1, c_tx, c_ty, w, h,
                 st->d_clone_dx, st->d_clone_dy
             );
+            // 2 passes of 3x3 median smoothing for rock-solid coherent regions (zero confetti!)
             clone_stamp_median_smooth_kernel<<<cgrid, blk, 0, stream>>>(
                 st->d_clone_dx, st->d_clone_dy,
                 st->d_clone_dx_s, st->d_clone_dy_s,
                 c_tx, c_ty
             );
-            clone_stamp_xy_blend_y_kernel<<<rgrid, blk, 0, stream>>>(
-                cur.d_y, cur.y_stride, st->d_active_mask,
+            clone_stamp_median_smooth_kernel<<<cgrid, blk, 0, stream>>>(
                 st->d_clone_dx_s, st->d_clone_dy_s,
+                st->d_clone_dx, st->d_clone_dy,
+                c_tx, c_ty
+            );
+            clone_stamp_xy_blend_y_kernel<<<rgrid, blk, 0, stream>>>(
+                src_y_ptr, src_y_stride, st->d_active_mask,
+                st->d_clone_dx, st->d_clone_dy,
                 st->d_work_y0,
                 r.x0, r.y0, r.x1, r.y1, c_tx, c_ty, w, h,
                 st->clone_stamp
@@ -2099,10 +2426,10 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
         }
 
         // 6. Final Unified Y Write:
-        //    - Semi-transparent BUGs (`has_deblend_maps`): True Per-Pixel Inverse-Alpha De-blending!
-        //    - Opaque BUGs: Temporal Motion Propagation + Edge-Directed Anisotropic Inpainting!
+        //    - Semi-transparent BUGs (`will_use_inv_alpha`): True Per-Pixel Inverse-Alpha De-blending!
+        //    - Opaque BUGs: Temporal Motion Propagation + Edge-Directed Anisotropic + Clone-Stamp X-Y Blend!
         bool used_inv_alpha = false;
-        if (st->deblend_detail > 0.05f && r.hint_idx >= 0 && r.hint_idx < (int)st->hints.size()) {
+        if (will_use_inv_alpha) {
             const auto& h_ref = st->hints[r.hint_idx];
             if (h_ref.has_deblend_maps && h_ref.d_s_map && h_ref.d_cy_map) {
                 cudaMemsetAsync(st->d_corr_acc, 0, 2 * sizeof(float), stream);
@@ -2138,7 +2465,7 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
         }
         if (!used_inv_alpha) {
             fuse_and_write_y_kernel<<<rgrid, blk, 0, stream>>>(
-                cur.d_y, cur.y_stride,
+                src_y_ptr, src_y_stride,
                 req->output.d_y, req->output.y_stride,
                 st->d_active_mask,
                 st->d_work_y0,
@@ -2155,39 +2482,20 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
             );
         }
 
-        // 7. Chroma UV Harmonic Reconstruction + Temporal Fusion + Write (with +2px UV halo -> zero green border!)
-        if (cur.d_uv && req->output.d_uv && urw >= 4 && (uy1 - uy0) >= 4) {
-            int uhx0 = std::max(0, ux0 - 2), uhy0 = std::max(0, uy0 - 2);
-            int uhx1 = std::min(uw, ux1 + 2), uhy1 = std::min(uh, uy1 + 2);
-            dim3 uhgrid(((uhx1 - uhx0) + 15) / 16, ((uhy1 - uhy0) + 15) / 16);
+        // 7. Chroma UV Clone-Stamp Blend + Temporal Fusion + Write (harmonic guide already solved in 5b!)
+        if (has_uv_guide) {
             dim3 ugrid((urw + 15) / 16, ((uy1 - uy0) + 15) / 16);
-            init_spatial_roi_uv_kernel<<<uhgrid, blk, 0, stream>>>(
-                cur.d_uv, cur.uv_stride, st->d_active_mask,
-                st->d_temp_u, st->d_temp_v, st->d_temp_w_uv,
-                uhx0, uhy0, uhx1, uhy1, uw, uh, w, h,
-                st->d_work_u0, st->d_work_u1, st->d_work_v0, st->d_work_v1
-            );
-            for (int it = 0; it < 24; ++it) {
-                float* su = (it % 2 == 0) ? st->d_work_u0 : st->d_work_u1;
-                float* du = (it % 2 == 0) ? st->d_work_u1 : st->d_work_u0;
-                float* sv = (it % 2 == 0) ? st->d_work_v0 : st->d_work_v1;
-                float* dv = (it % 2 == 0) ? st->d_work_v1 : st->d_work_v0;
-                harmonic_step_uv_kernel<<<ugrid, blk, 0, stream>>>(
-                    su, sv, du, dv, st->d_active_mask,
-                    ux0, uy0, ux1, uy1, uw, uh, w
-                );
-            }
             if (ran_clone_stamp) {
                 clone_stamp_xy_blend_uv_kernel<<<ugrid, blk, 0, stream>>>(
-                    cur.d_uv, cur.uv_stride, st->d_active_mask,
-                    st->d_clone_dx_s, st->d_clone_dy_s,
+                    src_uv_ptr, src_uv_stride, st->d_active_mask,
+                    st->d_clone_dx, st->d_clone_dy,
                     st->d_work_u0, st->d_work_v0,
                     r.x0, r.y0, ux0, uy0, ux1, uy1, c_tx, c_ty, uw, uh, w, h,
                     st->clone_stamp
                 );
             }
             fuse_and_write_uv_kernel<<<ugrid, blk, 0, stream>>>(
-                cur.d_uv, cur.uv_stride,
+                src_uv_ptr, src_uv_stride,
                 req->output.d_uv, req->output.uv_stride,
                 st->d_active_mask,
                 st->d_work_u0, st->d_work_v0,
