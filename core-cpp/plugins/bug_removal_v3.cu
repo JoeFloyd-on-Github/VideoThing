@@ -1461,6 +1461,7 @@ __global__ void clone_stamp_search_kernel(
     const float* __restrict__ guide_v,
     const float* __restrict__ active_mask,
     const uint8_t* __restrict__ hint_mask,
+    const float* __restrict__ temp_w,
     int x0, int y0, int x1, int y1,
     int c_tx, int c_ty, int w, int h,
     int16_t* __restrict__ out_dx,
@@ -1477,16 +1478,34 @@ __global__ void clone_stamp_search_kernel(
     out_dy[tidx] = 0;
     if (cx >= x1 || cy >= y1 || cx < 4 || cy < 4 || cx >= w - 4 || cy >= h - 4) return;
 
-    // Check if this 8x8 tile actually touches active_mask
+    // Strategy Mixer Gate (v3.4.0):
+    //  1) Skip tiles that don't touch active_mask
+    //  2) Skip tiles already recovered by 49-frame temporal motion propagation (temp_w >= 0.55)
+    //  3) Skip thin isolated strokes (< 4 of 8 surrounding ±5px probes masked) where V2 anisotropic diffusion is already seamless!
     float max_m = 0.0f;
+    float tw_sum = 0.0f;
+    int tw_cnt = 0;
     for (int py = -4; py <= 3; py += 2) {
         int ny = min(h - 1, max(0, cy + py));
         for (int px = -4; px <= 3; px += 2) {
             int nx = min(w - 1, max(0, cx + px));
-            max_m = fmaxf(max_m, active_mask[ny * w + nx]);
+            int nidx = ny * w + nx;
+            max_m = fmaxf(max_m, active_mask[nidx]);
+            if (temp_w) { tw_sum += temp_w[nidx]; tw_cnt++; }
         }
     }
     if (max_m < 0.03f) return;
+    if (tw_cnt > 0 && (tw_sum / (float)tw_cnt) >= 0.55f) return;
+
+    int thick_hits = 0;
+    const int pdx[8] = {-5, 5, 0, 0, -5, 5, -5, 5};
+    const int pdy[8] = {0, 0, -5, 5, -5, -5, 5, 5};
+    for (int i = 0; i < 8; ++i) {
+        int nx = min(w - 1, max(0, cx + pdx[i]));
+        int ny = min(h - 1, max(0, cy + pdy[i]));
+        if (active_mask[ny * w + nx] > 0.25f) thick_hits++;
+    }
+    if (thick_hits < 4) return; // Thin stroke -> let V2 anisotropic diffusion handle cleanly at full speed!
 
     // Sample 3x3 luma guide signature + center chroma guide around (cx, cy)
     float g_sig[9];
@@ -1651,6 +1670,7 @@ __global__ void clone_stamp_median_smooth_kernel(
 __global__ void clone_stamp_xy_blend_y_kernel(
     const uint8_t* __restrict__ cur_y, int cur_stride,
     const float* __restrict__ active_mask,
+    const float* __restrict__ temp_w,
     const int16_t* __restrict__ clone_dx,
     const int16_t* __restrict__ clone_dy,
     float* __restrict__ work_y,
@@ -1664,6 +1684,24 @@ __global__ void clone_stamp_xy_blend_y_kernel(
 
     float m = active_mask[y * w + x];
     if (m < 0.03f) return;
+
+    // Adaptive Strategy Mixer Weight:
+    //  - Temporal deficit: never overwrite real 49-frame temporal pixels (temp_w > 0.6)
+    //  - Mask thickness: smoothly ramp touch-up from 0 on thin strokes to 1.0 on thick static opaque blobs!
+    float tw = temp_w ? temp_w[y * w + x] : 0.0f;
+    float temp_deficit = clampf(1.0f - tw * 1.6f, 0.0f, 1.0f);
+    if (temp_deficit < 0.05f) return;
+
+    int thick_hits = 0;
+    const int pdx[8] = {-5, 5, 0, 0, -5, 5, -5, 5};
+    const int pdy[8] = {0, 0, -5, 5, -5, -5, 5, 5};
+    for (int i = 0; i < 8; ++i) {
+        int nx = min(w - 1, max(0, x + pdx[i]));
+        int ny = min(h - 1, max(0, y + pdy[i]));
+        if (active_mask[ny * w + nx] > 0.25f) thick_hits++;
+    }
+    float thick_w = clampf(((float)thick_hits - 3.0f) / 4.0f, 0.0f, 1.0f);
+    if (thick_w < 0.05f) return;
 
     // Seamless overlapping 4-tile bilinear clone-stamp blend (8x8 coherent tiles -> zero confetti!)
     float fx = ((float)(x - x0) / (float)kCloneTile) - 0.5f;
@@ -1721,13 +1759,14 @@ __global__ void clone_stamp_xy_blend_y_kernel(
 
     float edge_w = clampf((m - 0.03f) / 0.35f, 0.0f, 1.0f);
     edge_w = edge_w * edge_w * (3.0f - 2.0f * edge_w);
-    float direct_w = clampf(0.90f * clone_strength * edge_w, 0.0f, 0.96f);
+    float direct_w = clampf(0.90f * clone_strength * edge_w * thick_w * temp_deficit, 0.0f, 0.96f);
     work_y[y * w + x] = clampf(g * (1.0f - direct_w) + y_aligned * direct_w, 16.0f, 235.0f);
 }
 
 __global__ void clone_stamp_xy_blend_uv_kernel(
     const uint8_t* __restrict__ cur_uv, int cur_uv_stride,
     const float* __restrict__ active_mask,
+    const float* __restrict__ temp_w_uv,
     const int16_t* __restrict__ clone_dx,
     const int16_t* __restrict__ clone_dy,
     float* __restrict__ work_u,
@@ -1744,6 +1783,10 @@ __global__ void clone_stamp_xy_blend_uv_kernel(
     int ly = min(h - 1, uy * 2);
     float m = active_mask[ly * w + lx];
     if (m < 0.05f) return;
+
+    float tw = temp_w_uv ? temp_w_uv[uy * uw + ux] : 0.0f;
+    float temp_deficit = clampf(1.0f - tw * 1.6f, 0.0f, 1.0f);
+    if (temp_deficit < 0.05f) return;
 
     float fx = ((float)(lx - x0) / (float)kCloneTile) - 0.5f;
     float fy = ((float)(ly - y0) / (float)kCloneTile) - 0.5f;
@@ -1780,7 +1823,7 @@ __global__ void clone_stamp_xy_blend_uv_kernel(
     // Gentle 35% chroma pull toward matched clean patch (zero harsh color jumps across boundaries!)
     float edge_w = clampf((m - 0.05f) / 0.35f, 0.0f, 1.0f);
     edge_w = edge_w * edge_w * (3.0f - 2.0f * edge_w);
-    float direct_w = clampf(0.35f * clone_strength * edge_w, 0.0f, 0.45f);
+    float direct_w = clampf(0.35f * clone_strength * edge_w * temp_deficit, 0.0f, 0.45f);
     int uidx = uy * uw + ux;
     work_u[uidx] = clampf(work_u[uidx] * (1.0f - direct_w) + u_src * direct_w, 16.0f, 240.0f);
     work_v[uidx] = clampf(work_v[uidx] * (1.0f - direct_w) + v_src * direct_w, 16.0f, 240.0f);
@@ -1959,8 +2002,8 @@ static const char* kCompatJson = R"JSON({
 static const VcPluginDescriptor kDescriptor = {
     VIDCLEAN_PLUGIN_ABI_VERSION,
     "bug_removal",
-    "3.3.0",
-    "Spatiotemporal + Chroma-Guided Clone-Stamp X-Y Blend + YUV De-Glow + Inverse-Alpha BUG Remover (v3.3)",
+    "3.4.0",
+    "Adaptive Multi-Strategy BUG Remover: Inverse-Alpha + Temporal + V2 Diffusion + Clone-Stamp Touch-Up (v3.4)",
     "bug_removal",
     650,
     "Triple-mode GPU BUG remover: (1) per-pixel inverse-alpha de-blending for semi-transparent logos, (2) 49-frame bidirectional motion-compensated temporal propagation, and (3) coherent GPU Exemplar Clone-Stamp + X-Y boundary-aligned texture/chroma blending for opaque and static-camera multi-color BUGs (eliminating flat diffusion blur).",
@@ -2401,6 +2444,7 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
                 has_uv_guide ? st->d_work_v0 : nullptr,
                 st->d_active_mask,
                 st->d_hint_mask,
+                st->d_temp_w,
                 r.x0, r.y0, r.x1, r.y1, c_tx, c_ty, w, h,
                 st->d_clone_dx, st->d_clone_dy
             );
@@ -2416,7 +2460,7 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
                 c_tx, c_ty
             );
             clone_stamp_xy_blend_y_kernel<<<rgrid, blk, 0, stream>>>(
-                src_y_ptr, src_y_stride, st->d_active_mask,
+                src_y_ptr, src_y_stride, st->d_active_mask, st->d_temp_w,
                 st->d_clone_dx, st->d_clone_dy,
                 st->d_work_y0,
                 r.x0, r.y0, r.x1, r.y1, c_tx, c_ty, w, h,
@@ -2487,7 +2531,7 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
             dim3 ugrid((urw + 15) / 16, ((uy1 - uy0) + 15) / 16);
             if (ran_clone_stamp) {
                 clone_stamp_xy_blend_uv_kernel<<<ugrid, blk, 0, stream>>>(
-                    src_uv_ptr, src_uv_stride, st->d_active_mask,
+                    src_uv_ptr, src_uv_stride, st->d_active_mask, st->d_temp_w_uv,
                     st->d_clone_dx, st->d_clone_dy,
                     st->d_work_u0, st->d_work_v0,
                     r.x0, r.y0, ux0, uy0, ux1, uy1, c_tx, c_ty, uw, uh, w, h,

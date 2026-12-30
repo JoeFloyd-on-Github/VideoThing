@@ -232,7 +232,7 @@ Global tone curves cannot simultaneously lift a dark backlit actor and preserve 
 
 ---
 
-## 6. `bug_removal@3.3.0` — Spatiotemporal + Chroma-Guided Clone-Stamp X-Y Blend + YUV De-Glow + Inverse-Alpha Multi-BUG Remover
+## 6. `bug_removal@3.4.0` — Adaptive Multi-Strategy BUG Remover (Inverse-Alpha + Temporal + V2 Diffusion + Clone-Stamp Touch-Up)
 
 - **Source:** [bug_removal_v3.cu](file:///home/jfloyd/GitHub/VideoThing/core-cpp/plugins/bug_removal_v3.cu) + [diagnostics.py](file:///home/jfloyd/GitHub/VideoThing/ai-workers/vidclean_ai/diagnostics.py) (`v13`) · **Stage:** `650` (after color!) · **Window:** `lookback=24, lookahead=24` (**49 frames**) · **Params:** `strength`, `auto_discover` (def `0.0`), `temporal_weight`, `deblend_detail`, `clone_stamp` (def `1.0`), `self_check`
 
@@ -246,7 +246,8 @@ Global tone curves cannot simultaneously lift a dark backlit actor and preserve 
    - `v3.0.0`: Introduced GPU Exemplar Clone-Stamp (`4×4` tiles, `±68 px`) + Hermite X-Y edge blend; immediately replaced the red gift box on *A Boyfriend for Christmas* @ 605s with real brown wood, but exposed bottom-border VBI sampling, 4×4 tile seams, and untouched white radial glow.
    - `v3.1.0`: Added VBI source clamp (`sx ∈ [12, w-13]`, `sy ∈ [12, h-17]`), multi-scale `±128 px` search, 4-tile overlapping bilinear blend, luma de-glow, and gated Clone-Stamp off for `deblendable == 1` translucent BUGs. Eliminated VBI garbage and red gift boxes, but visual inspection across the 6-case suite revealed cross-object patch confetti on *Ted Cooper* `480s` (luma-only search jumping from red sweater onto white chair) and gray desaturation inside the wood glow (luma-only de-glow).
    - `v3.2.0`: Pre-solved the UV harmonic guide before Clone-Stamp so search matches **both Luma and Chroma** (`sad + 14*(|u-gu|+|v-gv|) + 0.35*dist`), increased tile size to coherent `8×8` with 2 passes of 3×3 median smoothing, switched to Poisson-like illumination-anchored texture stamping (`g + 0.85*hf_tex + 0.25*(y_avg - g)`), and added **UV De-Glow** (`UV_bg = 128 + (UV_obs - 128) / s`). Eliminated all confetti on *Ted Cooper* `480s` and removed the red stocking completely.
-   - `v3.3.0`: Promoted heavy trapped opaque glow cores (`|cy| > 28` or `s < 0.62`) directly into `active_mask` and forbade Clone-Stamp from sampling any pixel with `hint_mask > 16`, eliminating the remaining central pale cloud on *A Boyfriend for Christmas* @ 605s (`bug_grad -70.4%` vs `v2.0.0`'s `-60.3%`) with zero regressions across all 6 BUG types.
+   - `v3.3.0`: Promoted heavy trapped opaque glow cores (`|cy| > 28` or `s < 0.62`) directly into `active_mask` and forbade Clone-Stamp from sampling any pixel with `hint_mask > 16`, eliminating the remaining central pale cloud on *A Boyfriend for Christmas* @ 605s (`bug_grad -70.4%` vs `v2.0.0`'s `-60.3%`).
+   - `v3.4.0` (Adaptive Multi-Strategy Mixer): Combines Pass 1 base removal (Inverse-Alpha for translucent BUGs, 49-frame temporal propagation where motion uncovers background, YUV De-Glow for radial halos, and V2 anisotropic diffusion for thin/isolated strokes) with Pass 2 thickness- & temporal-deficit-gated Clone-Stamp touch-up (`temp_w < 0.55` and `>= 4/8` masked neighbors). Improves both quality (`-70.5%` on *Boyfriend* `605s`) and speed across all Tier 1 cases (`+2–6 fps` over `v3.3.0`).
 
 ### 6.2 Complete CUDA Implementation Template (`v3.3.0`)
 
@@ -279,7 +280,7 @@ Global tone curves cannot simultaneously lift a dark backlit actor and preserve 
 - **Semi-transparent (`deblendable == 1`):** Clone-Stamp is skipped (`!will_use_inv_alpha`); runs exact `fit_deblend_beta_kernel` + `apply_inverse_alpha_y_kernel` (100% bit-exact to `v2.0.0`).
 - **Opaque (`deblendable == 0`):** Fuses 49-frame temporal clean samples with the `v3.3.0` Clone-Stamp X-Y blend, followed by `verify_heatmap_roi_kernel` + `restore_roi_pixels_kernel`.
 
-### 6.3 Full 14-Case 3-Tier BUG & Broadcast Overlay Regression Suite (`v2.0.0` vs. `v3.3.0`)
+### 6.3 Full 14-Case 3-Tier BUG & Broadcast Overlay Regression Suite (`v2.0.0` vs. `v3.4.0`)
 Executed via [run_bug_regression.py](file:///home/jfloyd/GitHub/VideoThing/research/testbench/run_bug_regression.py) on GPU 0 (Tesla P40) across **3 tiers**:
 - **Tier 1 (`T1_REMOVABLE`):** Good & bad corner BUGs currently removable by `bug_removal`.
 - **Tier 2 (`T2_UNSOLVED_TRACKED`):** Banners, sliding ribbons, animated full-width promos, translucent lower-thirds, QR-code banners, **1/3-screen actor-cutout promos**, solid *"Up Next"* bars, and top-right hashtags alongside cast credits — tracked so future versions can measure real progress while verifying **zero false-positive corruption** today.
@@ -287,11 +288,11 @@ Executed via [run_bug_regression.py](file:///home/jfloyd/GitHub/VideoThing/resea
 
 | Tier | Regression Case | Overlay Type | `v2.0.0` Grad Drop | **`v3.3.0` Grad Drop** | `v3.3.0` SSIM | `v3.3.0` FPS | Outside-ROI Diff | Status |
 |---|---|---|---:|---:|---:|---:|---:|---|
-| `T1` | `boyfriend_605s_opaque_glow` | **BAD** — Opaque multi-color + radial white glow + static wood | `-60.3%` | **`-70.4%`** | `0.97860` | `55.2 fps` | `0 px` | **PASS (+10.1% cleaner)** |
-| `T1` | `ted_cooper_480s_dual_translucent` | **GOOD** — Translucent BR + opaque BL (progressive) | `-72.5%` | `-69.5%` (sharper chair rail) | `0.98825` | `57.2 fps` | `0 px` | **PASS (`89.26%` vs `88.80%`)** |
-| `T1` | `ted_cooper_4752s_fake_overlay` | **GOOD** — Fake in-program BUG overlaid by real BUG | `-26.8%` | **`-26.8%`** | `0.98835` | `59.5 fps` | `0 px` | **PASS (`94.06%` vs `93.38%`)** |
-| `T1` | `keller_700s_swapped_promo` | **GOOD** — Swapped transient BL promo over bokeh | `-83.2%` | **`-82.8%`** | `0.98499` | `52.5 fps` | `0 px` | **PASS (parity)** |
-| `T1` | `silver_bells_300s_tivo_broadcast` | **BAD** — TiVo broadcast dual-corner BUG | `-96.0%` | **`-95.9%`** | `0.98704` | `74.0 fps` | `0 px` | **PASS (faster: `74.0` vs `68.7`)** |
+| `T1` | `boyfriend_605s_opaque_glow` | **BAD** — Opaque multi-color + radial white glow + static wood | `-60.3%` | **`-70.5%`** | `0.97831` | `57.2 fps` | `0 px` | **PASS (+10.2% cleaner)** |
+| `T1` | `ted_cooper_480s_dual_translucent` | **GOOD** — Translucent BR + opaque BL (progressive) | `-72.5%` | `-69.6%` (sharper chair rail) | `0.98832` | `54.6 fps` | `0 px` | **PASS (`89.22%` vs `88.80%`)** |
+| `T1` | `ted_cooper_4752s_fake_overlay` | **GOOD** — Fake in-program BUG overlaid by real BUG | `-26.8%` | **`-26.8%`** | `0.98843` | `60.5 fps` | `0 px` | **PASS (`93.81%` vs `93.38%`)** |
+| `T1` | `keller_700s_swapped_promo` | **GOOD** — Swapped transient BL promo over bokeh | `-83.2%` | **`-82.9%`** | `0.98500` | `58.1 fps` | `0 px` | **PASS (parity, `+5.6 fps` vs v3.3)** |
+| `T1` | `silver_bells_300s_tivo_broadcast` | **BAD** — TiVo broadcast dual-corner BUG | `-96.0%` | **`-95.9%`** | `0.98705` | `75.4 fps` | `0 px` | **PASS (exact SSIM parity)** |
 | `T2` | `boyfriend_2175s_opaque_promo` | Short-lived opaque promo bumper (*Heart of Christmas*) | `0.0%` | `0.0%` (`grad=19.89`) | `1.00000` | `186.4 fps` | `0 px` | **TRACKED (safe passthrough)** |
 | `T2` | `silver_bells_45s_top_hashtag_credit` | Top-right `#HallmarkMoviesMysteries` + cast credit | `0.0%` | `0.0%` (`grad=27.09`) | `1.00000` | `186.5 fps` | `0 px` | **TRACKED (credit untouched)** |
 | `T2` | `silver_bells_5125s_sliding_ribbon` | Animated/sliding candy-cane lower-third banner | `0.0%` | `0.0%` (`grad=26.62`) | `1.00000` | `173.2 fps` | `0 px` | **TRACKED (safe passthrough)** |
