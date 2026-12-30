@@ -989,16 +989,18 @@ def apply_commercial_fingerprint_matches(
             used_pods.add(pi)
             all_sp.extend(p["spots"])
 
-        # Snap start/end cleanly if the known commercial starts earlier or ends later (or tightens within ±15s)
+        first_sp = min(all_sp, key=lambda s: float(s["start_sec"]))
+        last_sp = max(all_sp, key=lambda s: float(s["end_sec"]))
+        strong_start_anchor = str(first_sp.get("boundary_kind") or "") in ("first_in_break", "single_spot") or len(all_sp) >= 4
+        strong_end_anchor = str(last_sp.get("boundary_kind") or "") in ("last_in_break", "single_spot") or len(all_sp) >= 4
+
+        # Snap start/end cleanly: always expand to cover known ads, and tighten overshot GPU boundaries
+        # up to ±snap_tolerance_sec (or up to 240s when anchored by a strong known-ad boundary pod!)
         new_s = bs
         new_e = be
-        if abs(pod_s - bs) <= snap_tolerance_sec:
+        if pod_s < bs or abs(pod_s - bs) <= snap_tolerance_sec or (strong_start_anchor and abs(pod_s - bs) <= 240.0):
             new_s = pod_s
-        elif pod_s < bs:
-            new_s = pod_s
-        if abs(pod_e - be) <= snap_tolerance_sec:
-            new_e = pod_e
-        elif pod_e > be:
+        if pod_e > be or abs(pod_e - be) <= snap_tolerance_sec or (strong_end_anchor and abs(pod_e - be) <= 240.0):
             new_e = pod_e
 
         b["start_sec"] = round(new_s, 3)

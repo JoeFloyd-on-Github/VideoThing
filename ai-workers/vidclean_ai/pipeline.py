@@ -1249,7 +1249,7 @@ def run_group_pipeline(
                         dump_features_path=str(work_dir / "comdetect_features.json"),
                     )
 
-                    # Match against Known Commercial Audio Fingerprint DB (snaps exact boundaries & rescues missed breaks!)
+                    # Match against Known Commercial Audio+Video Fingerprint DB (snaps exact boundaries & rescues missed breaks!)
                     try:
                         fp_stats = db.get_commercial_fp_stats()
                         if int(fp_stats.get("total_spots") or 0) > 0:
@@ -1257,7 +1257,18 @@ def run_group_pipeline(
                                 apply_commercial_fingerprint_matches,
                                 match_known_commercials_in_video,
                             )
-                            m_res = match_known_commercials_in_video(str(p), db, duration_sec=dur_s)
+                            dur_s = float(analysis.get("stream", {}).get("duration_sec") or 0.0)
+                            update_live_telemetry(
+                                group_id,
+                                stage="stage2_commercials",
+                                stage_label=f"Stage 2: Matching Known Commercial DB ({fp_stats.get('total_spots')} spots)",
+                                message=f"Scanning {p.name} against {fp_stats.get('total_spots')} known commercial fingerprints...",
+                                stage_progress_pct=88.0,
+                                overall_progress_pct=14.0 + idx * 12.0 + 8.8,
+                            )
+                            m_res = match_known_commercials_in_video(
+                                str(p), db, duration_sec=dur_s if dur_s > 0.0 else 10800.0
+                            )
                             if m_res.get("matched_spots"):
                                 refined_ads, fp_summary = apply_commercial_fingerprint_matches(
                                     comm.get("commercials") or [],
@@ -1288,8 +1299,8 @@ def run_group_pipeline(
                                     })
                                 if new_show:
                                     comm["show_segments"] = new_show
-                    except Exception:
-                        pass
+                    except Exception as fp_exc:
+                        print(f"[stage2] commercial fingerprint match error on {p.name}: {fp_exc}", flush=True)
                     boundary_calls = max(1, len(comm.get("commercials", [])) * 2)
                     total_steps = max(1, boundary_calls + len(vlm_defect_idxs))
 
