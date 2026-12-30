@@ -230,8 +230,18 @@ class AiTouchupHost:
         e_n = float(np.mean(np.sqrt(gx_n * gx_n + gy_n * gy_n)[m]))
         drop = (e_o - e_n) / max(1.0, e_o)
 
-        score = max(0.0, min(1.0, 0.55 + 0.45 * drop - max(0.0, (rim_diff - 10.0) * 0.02)))
-        return score, f"drop={drop*100:.0f}% rim={rim_diff:.1f}"
+        # Chroma-anomaly guard: reject hallucinated bright red/green specks that don't exist in the clean surround!
+        gen_lab = cv2.cvtColor(gen_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        gen_chroma = np.abs(gen_lab[:, :, 1] - 128.0) + np.abs(gen_lab[:, :, 2] - 128.0)
+        outer_c95 = float(np.percentile(gen_chroma[outer], 95)) if outer.any() else 25.0
+        inner_c99 = float(np.percentile(gen_chroma[m], 99))
+        chroma_excess = max(0.0, inner_c99 - (outer_c95 + 14.0))
+
+        score = max(
+            0.0,
+            min(1.0, 0.65 + 0.35 * max(-0.2, drop) - max(0.0, (rim_diff - 8.0) * 0.025) - chroma_excess * 0.02),
+        )
+        return score, f"drop={drop*100:.0f}% rim={rim_diff:.1f} cex={chroma_excess:.1f}"
 
     def describe_scene_for_inpaint(self, orig_bgr: np.ndarray, mask_u8: np.ndarray) -> str:
         """Ask local Ollama vision model to look at the wide-context frame and describe what naturally
@@ -415,11 +425,16 @@ class AiTouchupHost:
         orig_bgr = np.ctypeslib.as_array(req.crop_bgr24, shape=(n_bgr,)).reshape(h, w, 3).copy()
         mask_u8 = np.ctypeslib.as_array(req.mask_u8, shape=(n_msk,)).reshape(h, w).copy()
 
-        base_prompt = (
+        # Ask Vision AI (think=False) to inspect the wide-context pre-cleaned crop and describe
+        # the exact surrounding environment so Z-Image never guesses unrelated textures or re-draws the BUG!
+        scene_prompt = self.describe_scene_for_inpaint(orig_bgr, mask_u8)
+        plugin_hint = (
             req.prompt_hint.decode("utf-8", errors="ignore")
             if req.prompt_hint
-            else "Clean natural film photograph background seamlessly continuing the surrounding texture, lighting, and grain, completely free of any text, logos, graphics, or watermarks."
+            else "Smooth natural movie background continuing the surrounding surface, lighting, and soft depth of field, with zero text, zero logos, and zero overlays."
         )
+        base_prompt = f"{scene_prompt} {plugin_hint}".strip() if scene_prompt else plugin_hint
+        print(f"[AiTouchupHost] frame={int(req.frame_index)} scene_prompt: {scene_prompt}", flush=True)
         max_attempts = max(1, min(3, int(req.max_attempts) if req.max_attempts > 0 else 2))
 
         t0 = time.time()
@@ -427,7 +442,7 @@ class AiTouchupHost:
         best_score = -1.0
         best_note = ""
         cur_prompt = base_prompt
-        strength = 0.56
+        strength = 0.64
 
         for attempt in range(1, max_attempts + 1):
             seed = 4242 + int(req.frame_index) * 17 + attempt * 101

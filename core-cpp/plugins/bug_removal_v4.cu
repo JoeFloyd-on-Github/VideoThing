@@ -2205,8 +2205,8 @@ static const char* kCompatJson = R"JSON({
 static const VcPluginDescriptor kDescriptor = {
     VIDCLEAN_PLUGIN_ABI_VERSION,
     "bug_removal",
-    "4.0.0",
-    "Adaptive Multi-Strategy + Keyframe-Sparse AI Touch-Up BUG Remover (v4)",
+    "4.1.0",
+    "Adaptive Multi-Strategy + Wide-Context Keyframe-Sparse AI Touch-Up BUG Remover (v4.1)",
     "bug_removal",
     650,
     "Triple-mode GPU BUG remover: (1) per-pixel inverse-alpha de-blending for semi-transparent logos, (2) 49-frame bidirectional motion-compensated temporal propagation, and (3) coherent GPU Exemplar Clone-Stamp + X-Y boundary-aligned texture/chroma blending for opaque and static-camera multi-color BUGs (eliminating flat diffusion blur).",
@@ -2766,11 +2766,11 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
             bool reused_kf = false;
             int best_mdx = 0, best_mdy = 0;
 
-            if (kf.valid && kf.d_kf_y && kf.d_kf_ref_y && (st->frames_seen - kf.kf_frame) < 180) {
+            if (kf.valid && kf.d_kf_y && kf.d_kf_ref_y && (st->frames_seen - kf.kf_frame) < 90) {
                 float best_sad = 1e9f;
                 dim3 tgrid(((kf.crop_w / 2) + 15) / 16, ((kf.crop_h / 2) + 15) / 16);
-                const int shifts[5][2] = {{0, 0}, {-2, 0}, {2, 0}, {0, -2}, {0, 2}};
-                for (int si = 0; si < 5; ++si) {
+                const int shifts[9][2] = {{0, 0}, {-2, 0}, {2, 0}, {0, -2}, {0, 2}, {-4, 0}, {4, 0}, {0, -4}, {0, 4}};
+                for (int si = 0; si < 9; ++si) {
                     cudaMemsetAsync(st->d_corr_acc, 0, 2 * sizeof(float), stream);
                     ai_kf_track_sad_kernel<<<tgrid, blk, 0, stream>>>(
                         cur.d_y, cur.y_stride, kf.d_kf_ref_y,
@@ -2787,20 +2787,23 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
                         best_mdx = shifts[si][0];
                         best_mdy = shifts[si][1];
                     }
-                    if (best_sad < 4.5f) break;
+                    if (best_sad < 3.5f) break;
                 }
-                if (best_sad < 12.0f) {
+                // Strict motion/appearance drift gate: only reuse cached AI keyframe when background
+                // is genuinely stable (sad < 7.0 and shift <= 4px); otherwise trigger a fresh AI keyframe!
+                if (best_sad < 7.0f && std::abs(best_mdx) <= 4 && std::abs(best_mdy) <= 4) {
                     reused_kf = true;
                     st->ai_kf_reuses++;
                 }
             }
 
             if (!reused_kf && st->ai_calls_used < st->max_ai_keyframes) {
-                // Build local context crop (ROI + 80px padding on each side, even-aligned; never full 1080p!)
-                int cx0 = std::max(0, (r.x0 - 80) & ~1);
-                int cy0 = std::max(0, (r.y0 - 80) & ~1);
-                int cx1 = std::min(w & ~1, ((r.x1 + 80) + 1) & ~1);
-                int cy1 = std::min(h & ~1, ((r.y1 + 80) + 1) & ~1);
+                // Wide local context crop (ROI + 220px padding on each side, even-aligned) from the
+                // ALREADY v3.4-cleaned output so ZERO original multi-color BUG is exposed as context!
+                int cx0 = std::max(0, (r.x0 - 220) & ~1);
+                int cy0 = std::max(0, (r.y0 - 220) & ~1);
+                int cx1 = std::min(w & ~1, ((r.x1 + 220) + 1) & ~1);
+                int cy1 = std::min(h & ~1, ((r.y1 + 220) + 1) & ~1);
                 int cw = cx1 - cx0;
                 int ch = cy1 - cy0;
                 if (cw >= 64 && ch >= 64) {
