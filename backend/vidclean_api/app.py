@@ -676,7 +676,14 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
                 verified_ads = list(v0_c.get("commercials") or [])
                 if verified_ads and rec_paths:
                     from vidclean_ai.commercial_fingerprints import index_verified_commercials
-                    index_verified_commercials(group_id, rec_paths[0], verified_ads, db)
+                    index_verified_commercials(
+                        group_id,
+                        rec_paths[0],
+                        verified_ads,
+                        db,
+                        show_title=str(g.get("title") or ""),
+                        enqueue_ai=True,
+                    )
             except Exception:
                 pass
             run_group_pipeline(

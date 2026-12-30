@@ -143,12 +143,28 @@ export default function CommercialArchivePanel({ onStatusMessage }: Props) {
     }
   };
 
+  const lastSummarizedRef = useRef<number>(-1);
+
   useEffect(() => {
     loadArchive();
     const t = setInterval(async () => {
       try {
         const r = await fetch('/api/commercial-ai-queue');
-        if (r.ok) setQueueInfo(await r.json());
+        if (r.ok) {
+          const qi: QueueInfo = await r.json();
+          setQueueInfo(qi);
+          const curSum = qi?.queue?.summarized_spots ?? 0;
+          if (lastSummarizedRef.current >= 0 && curSum !== lastSummarizedRef.current) {
+            // Auto-refresh spots list as new AI summaries & transcripts land (no manual refresh needed!)
+            const rFp = await fetch('/api/commercial-fingerprints?limit=500');
+            if (rFp.ok) {
+              const d = await rFp.json();
+              setStats(d.stats || null);
+              setSpots(d.spots || []);
+            }
+          }
+          lastSummarizedRef.current = curSum;
+        }
       } catch {
         /* ignore */
       }
