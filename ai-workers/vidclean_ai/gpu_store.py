@@ -137,6 +137,16 @@ class GpuVideoStore:
                 lib.vidclean_scan_syntax_handle.argtypes = [ctypes.c_int64]
                 lib.vidclean_scan_syntax_handle.restype = ctypes.c_void_p
 
+            if hasattr(lib, "vidclean_scan_banner_hint_handle"):
+                lib.vidclean_scan_banner_hint_handle.argtypes = [
+                    ctypes.c_int64,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_char_p,
+                    ctypes.c_int,
+                ]
+                lib.vidclean_scan_banner_hint_handle.restype = ctypes.c_void_p
+
             if hasattr(lib, "vidclean_eval_raw_vram"):
                 lib.vidclean_eval_raw_vram.argtypes = [
                     ctypes.c_int64,
@@ -721,6 +731,26 @@ class GpuVideoStore:
                 old_handle = int(prev.get("handle", 0))
         if old_handle and old_handle > 0:
             self.release_handle(old_handle)
+
+    def scan_banner_hint_vram(
+        self,
+        handle: int,
+        start_sec: float,
+        duration_sec: float,
+        out_dir: str,
+        compute_gpu: int = 0,
+    ) -> dict[str, Any]:
+        """Run GPU-VRAM Edge-Rail Transient Banner Scanner on a resident handle."""
+        if not self._lib or not hasattr(self._lib, "vidclean_scan_banner_hint_handle"):
+            return {"found": False, "error": "unavailable"}
+        ptr = self._lib.vidclean_scan_banner_hint_handle(
+            ctypes.c_int64(int(handle)),
+            ctypes.c_double(float(start_sec)),
+            ctypes.c_double(float(duration_sec)),
+            str(out_dir).encode("utf-8"),
+            ctypes.c_int(int(compute_gpu)),
+        )
+        return self._take_json_ptr(ptr)
 
     def release_all_live_master_streams(self, keep_group_ids: set[str] | None = None) -> int:
         """Release all live VRAM master stream handles not in `keep_group_ids`."""

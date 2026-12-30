@@ -107,6 +107,16 @@ char* vidclean_remaster_handle_chain_meta(
 // Fast zero-disk bitstream syntax + container integrity + PTS gap scanner + deterministic `stream_uid`.
 char* vidclean_scan_syntax_handle(int64_t handle);
 
+// GPU-VRAM Edge-Rail Transient Banner Scanner: detects lower-third / 1/3-screen banners directly
+// in GPU VRAM via NVDEC + CUDA Sobel persistence + ON-vs-OFF differential gating.
+char* vidclean_scan_banner_hint_handle(
+    int64_t handle,
+    double start_sec,
+    double duration_sec,
+    const char* out_dir,
+    int compute_gpu
+);
+
 // Flush a resident TieredMemoryBuffer to disk ONCE, optionally shifting audio timestamps losslessly
 // by `audio_offset_ms` in memory (if |audio_offset_ms| >= 15 ms). Returns 1 on success, 0 on failure.
 int vidclean_flush_buffer_to_file(int64_t handle, const char* out_path, double audio_offset_ms);

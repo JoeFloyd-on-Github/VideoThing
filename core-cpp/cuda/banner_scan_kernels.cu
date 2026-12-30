@@ -1,0 +1,826 @@
+#include "vidclean/banner_scan.hpp"
+#include "vidclean/tiered_memory.hpp"
+#include <nlohmann/json.hpp>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/avutil.h>
+#include <libavutil/hwcontext.h>
+}
+
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <queue>
+#include <string>
+#include <vector>
+
+namespace vidclean {
+namespace {
+
+using json = nlohmann::json;
+
+static constexpr int kSw = 640;
+static constexpr int kSh = 360;
+static constexpr int kY0 = 223; // int(360 * 0.62)
+static constexpr int kRh = kSh - kY0; // 137
+static constexpr int kMaxSamples = 60;
+
+enum AVPixelFormat pick_banner_cuda_fmt(AVCodecContext* /*ctx*/, const enum AVPixelFormat* pix_fmts) {
+    for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
+        if (*p == AV_PIX_FMT_CUDA) return *p;
+    }
+    return pix_fmts[0];
+}
+
+__device__ __forceinline__ float median_inplace(float* a, int n) {
+    for (int i = 1; i < n; ++i) {
+        float key = a[i];
+        int j = i - 1;
+        while (j >= 0 && a[j] > key) {
+            a[j + 1] = a[j];
+            --j;
+        }
+        a[j + 1] = key;
+    }
+    return (n & 1) ? a[n >> 1] : 0.5f * (a[(n >> 1) - 1] + a[n >> 1]);
+}
+
+// Kernel 1: Area-box downsample NV12 Y plane in VRAM -> 640x360 float grayscale
+__global__ void nv12_to_gray360_kernel(
+    const uint8_t* __restrict__ src_y, int src_stride,
+    int src_w, int src_h,
+    float* __restrict__ dst_gray // 640*360
+) {
+    int dx = blockIdx.x * blockDim.x + threadIdx.x;
+    int dy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (dx >= kSw || dy >= kSh) return;
+
+    int sx0 = (dx * src_w) / kSw;
+    int sx1 = max(sx0 + 1, ((dx + 1) * src_w) / kSw);
+    int sy0 = (dy * src_h) / kSh;
+    int sy1 = max(sy0 + 1, ((dy + 1) * src_h) / kSh);
+    sx1 = min(sx1, src_w);
+    sy1 = min(sy1, src_h);
+
+    float sum = 0.0f;
+    int cnt = 0;
+    for (int y = sy0; y < sy1; ++y) {
+        const uint8_t* row = src_y + y * src_stride;
+        for (int x = sx0; x < sx1; ++x) {
+            sum += (float)row[x];
+            cnt++;
+        }
+    }
+    dst_gray[dy * kSw + dx] = (cnt > 0) ? (sum / (float)cnt) : 0.0f;
+}
+
+// Kernel 2: Batch Sobel 3x3 on lower 38% (kY0..kSh) across all M sampled frames in VRAM
+__global__ void sobel_lower_batch_kernel(
+    const float* __restrict__ grays, // M * kSh * kSw
+    float* __restrict__ gxs,         // M * kRh * kSw
+    float* __restrict__ gys,         // M * kRh * kSw
+    float* __restrict__ mags,        // M * kRh * kSw
+    int M
+) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int ry = blockIdx.y * blockDim.y + threadIdx.y;
+    int k = blockIdx.z;
+    if (x >= kSw || ry >= kRh || k >= M) return;
+
+    const float* g = grays + (size_t)k * kSh * kSw + (size_t)kY0 * kSw;
+    int xm = max(0, x - 1), xp = min(kSw - 1, x + 1);
+    int ym = max(0, ry - 1), yp = min(kRh - 1, ry + 1);
+
+    float tl = g[ym * kSw + xm], tc = g[ym * kSw + x], tr = g[ym * kSw + xp];
+    float ml = g[ry * kSw + xm],                       mr = g[ry * kSw + xp];
+    float bl = g[yp * kSw + xm], bc = g[yp * kSw + x], br = g[yp * kSw + xp];
+
+    float gx = (tr + 2.0f * mr + br) - (tl + 2.0f * ml + bl);
+    float gy = (bl + 2.0f * bc + br) - (tl + 2.0f * tc + tr);
+    size_t oidx = (size_t)k * kRh * kSw + (size_t)ry * kSw + x;
+    gxs[oidx] = gx;
+    gys[oidx] = gy;
+    mags[oidx] = sqrtf(gx * gx + gy * gy);
+}
+
+// Kernel 3: Consecutive upper-frame L1 motion energy for each frame pair (k-1, k)
+__global__ void upper_motion_batch_kernel(
+    const float* __restrict__ grays, // M * kSh * kSw
+    float* __restrict__ out_sums,    // M-1
+    int M
+) {
+    int x = 20 + (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    int y = (blockIdx.y * blockDim.y + threadIdx.y) * 2;
+    int k = blockIdx.z; // 0..M-2
+    if (x >= kSw - 20 || y >= kY0 || k >= M - 1) return;
+
+    float a = grays[(size_t)k * kSh * kSw + y * kSw + x];
+    float b = grays[(size_t)(k + 1) * kSh * kSw + y * kSw + x];
+    atomicAdd(&out_sums[k], fabsf(b - a));
+}
+
+// Kernel 4: Sliding-window temporal median persistence on GPU 0 (win <= 16)
+__global__ void window_median_persist_kernel(
+    const float* __restrict__ gxs,
+    const float* __restrict__ gys,
+    const float* __restrict__ mags,
+    int s, int e,
+    float* __restrict__ out_ref_gx,
+    float* __restrict__ out_ref_gy,
+    uint8_t* __restrict__ out_seed_mask,
+    int* __restrict__ out_px_cnt,
+    int* __restrict__ out_col_has // kSw
+) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int ry = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= kSw || ry >= kRh) return;
+
+    int win = min(16, e - s);
+    float vx[16], vy[16], vm[16];
+    int idx2d = ry * kSw + x;
+    for (int i = 0; i < win; ++i) {
+        size_t off = (size_t)(s + i) * kRh * kSw + idx2d;
+        vx[i] = gxs[off];
+        vy[i] = gys[off];
+        vm[i] = mags[off];
+    }
+    float mgx = median_inplace(vx, win);
+    float mgy = median_inplace(vy, win);
+    float mmg = median_inplace(vm, win);
+    float smag = sqrtf(mgx * mgx + mgy * mgy);
+    float cons = smag / (mmg + 5.0f);
+    float persist = smag * cons;
+
+    bool border = (ry >= kRh - 6 || x < 6 || x >= kSw - 6);
+    bool strong = (!border && persist >= 14.0f && cons >= 0.48f);
+
+    if (out_ref_gx) out_ref_gx[idx2d] = mgx;
+    if (out_ref_gy) out_ref_gy[idx2d] = mgy;
+    if (out_seed_mask) out_seed_mask[idx2d] = strong ? 1 : 0;
+
+    if (strong) {
+        atomicAdd(out_px_cnt, 1);
+        if (x >= 40 && x < kSw - 40) {
+            out_col_has[x] = 1;
+        }
+    }
+}
+
+// Kernel 5: Correlate all M frames against the winning window template in parallel on GPU 0
+__global__ void frame_corr_batch_kernel(
+    const float* __restrict__ gxs,
+    const float* __restrict__ gys,
+    const float* __restrict__ ref_gx,
+    const float* __restrict__ ref_gy,
+    const uint8_t* __restrict__ seed_mask,
+    float* __restrict__ acc, // M * 3: [dot, csq, rsq]
+    int M
+) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int ry = blockIdx.y * blockDim.y + threadIdx.y;
+    int k = blockIdx.z;
+    if (x >= kSw || ry >= kRh || k >= M) return;
+
+    int idx2d = ry * kSw + x;
+    if (!seed_mask[idx2d]) return;
+
+    float rgx = ref_gx[idx2d];
+    float rgy = ref_gy[idx2d];
+    size_t off = (size_t)k * kRh * kSw + idx2d;
+    float cgx = gxs[off];
+    float cgy = gys[off];
+
+    atomicAdd(&acc[k * 3 + 0], cgx * rgx + cgy * rgy);
+    atomicAdd(&acc[k * 3 + 1], cgx * cgx + cgy * cgy);
+    atomicAdd(&acc[k * 3 + 2], rgx * rgx + rgy * rgy);
+}
+
+// Kernel 6: Multi-scene upper-frame variance across `on_ks` on GPU 0
+__global__ void upper_span_var_kernel(
+    const float* __restrict__ grays,
+    const int* __restrict__ on_ks,
+    int n_on,
+    float* __restrict__ out_sum // [0]=sum_abs, [1]=cnt
+) {
+    int x = 20 + (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    int y = (blockIdx.y * blockDim.y + threadIdx.y) * 4;
+    if (x >= kSw - 20 || y >= kY0) return;
+
+    float vals[kMaxSamples];
+    int m = min(n_on, kMaxSamples);
+    for (int i = 0; i < m; ++i) {
+        vals[i] = grays[(size_t)on_ks[i] * kSh * kSw + y * kSw + x];
+    }
+    float med = median_inplace(vals, m);
+    float s = 0.0f;
+    for (int i = 0; i < m; ++i) s += fabsf(vals[i] - med);
+    atomicAdd(&out_sum[0], s);
+    atomicAdd(&out_sum[1], (float)m);
+}
+
+// Kernel 7: Final ON median + OFF median differential edge extraction on GPU 0
+__global__ void on_off_diff_edge_kernel(
+    const float* __restrict__ gxs,
+    const float* __restrict__ gys,
+    const float* __restrict__ mags,
+    const int* __restrict__ on_ks, int n_on,
+    const int* __restrict__ off_ks, int n_off,
+    float* __restrict__ out_mgx,
+    float* __restrict__ out_mgy,
+    uint8_t* __restrict__ out_edge_bin
+) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int ry = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= kSw || ry >= kRh) return;
+
+    int idx2d = ry * kSw + x;
+    float vx[kMaxSamples], vy[kMaxSamples], vm[kMaxSamples];
+    int mon = min(n_on, kMaxSamples);
+    for (int i = 0; i < mon; ++i) {
+        size_t off = (size_t)on_ks[i] * kRh * kSw + idx2d;
+        vx[i] = gxs[off];
+        vy[i] = gys[off];
+        vm[i] = mags[off];
+    }
+    float mgx = median_inplace(vx, mon);
+    float mgy = median_inplace(vy, mon);
+    float mmg = median_inplace(vm, mon);
+    float smag = sqrtf(mgx * mgx + mgy * mgy);
+    float cons = smag / (mmg + 5.0f);
+
+    bool is_new = true;
+    if (n_off >= 4) {
+        int moff = min(n_off, kMaxSamples);
+        for (int i = 0; i < moff; ++i) {
+            size_t off = (size_t)off_ks[i] * kRh * kSw + idx2d;
+            vx[i] = gxs[off];
+            vy[i] = gys[off];
+        }
+        float ogx = median_inplace(vx, moff);
+        float ogy = median_inplace(vy, moff);
+        float dmag = sqrtf((mgx - ogx) * (mgx - ogx) + (mgy - ogy) * (mgy - ogy));
+        is_new = (dmag >= fmaxf(10.0f, 0.45f * smag));
+    }
+
+    bool border = (ry >= kRh - 5 || x < 4 || x >= kSw - 4);
+    out_mgx[idx2d] = mgx;
+    out_mgy[idx2d] = mgy;
+    out_edge_bin[idx2d] = (!border && is_new && (smag * cons >= 13.0f) && (cons >= 0.46f)) ? 1 : 0;
+}
+
+// Fast binary morphology on tiny 640x137 mask
+void morph_rect(const std::vector<uint8_t>& src, std::vector<uint8_t>& dst, int w, int h, int rx, int ry, bool dilate) {
+    std::vector<uint8_t> tmp((size_t)w * h, 0);
+    // Horizontal pass
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* r = src.data() + y * w;
+        uint8_t* o = tmp.data() + y * w;
+        for (int x = 0; x < w; ++x) {
+            int x0 = std::max(0, x - rx), x1 = std::min(w - 1, x + rx);
+            uint8_t v = dilate ? 0 : 1;
+            for (int xx = x0; xx <= x1; ++xx) {
+                if (dilate) { if (r[xx]) { v = 1; break; } }
+                else        { if (!r[xx]) { v = 0; break; } }
+            }
+            o[x] = v;
+        }
+    }
+    // Vertical pass
+    dst.assign((size_t)w * h, 0);
+    for (int y = 0; y < h; ++y) {
+        int y0 = std::max(0, y - ry), y1 = std::min(h - 1, y + ry);
+        uint8_t* o = dst.data() + y * w;
+        for (int x = 0; x < w; ++x) {
+            uint8_t v = dilate ? 0 : 1;
+            for (int yy = y0; yy <= y1; ++yy) {
+                if (dilate) { if (tmp[yy * w + x]) { v = 1; break; } }
+                else        { if (!tmp[yy * w + x]) { v = 0; break; } }
+            }
+            o[x] = v;
+        }
+    }
+}
+
+struct CompBox {
+    int x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1, area = 0;
+};
+
+int label_components(const std::vector<uint8_t>& bin, int w, int h, bool conn8, std::vector<int>& labels, std::vector<CompBox>& boxes) {
+    labels.assign((size_t)w * h, 0);
+    boxes.clear();
+    boxes.push_back({}); // 0 = background
+    int cur_lbl = 0;
+    const int dx4[4] = {-1, 1, 0, 0}, dy4[4] = {0, 0, -1, 1};
+    const int dx8[8] = {-1, 0, 1, -1, 1, -1, 0, 1}, dy8[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
+    int nd = conn8 ? 8 : 4;
+    const int* dx = conn8 ? dx8 : dx4;
+    const int* dy = conn8 ? dy8 : dy4;
+
+    std::vector<int> q;
+    q.reserve(4096);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            int idx = y * w + x;
+            if (!bin[idx] || labels[idx] != 0) continue;
+            cur_lbl++;
+            CompBox b;
+            labels[idx] = cur_lbl;
+            q.clear();
+            q.push_back(idx);
+            size_t head = 0;
+            while (head < q.size()) {
+                int p = q[head++];
+                int py = p / w, px = p % w;
+                b.area++;
+                if (px < b.x0) b.x0 = px;
+                if (px > b.x1) b.x1 = px;
+                if (py < b.y0) b.y0 = py;
+                if (py > b.y1) b.y1 = py;
+                for (int d = 0; d < nd; ++d) {
+                    int nx = px + dx[d], ny = py + dy[d];
+                    if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                    int ni = ny * w + nx;
+                    if (bin[ni] && labels[ni] == 0) {
+                        labels[ni] = cur_lbl;
+                        q.push_back(ni);
+                    }
+                }
+            }
+            boxes.push_back(b);
+        }
+    }
+    return cur_lbl;
+}
+
+} // namespace
+
+std::string scan_banner_hint_tiered(
+    const TieredMemoryBuffer& buf,
+    double start_sec,
+    double duration_sec,
+    const std::string& out_dir,
+    int compute_gpu
+) {
+    auto t0 = std::chrono::steady_clock::now();
+    if (!buf.is_valid() || duration_sec <= 1.0) {
+        return json({{"found", false}, {"reason", "invalid_buffer_or_duration"}}).dump();
+    }
+
+    static std::mutex s_banner_gpu_mu;
+    std::lock_guard<std::mutex> lk(s_banner_gpu_mu);
+
+    cudaSetDevice(compute_gpu);
+
+    TieredAvFormat tav;
+    if (!tav.open(buf)) {
+        return json({{"found", false}, {"reason", "failed_to_open_buffer"}}).dump();
+    }
+    AVFormatContext* fmt = tav.fmt;
+    int vst_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (vst_idx < 0) {
+        return json({{"found", false}, {"reason", "no_video_stream"}}).dump();
+    }
+    AVStream* vst = fmt->streams[vst_idx];
+    int src_w = vst->codecpar->width;
+    int src_h = vst->codecpar->height;
+    if (src_w <= 0 || src_h <= 0) {
+        return json({{"found", false}, {"reason", "invalid_dimensions"}}).dump();
+    }
+
+    AVBufferRef* hw_dev_ctx = nullptr;
+    {
+        AVDictionary* hw_opts = nullptr;
+        av_dict_set(&hw_opts, "primary_ctx", "1", 0);
+        std::string dev_str = std::to_string(compute_gpu);
+        if (av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), hw_opts, 0) < 0) {
+            av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), nullptr, 0);
+        }
+        av_dict_free(&hw_opts);
+    }
+
+    const AVCodec* vcodec = avcodec_find_decoder(vst->codecpar->codec_id);
+    AVCodecContext* vdec = avcodec_alloc_context3(vcodec);
+    avcodec_parameters_to_context(vdec, vst->codecpar);
+    if (hw_dev_ctx) {
+        vdec->hw_device_ctx = av_buffer_ref(hw_dev_ctx);
+        vdec->get_format = pick_banner_cuda_fmt;
+    }
+    if (avcodec_open2(vdec, vcodec, nullptr) < 0) {
+        avcodec_free_context(&vdec);
+        if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
+        return json({{"found", false}, {"reason", "decoder_open_failed"}}).dump();
+    }
+
+    // Allocate GPU VRAM stack for up to 60 sampled 360p grayscale frames + Sobel gradients
+    float* d_grays = nullptr;
+    float* d_gxs   = nullptr;
+    float* d_gys   = nullptr;
+    float* d_mags  = nullptr;
+    uint8_t* d_tmp_y = nullptr;
+    size_t tmp_y_cap = 0;
+
+    bool alloc_ok = true;
+    alloc_ok &= (cudaMalloc(&d_grays, (size_t)kMaxSamples * kSh * kSw * sizeof(float)) == cudaSuccess);
+    alloc_ok &= (cudaMalloc(&d_gxs,   (size_t)kMaxSamples * kRh * kSw * sizeof(float)) == cudaSuccess);
+    alloc_ok &= (cudaMalloc(&d_gys,   (size_t)kMaxSamples * kRh * kSw * sizeof(float)) == cudaSuccess);
+    alloc_ok &= (cudaMalloc(&d_mags,  (size_t)kMaxSamples * kRh * kSw * sizeof(float)) == cudaSuccess);
+
+    auto cleanup_decode = [&]() {
+        if (d_tmp_y) cudaFree(d_tmp_y);
+        if (d_grays) cudaFree(d_grays);
+        if (d_gxs)   cudaFree(d_gxs);
+        if (d_gys)   cudaFree(d_gys);
+        if (d_mags)  cudaFree(d_mags);
+        avcodec_free_context(&vdec);
+        if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
+    };
+
+    if (!alloc_ok) {
+        cleanup_decode();
+        return json({{"found", false}, {"reason", "cuda_oom"}}).dump();
+    }
+
+    int64_t seek_ts = (int64_t)(std::max(0.0, start_sec - 0.8) / av_q2d(vst->time_base));
+    av_seek_frame(fmt, vst_idx, seek_ts, AVSEEK_FLAG_BACKWARD);
+    avcodec_flush_buffers(vdec);
+
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* fr = av_frame_alloc();
+    int M = 0;
+    double step_sec = std::max(0.08, duration_sec / (double)kMaxSamples);
+    double next_t = start_sec;
+    dim3 blk(16, 16);
+    dim3 g360((kSw + 15) / 16, (kSh + 15) / 16);
+
+    while (M < kMaxSamples && av_read_frame(fmt, pkt) >= 0) {
+        if (pkt->stream_index == vst_idx) {
+            if (avcodec_send_packet(vdec, pkt) == 0) {
+                while (M < kMaxSamples && avcodec_receive_frame(vdec, fr) == 0) {
+                    int64_t bts = (fr->best_effort_timestamp != AV_NOPTS_VALUE) ? fr->best_effort_timestamp : fr->pts;
+                    double t = (bts != AV_NOPTS_VALUE) ? ((double)bts * av_q2d(vst->time_base)) : next_t;
+                    if (t < next_t - 0.45 * step_sec) continue;
+                    if (t > start_sec + duration_sec + 0.25) {
+                        av_packet_unref(pkt);
+                        goto done_decode;
+                    }
+                    src_w = fr->width;
+                    src_h = fr->height;
+                    float* dst_g = d_grays + (size_t)M * kSh * kSw;
+                    if (fr->format == AV_PIX_FMT_CUDA && fr->data[0]) {
+                        nv12_to_gray360_kernel<<<g360, blk>>>(
+                            fr->data[0], fr->linesize[0], fr->width, fr->height, dst_g
+                        );
+                        M++;
+                        next_t = start_sec + (double)M * step_sec;
+                    } else if (fr->data[0] && fr->linesize[0] > 0) {
+                        size_t need = (size_t)fr->linesize[0] * (size_t)fr->height;
+                        if (need > tmp_y_cap) {
+                            if (d_tmp_y) cudaFree(d_tmp_y);
+                            cudaMalloc(&d_tmp_y, need);
+                            tmp_y_cap = need;
+                        }
+                        cudaMemcpy(d_tmp_y, fr->data[0], need, cudaMemcpyHostToDevice);
+                        nv12_to_gray360_kernel<<<g360, blk>>>(
+                            d_tmp_y, fr->linesize[0], fr->width, fr->height, dst_g
+                        );
+                        M++;
+                        next_t = start_sec + (double)M * step_sec;
+                    }
+                }
+            }
+        }
+        av_packet_unref(pkt);
+    }
+done_decode:
+    av_frame_free(&fr);
+    av_packet_free(&pkt);
+
+    if (M < 15) {
+        cleanup_decode();
+        return json({{"found", false}, {"reason", "too_few_frames"}, {"samples", M}}).dump();
+    }
+
+    // 1. Batch Sobel gradients on lower 38% across all M frames on GPU 0
+    dim3 gsob((kSw + 15) / 16, (kRh + 15) / 16, M);
+    sobel_lower_batch_kernel<<<gsob, blk>>>(d_grays, d_gxs, d_gys, d_mags, M);
+
+    // 2. Consecutive upper-frame motion energy on GPU 0
+    float* d_up_sums = nullptr;
+    cudaMalloc(&d_up_sums, (size_t)(M - 1) * sizeof(float));
+    cudaMemset(d_up_sums, 0, (size_t)(M - 1) * sizeof(float));
+    dim3 gup((((kSw - 40) / 2) + 15) / 16, ((kY0 / 2) + 15) / 16, M - 1);
+    upper_motion_batch_kernel<<<gup, blk>>>(d_grays, d_up_sums, M);
+    std::vector<float> h_up_sums(M - 1, 0.0f);
+    cudaMemcpy(h_up_sums.data(), d_up_sums, (size_t)(M - 1) * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaFree(d_up_sums);
+
+    float up_px = (float)(((kSw - 40) / 2) * (kY0 / 2));
+    std::vector<float> up_diffs(M - 1);
+    for (int k = 0; k < M - 1; ++k) up_diffs[k] = h_up_sums[k] / std::max(1.0f, up_px);
+
+    // 3. Sliding-window temporal persistence search on GPU 0
+    float* d_ref_gx = nullptr;
+    float* d_ref_gy = nullptr;
+    uint8_t* d_seed_mask = nullptr;
+    int* d_px_cnt = nullptr;
+    int* d_col_has = nullptr;
+    cudaMalloc(&d_ref_gx, (size_t)kRh * kSw * sizeof(float));
+    cudaMalloc(&d_ref_gy, (size_t)kRh * kSw * sizeof(float));
+    cudaMalloc(&d_seed_mask, (size_t)kRh * kSw * sizeof(uint8_t));
+    cudaMalloc(&d_px_cnt, sizeof(int));
+    cudaMalloc(&d_col_has, (size_t)kSw * sizeof(int));
+
+    auto cleanup_all = [&]() {
+        cudaFree(d_ref_gx);
+        cudaFree(d_ref_gy);
+        cudaFree(d_seed_mask);
+        cudaFree(d_px_cnt);
+        cudaFree(d_col_has);
+        cleanup_decode();
+    };
+
+    dim3 grh((kSw + 15) / 16, (kRh + 15) / 16);
+    int win = std::min(12, std::max(6, M / 4));
+    float best_score = 0.0f;
+    int best_s = 0, best_e = M;
+    std::vector<int> h_col(kSw, 0);
+
+    for (int s = 0; s <= std::max(0, M - win); s += 2) {
+        int e = std::min(M, s + win);
+        float w_mot = 0.0f;
+        int w_cnt = 0;
+        for (int k = s; k < e - 1; ++k) { w_mot += up_diffs[k]; w_cnt++; }
+        if (w_cnt > 0 && (w_mot / (float)w_cnt) < 1.8f) continue;
+
+        cudaMemset(d_px_cnt, 0, sizeof(int));
+        cudaMemset(d_col_has, 0, (size_t)kSw * sizeof(int));
+        window_median_persist_kernel<<<grh, blk>>>(
+            d_gxs, d_gys, d_mags, s, e, nullptr, nullptr, nullptr, d_px_cnt, d_col_has
+        );
+        int h_px = 0;
+        cudaMemcpy(&h_px, d_px_cnt, sizeof(int), cudaMemcpyDeviceToHost);
+        if (h_px < 450) continue;
+        cudaMemcpy(h_col.data(), d_col_has, (size_t)kSw * sizeof(int), cudaMemcpyDeviceToHost);
+        int col_sum = 0;
+        for (int x = 40; x < kSw - 40; ++x) col_sum += (h_col[x] > 0 ? 1 : 0);
+        float h_span = (float)col_sum / (float)(kSw - 80);
+        float score = (float)h_px * h_span;
+        if (h_span >= 0.30f && score > best_score) {
+            best_score = score;
+            best_s = s;
+            best_e = e;
+        }
+    }
+
+    if (best_score <= 0.0f) {
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        cleanup_all();
+        return json({{"found", false}, {"reason", "no_persistent_wide_overlay"}, {"elapsed_sec", elapsed}}).dump();
+    }
+
+    // Materialize winning window template into d_ref_gx, d_ref_gy, d_seed_mask
+    cudaMemset(d_px_cnt, 0, sizeof(int));
+    cudaMemset(d_col_has, 0, (size_t)kSw * sizeof(int));
+    window_median_persist_kernel<<<grh, blk>>>(
+        d_gxs, d_gys, d_mags, best_s, best_e, d_ref_gx, d_ref_gy, d_seed_mask, d_px_cnt, d_col_has
+    );
+
+    // 4. Correlate all M frames against winning window on GPU 0 -> partition ON vs OFF
+    float* d_corr = nullptr;
+    cudaMalloc(&d_corr, (size_t)M * 3 * sizeof(float));
+    cudaMemset(d_corr, 0, (size_t)M * 3 * sizeof(float));
+    frame_corr_batch_kernel<<<gsob, blk>>>(d_gxs, d_gys, d_ref_gx, d_ref_gy, d_seed_mask, d_corr, M);
+    std::vector<float> h_corr((size_t)M * 3, 0.0f);
+    cudaMemcpy(h_corr.data(), d_corr, (size_t)M * 3 * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaFree(d_corr);
+
+    std::vector<int> on_ks, off_ks;
+    for (int k = 0; k < M; ++k) {
+        float dot = h_corr[k * 3 + 0];
+        float csq = h_corr[k * 3 + 1] + 1e-5f;
+        float rsq = h_corr[k * 3 + 2] + 1e-5f;
+        float corr = dot / std::sqrt(csq * rsq);
+        if (corr >= 0.42f) on_ks.push_back(k);
+        else if (corr <= 0.18f) off_ks.push_back(k);
+    }
+
+    if ((int)on_ks.size() < 12) {
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        cleanup_all();
+        return json({{"found", false}, {"reason", "too_short"}, {"on_samples", on_ks.size()}, {"elapsed_sec", elapsed}}).dump();
+    }
+
+    // 5. Multi-scene upper-frame variance gate on GPU 0
+    int* d_on_ks = nullptr;
+    int* d_off_ks = nullptr;
+    float* d_var = nullptr;
+    cudaMalloc(&d_on_ks, on_ks.size() * sizeof(int));
+    cudaMemcpy(d_on_ks, on_ks.data(), on_ks.size() * sizeof(int), cudaMemcpyHostToDevice);
+    if (!off_ks.empty()) {
+        cudaMalloc(&d_off_ks, off_ks.size() * sizeof(int));
+        cudaMemcpy(d_off_ks, off_ks.data(), off_ks.size() * sizeof(int), cudaMemcpyHostToDevice);
+    }
+    cudaMalloc(&d_var, 2 * sizeof(float));
+    cudaMemset(d_var, 0, 2 * sizeof(float));
+    dim3 gvar((((kSw - 40) / 4) + 15) / 16, ((kY0 / 4) + 15) / 16);
+    upper_span_var_kernel<<<gvar, blk>>>(d_grays, d_on_ks, (int)on_ks.size(), d_var);
+    float h_var[2] = {0.0f, 0.0f};
+    cudaMemcpy(h_var, d_var, 2 * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaFree(d_var);
+
+    float up_span_diff = (h_var[1] > 1.0f) ? (h_var[0] / h_var[1]) : 0.0f;
+    if (up_span_diff < 5.5f) {
+        if (d_on_ks) cudaFree(d_on_ks);
+        if (d_off_ks) cudaFree(d_off_ks);
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        cleanup_all();
+        return json({{"found", false}, {"reason", "static_scene_not_banner"}, {"up_var", up_span_diff}, {"elapsed_sec", elapsed}}).dump();
+    }
+
+    // 6. Final ON-vs-OFF differential edge map on GPU 0
+    on_off_diff_edge_kernel<<<grh, blk>>>(
+        d_gxs, d_gys, d_mags,
+        d_on_ks, (int)on_ks.size(),
+        d_off_ks, (int)off_ks.size(),
+        d_ref_gx, d_ref_gy, d_seed_mask
+    );
+
+    // Copy ONLY the tiny 640x137 (87 KB) edge map & signed gradients back to host!
+    std::vector<uint8_t> edge_bin((size_t)kRh * kSw);
+    std::vector<float> mgx((size_t)kRh * kSw);
+    std::vector<float> mgy((size_t)kRh * kSw);
+    cudaMemcpy(edge_bin.data(), d_seed_mask, edge_bin.size(), cudaMemcpyDeviceToHost);
+    cudaMemcpy(mgx.data(), d_ref_gx, mgx.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(mgy.data(), d_ref_gy, mgy.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+    if (d_on_ks) cudaFree(d_on_ks);
+    if (d_off_ks) cudaFree(d_off_ks);
+    cleanup_all();
+
+    // 7. Edge-Rail Guided Tight Morphology + Bounded-Height Interior Fill (hh <= 46 at 360p!)
+    std::vector<uint8_t> tmp, closed;
+    morph_rect(edge_bin, tmp, kSw, kRh, 8, 2, true);
+    morph_rect(tmp, closed, kSw, kRh, 8, 2, false);
+    morph_rect(closed, tmp, kSw, kRh, 4, 4, true);
+    morph_rect(tmp, closed, kSw, kRh, 4, 4, false);
+    morph_rect(closed, tmp, kSw, kRh, 1, 1, true);
+    closed.swap(tmp);
+
+    // Bounded interior hole fill (prevents inflating above soft dark vignette like boyfriend_5706s!)
+    std::vector<uint8_t> for_holes = closed;
+    for (int y = kRh - 6; y < kRh; ++y) {
+        for (int x = 0; x < kSw; ++x) {
+            for_holes[y * kSw + x] = std::max(for_holes[y * kSw + x], for_holes[(kRh - 7) * kSw + x]);
+        }
+    }
+    for (int y = 0; y < kRh; ++y) {
+        uint8_t lv = for_holes[y * kSw + 5];
+        uint8_t rv = for_holes[y * kSw + (kSw - 6)];
+        for (int x = 0; x < 5; ++x) for_holes[y * kSw + x] = std::max(for_holes[y * kSw + x], lv);
+        for (int x = kSw - 5; x < kSw; ++x) for_holes[y * kSw + x] = std::max(for_holes[y * kSw + x], rv);
+    }
+    std::vector<uint8_t> inv((size_t)kRh * kSw);
+    for (size_t i = 0; i < inv.size(); ++i) inv[i] = for_holes[i] ? 0 : 1;
+
+    std::vector<int> h_lbls;
+    std::vector<CompBox> h_boxes;
+    int nh = label_components(inv, kSw, kRh, false, h_lbls, h_boxes);
+    int bg_lbl = -1, bg_area = -1;
+    for (int hl = 1; hl <= nh; ++hl) {
+        if (h_boxes[hl].area > bg_area) { bg_area = h_boxes[hl].area; bg_lbl = hl; }
+    }
+    for (int hl = 1; hl <= nh; ++hl) {
+        if (hl == bg_lbl) continue;
+        int hh = h_boxes[hl].y1 - h_boxes[hl].y0 + 1;
+        // Strict height bound (hh <= 46 at 360p -> <= 138px at 1080p) prevents filling empty scene above bar!
+        if (h_boxes[hl].area < 12000 && hh <= 46) {
+            for (size_t i = 0; i < closed.size(); ++i) {
+                if (h_lbls[i] == hl) closed[i] = 1;
+            }
+        }
+    }
+
+    // Keep dominant wide banner body + closely attached protrusions/crowns/badges
+    std::vector<int> c_lbls;
+    std::vector<CompBox> c_boxes;
+    int nl = label_components(closed, kSw, kRh, true, c_lbls, c_boxes);
+    if (nl < 1) {
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return json({{"found", false}, {"reason", "no_connected_banner_body"}, {"elapsed_sec", elapsed}}).dump();
+    }
+
+    int best_l = 1;
+    float best_body_score = -1.0f;
+    for (int l = 1; l <= nl; ++l) {
+        float bw = (float)(c_boxes[l].x1 - c_boxes[l].x0 + 1);
+        float sc = bw * std::sqrt((float)c_boxes[l].area);
+        if (sc > best_body_score) { best_body_score = sc; best_l = l; }
+    }
+    const CompBox& bb = c_boxes[best_l];
+    std::vector<uint8_t> clean_small((size_t)kRh * kSw, 0);
+    int clean_cnt = 0;
+    int min_x = kSw, min_y = kRh, max_x = -1, max_y = -1;
+
+    for (int l = 1; l <= nl; ++l) {
+        bool keep = (l == best_l);
+        if (!keep && c_boxes[l].area >= 160) {
+            bool h_near = (c_boxes[l].x1 >= bb.x0 - 16) && (c_boxes[l].x0 <= bb.x1 + 16);
+            bool v_near = (c_boxes[l].y1 >= bb.y0 - 14) && (c_boxes[l].y0 <= bb.y1 + 6);
+            keep = (h_near && v_near);
+        }
+        if (!keep) continue;
+        for (int y = 0; y < kRh - 4; ++y) {
+            for (int x = 0; x < kSw; ++x) {
+                if (c_lbls[y * kSw + x] == l) {
+                    clean_small[y * kSw + x] = 255;
+                    clean_cnt++;
+                    if (x < min_x) min_x = x;
+                    if (x > max_x) max_x = x;
+                    if (y < min_y) min_y = y;
+                    if (y > max_y) max_y = y;
+                }
+            }
+        }
+    }
+
+    float mask_frac = (float)clean_cnt / (float)(kSw * kSh);
+    if (mask_frac < 0.015f || mask_frac > 0.34f || max_x <= min_x || max_y <= min_y) {
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return json({{"found", false}, {"reason", "area_out_of_range"}, {"mask_pct", mask_frac * 100.0f}, {"elapsed_sec", elapsed}}).dump();
+    }
+
+    // Upscale tight bounding box & mask/gx/gy to native resolution (with modest 6px pad)
+    float sx = (float)src_w / (float)kSw;
+    float sy = (float)src_h / (float)kSh;
+    int hx0 = std::max(0, (int)std::floor(min_x * sx) - 6);
+    int hy0 = std::max(0, (int)std::floor((kY0 + min_y) * sy) - 6);
+    int hx1 = std::min(src_w, (int)std::ceil((max_x + 1) * sx) + 6);
+    int hy1 = std::min(src_h, (int)std::ceil((kY0 + max_y + 1) * sy) + 6);
+    int hw = hx1 - hx0;
+    int hh = hy1 - hy0;
+
+    std::vector<uint8_t> out_mask((size_t)hw * hh, 0);
+    std::vector<float> out_gx((size_t)hw * hh, 0.0f);
+    std::vector<float> out_gy((size_t)hw * hh, 0.0f);
+    for (int y = 0; y < hh; ++y) {
+        int sry = std::max(0, std::min(kRh - 1, (int)std::floor(((hy0 + y) / sy) - kY0)));
+        for (int x = 0; x < hw; ++x) {
+            int srx = std::max(0, std::min(kSw - 1, (int)std::floor((hx0 + x) / sx)));
+            int sidx = sry * kSw + srx;
+            int didx = y * hw + x;
+            out_mask[didx] = clean_small[sidx];
+            out_gx[didx]   = mgx[sidx];
+            out_gy[didx]   = mgy[sidx];
+        }
+    }
+
+    std::string m_path, gx_path, gy_path;
+    if (!out_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(out_dir, ec);
+        m_path  = (std::filesystem::path(out_dir) / "mask_banner.bin").string();
+        gx_path = (std::filesystem::path(out_dir) / "gx_banner.bin").string();
+        gy_path = (std::filesystem::path(out_dir) / "gy_banner.bin").string();
+        std::ofstream fm(m_path, std::ios::binary);
+        fm.write(reinterpret_cast<const char*>(out_mask.data()), (std::streamsize)out_mask.size());
+        std::ofstream fgx(gx_path, std::ios::binary);
+        fgx.write(reinterpret_cast<const char*>(out_gx.data()), (std::streamsize)(out_gx.size() * sizeof(float)));
+        std::ofstream fgy(gy_path, std::ios::binary);
+        fgy.write(reinterpret_cast<const char*>(out_gy.data()), (std::streamsize)(out_gy.size() * sizeof(float)));
+    }
+
+    double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    json res = {
+        {"found", true},
+        {"mask_pct", std::round(mask_frac * 10000.0) / 100.0},
+        {"on_samples", on_ks.size()},
+        {"off_samples", off_ks.size()},
+        {"up_var", std::round(up_span_diff * 100.0) / 100.0},
+        {"elapsed_sec", std::round(elapsed * 1000.0) / 1000.0},
+        {"hint", {
+            {"x", hx0},
+            {"y", hy0},
+            {"w", hw},
+            {"h", hh},
+            {"alpha", 0.92},
+            {"deblendable", 0},
+            {"mask_path", m_path},
+            {"gx_path", gx_path},
+            {"gy_path", gy_path},
+            {"s_path", ""},
+            {"cy_path", ""},
+        }},
+    };
+    return res.dump();
+}
+
+} // namespace vidclean

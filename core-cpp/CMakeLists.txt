@@ -38,6 +38,7 @@ if(VIDCLEAN_ENABLE_CUDA)
         cuda/commercial_kernels.cu
         cuda/tiered_memory.cu
         cuda/remaster_kernels.cu
+        cuda/banner_scan_kernels.cu
         src/comdetect.cpp
         src/diagnostics.cpp
         src/gpu_remaster.cpp

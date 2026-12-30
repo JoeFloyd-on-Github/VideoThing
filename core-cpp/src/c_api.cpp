@@ -1,4 +1,5 @@
 #include "vidclean/c_api.h"
+#include "vidclean/banner_scan.hpp"
 #include "vidclean/commercial_kernels.hpp"
 #include "vidclean/diagnostics.hpp"
 #include "vidclean/gpu_remaster.hpp"
@@ -353,6 +354,28 @@ char* vidclean_scan_syntax_handle(int64_t handle) {
         return dup_cstr(vidclean::scan_bitstream_syntax_tiered(*buf));
     } catch (const std::exception& e) {
         return dup_cstr(json({{"error", e.what()}}).dump());
+    }
+}
+
+char* vidclean_scan_banner_hint_handle(
+    int64_t handle,
+    double start_sec,
+    double duration_sec,
+    const char* out_dir,
+    int compute_gpu
+) {
+    auto buf = vidclean::TieredVideoStore::instance().get(handle);
+    if (!buf) {
+        return dup_cstr(json({{"found", false}, {"error", "invalid_handle"}}).dump());
+    }
+    try {
+        return dup_cstr(vidclean::scan_banner_hint_tiered(
+            *buf, start_sec, duration_sec,
+            out_dir ? std::string(out_dir) : std::string(),
+            compute_gpu
+        ));
+    } catch (const std::exception& e) {
+        return dup_cstr(json({{"found", false}, {"error", e.what()}}).dump());
     }
 }
 

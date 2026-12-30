@@ -321,10 +321,29 @@ def main() -> None:
         if vid not in hints_cache:
             print(f"[Hints] Preparing v12 hints for {Path(vid).name}...")
             hints_cache[vid] = prepare_bug_hints_for_video(vid)
-        hints = hints_cache[vid]
-        print(f"[Run] {case['id']} ({len(hints)} hints) ...")
-        r2 = run_one(store, case, hints, "2.0.0")
-        r3 = run_one(store, case, hints, v_new)
+        hints_v2 = list(hints_cache[vid])
+        hints_vnew = list(hints_v2)
+
+        # For Tier-2 banner cases and Tier-3 clean control, run the GPU-VRAM Edge-Rail Banner Scanner
+        # on a 16-second window around the clip so v4.2+ detects & removes banners natively on GPU 0!
+        if case.get("tier") in ("T2_UNSOLVED_TRACKED", "T3_NEGATIVE_CONTROL"):
+            info = store.ingest_file(vid)
+            b_dir = out_dir / "banner_hints" / case["id"]
+            b_start = max(0.0, float(case["sample_sec"]) - 5.0)
+            b_res = store.scan_banner_hint_vram(int(info["handle"]), b_start, 16.0, str(b_dir), compute_gpu=0)
+            if b_res.get("found") and b_res.get("hint"):
+                hints_vnew.append(b_res["hint"])
+                print(
+                    f"  [GPU BannerScan] DETECTED mask={b_res.get('mask_pct')}% "
+                    f"on={b_res.get('on_samples')} off={b_res.get('off_samples')} "
+                    f"in {b_res.get('elapsed_sec')}s -> box=({b_res['hint']['x']},{b_res['hint']['y']},{b_res['hint']['w']}x{b_res['hint']['h']})"
+                )
+            else:
+                print(f"  [GPU BannerScan] none ({b_res.get('reason', 'clean')}) in {b_res.get('elapsed_sec', 0)}s")
+
+        print(f"[Run] {case['id']} (v2:{len(hints_v2)} / v{v_new}:{len(hints_vnew)} hints) ...")
+        r2 = run_one(store, case, hints_v2, "2.0.0")
+        r3 = run_one(store, case, hints_vnew, v_new)
 
         # Save zoomed side-by-side composite
         if "crop" in case:
