@@ -496,6 +496,7 @@ __global__ void compose_active_mask_kernel(
     const float* __restrict__ h_cy_map,
     int hx, int hy, int hw, int hh,
     int promote_heavy_glow,
+    int is_wide_banner,
     float* __restrict__ active_mask,
     int x0, int y0, int x1, int y1,
     int w, int h,
@@ -506,10 +507,10 @@ __global__ void compose_active_mask_kernel(
     if (x >= x1 || y >= y1 || x >= w || y >= h) return;
 
     // Local 15x15 signed-gradient check: suppress sub-regions with ZERO/negative match,
-    // while keeping full strength when ROI is confirmed active (even over bright backgrounds
-    // where a white/cream letter has lower local contrast!).
+    // while keeping full strength when ROI is confirmed active (and NEVER suppressing
+    // flat solid-color interiors of verified wide banners where local interior edges are 0!).
     float local_gate = hint_gate;
-    if (hint_gate > 0.02f && hint_gate < 0.70f && hint_mask[y * w + x] >= 180) {
+    if (!is_wide_banner && hint_gate > 0.02f && hint_gate < 0.70f && hint_mask[y * w + x] >= 180) {
         float dot = 0.0f, cur_sq = 0.0f, ref_sq = 0.0f;
         for (int dy = -8; dy <= 8; dy += 2) {
             int ny = min(h - 2, max(1, y + dy));
@@ -2395,6 +2396,7 @@ static const char* kParamsSchemaJson = R"JSON([
   {"name":"deblend_detail","label":"Transparent Detail Recovery","type":"float","min":0.0,"max":1.5,"step":0.1,"default":1.0,"description":"Recover underlying orthogonal fine texture through semi-transparent watermarks"},
   {"name":"clone_stamp","label":"Adjacent Clone-Stamp + X-Y Blend","type":"float","min":0.0,"max":1.5,"step":0.1,"default":1.0,"description":"Stage 2b: Clone coherent real texture from adjacent clean pixels onto opaque/static-camera BUGs"},
   {"name":"seam_align","label":"Per-Column Vertical Seam Alignment","type":"float","min":0.0,"max":1.0,"step":0.1,"default":1.0,"description":"Stage 2c: GPU per-column Y/U/V top-and-bottom edge alignment eliminating horizontal replacement bands"},
+  {"name":"detect_banners","label":"GPU Edge-Rail Banner Detection","type":"float","min":0.0,"max":1.0,"step":1.0,"default":1.0,"description":"Run GPU-VRAM Edge-Rail Banner Scanner on clip windows to automatically detect & remove lower-third/1/3-screen banners"},
   {"name":"ai_touchup","label":"Seam-Gated Sparse AI Touch-Up","type":"float","min":0.0,"max":1.0,"step":1.0,"default":0.0,"description":"Stage 3: Call Host AI inpainting on sparse keyframes only when boundary seam error exceeds threshold"},
   {"name":"max_ai_keyframes","label":"AI Keyframe Budget Cap","type":"float","min":0.0,"max":60.0,"step":1.0,"default":15.0,"description":"Hard per-movie limit on AI keyframe calls (prevents multi-hour renders)"},
   {"name":"self_check","label":"Post-Removal Heatmap Self-Check","type":"float","min":0.0,"max":1.0,"step":1.0,"default":1.0,"description":"Inspect post-removal diff heatmap and automatically restore original pixels for diffuse/non-BUG false positives"}
@@ -2710,10 +2712,13 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
                 promote_heavy_glow = 1;
             }
         }
+        int is_wide_banner = (r.hint_idx >= 0 && r.hint_idx < (int)st->hints.size() &&
+                              st->hints[r.hint_idx].w >= (int)(w * 0.30f)) ? 1 : 0;
         compose_active_mask_kernel<<<rgrid, blk, 0, stream>>>(
             cur.d_y, cur.y_stride,
             st->d_hint_mask, st->d_hint_gx, st->d_hint_gy, st->d_bin_b,
             comp_s_map, comp_cy_map, comp_hx, comp_hy, comp_hw, comp_hh, promote_heavy_glow,
+            is_wide_banner,
             st->d_active_mask,
             r.x0, r.y0, r.x1, r.y1, w, h, r.gate
         );

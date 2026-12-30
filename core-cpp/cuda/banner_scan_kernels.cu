@@ -742,12 +742,38 @@ done_decode:
             for (int x = 0; x < kSw; ++x) {
                 if (c_lbls[y * kSw + x] == l) {
                     clean_small[y * kSw + x] = 255;
-                    clean_cnt++;
-                    if (x < min_x) min_x = x;
-                    if (x > max_x) max_x = x;
-                    if (y < min_y) min_y = y;
-                    if (y > max_y) max_y = y;
                 }
+            }
+        }
+    }
+
+    // Per-column bounded vertical rail-fill (span <= 54px at 360p -> <= 162px at 1080p):
+    // Fills open-ended flat solid-color banner bars (e.g., tapered gold/red ribbons whose
+    // uniform interiors have 0 internal Sobel edges) strictly between each column's detected
+    // top rail `yt` and bottom rail `yb`, while leaving everything above `yt` untouched!
+    for (int x = 0; x < kSw; ++x) {
+        int yt = -1, yb = -1;
+        for (int y = 0; y < kRh - 4; ++y) {
+            if (clean_small[y * kSw + x] > 0) {
+                if (yt < 0) yt = y;
+                yb = y;
+            }
+        }
+        if (yt >= 0 && yb > yt && (yb - yt) <= 54) {
+            for (int y = yt; y <= yb; ++y) {
+                clean_small[y * kSw + x] = 255;
+            }
+        }
+    }
+
+    for (int y = 0; y < kRh - 4; ++y) {
+        for (int x = 0; x < kSw; ++x) {
+            if (clean_small[y * kSw + x] > 0) {
+                clean_cnt++;
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
             }
         }
     }

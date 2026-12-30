@@ -694,7 +694,37 @@ def evaluate_video_with_params(
             errs = "; ".join(val.get("errors") or ["Incompatible processor plugin chain"])
             raise ValueError(f"Plugin chain validation failed: {errs}")
         resolved_chain = val.get("resolved_chain") or effective_chain
-        run_chain = resolved_chain
+        run_chain = [dict(c) for c in resolved_chain]
+
+        # Auto-enrich any `bug_removal` step with GPU corner hints (if not already attached)
+        # AND GPU-VRAM Edge-Rail Banner hints (when `detect_banners > 0.5`, default 1.0 on v4.2+)!
+        for step in run_chain:
+            if step.get("id") == "bug_removal":
+                params = dict(step.get("params") or {})
+                hints_list = list(params.get("bug_hints") or [])
+                if not hints_list:
+                    try:
+                        from .diagnostics import prepare_bug_hints_for_video
+                        hints_list = list(prepare_bug_hints_for_video(video_path, compute_gpu=int(gpu_id)))
+                    except Exception:
+                        hints_list = []
+                if float(params.get("detect_banners", 1.0)) > 0.5:
+                    try:
+                        info_v = store.ingest_file(video_path)
+                        b_start = max(0.0, s0 - 5.0)
+                        b_dur = max(16.0, (s1 - s0) + 10.0)
+                        b_dir = Path("/tmp/vidclean_banner_hints") / uuid.uuid4().hex[:10]
+                        b_res = store.scan_banner_hint_vram(
+                            int(info_v["handle"]), b_start, b_dur, str(b_dir), compute_gpu=int(gpu_id)
+                        )
+                        if b_res.get("found") and b_res.get("hint"):
+                            hints_list.append(b_res["hint"])
+                    except Exception:
+                        pass
+                if hints_list:
+                    params["bug_hints"] = hints_list
+                step["params"] = params
+
         chain_desc = " -> ".join(f"{c['id']}@{c.get('version','latest')}" for c in resolved_chain)
         mode_name = f"plugins({chain_desc}, raw-vram)"
 
