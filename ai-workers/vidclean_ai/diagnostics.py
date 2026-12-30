@@ -644,7 +644,7 @@ def prepare_bug_hints_for_video(
             if isinstance(bb, list) and len(bb) == 4:
                 approved_boxes.append((int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])))
 
-    cache_key_src = f"v7|{video_path}|{size_bytes}|{approved_boxes}"
+    cache_key_src = f"v11|{video_path}|{size_bytes}|{approved_boxes}"
     cache_key = hashlib.sha256(cache_key_src.encode("utf-8")).hexdigest()[:20]
     cache_dir = Path("/tmp/vidclean_bug_priors") / cache_key
     hints_json_path = cache_dir / "hints.json"
@@ -751,17 +751,36 @@ def prepare_bug_hints_for_video(
         gy_arr = np.stack(gy_stack, axis=0)   # (N, rh, rw)
         mag_arr = np.stack(mag_stack, axis=0) # (N, rh, rw)
 
-        # Iterative peeling (up to 2 overlays per corner!):
-        # Pass 0 finds the primary persistent BUG (e.g. "Countdown to Christmas");
-        # Pass 1 inspects the remaining frames where Pass 0 was absent to find any swapped-in
-        # secondary overlay in the same corner (e.g. "6 Days Until When Calls the Heart...")!
+        # Iterative cosine-cluster peeling (up to 3 distinct overlays per corner!):
+        # Clusters remaining frames by pairwise Sobel-gradient cosine similarity (sim >= 0.45)
+        # across the full corner ROI so overlapping swapped promos (e.g. "Countdown to Christmas"
+        # vs "4 Days Until When Calls the Heart") NEVER contaminate or swallow each other!
         rem_indices = list(range(n_fr))
-        for pass_k in range(2):
-            if len(rem_indices) < (8 if pass_k == 0 else 4) or len(hints_out) >= 8:
+        for pass_k in range(3):
+            if len(rem_indices) < 3 or len(hints_out) >= 10:
                 break
-            sub_gx_a = gx_arr[rem_indices]
-            sub_gy_a = gy_arr[rem_indices]
-            sub_mag_a = mag_arr[rem_indices]
+            g_vecs = []
+            for fi in rem_indices:
+                gx_s = gx_arr[fi][::2, ::2].ravel()
+                gy_s = gy_arr[fi][::2, ::2].ravel()
+                v = np.concatenate([gx_s, gy_s])
+                nrm = float(np.linalg.norm(v)) + 1e-6
+                g_vecs.append(v / nrm)
+            G = np.stack(g_vecs, axis=0)  # (M, D)
+            sim = G @ G.T  # (M, M)
+            np.fill_diagonal(sim, 0.0)
+            best_cluster: list[int] = []
+            for ci in range(len(rem_indices)):
+                nbrs = [ci] + [cj for cj in range(len(rem_indices)) if sim[ci, cj] >= 0.42]
+                if len(nbrs) > len(best_cluster):
+                    best_cluster = nbrs
+            if len(best_cluster) < (4 if pass_k == 0 else 3):
+                break
+            work_indices = [rem_indices[ci] for ci in best_cluster]
+
+            sub_gx_a = gx_arr[work_indices]
+            sub_gy_a = gy_arr[work_indices]
+            sub_mag_a = mag_arr[work_indices]
 
             mgx = np.median(sub_gx_a, axis=0).astype(np.float32)
             mgy = np.median(sub_gy_a, axis=0).astype(np.float32)
@@ -773,9 +792,9 @@ def prepare_bug_hints_for_video(
             dot_all = sub_gx_a * mgx[None, :, :] + sub_gy_a * mgy[None, :, :]
             agree_frac = np.mean(dot_all > (smag[None, :, :] * 5.0), axis=0)
 
-            min_persist = 14.0 if pass_k == 0 else 20.0
-            min_cons = 0.44 if pass_k == 0 else 0.54
-            min_agree = 0.45 if pass_k == 0 else 0.50
+            min_persist = 14.0 if pass_k == 0 else 16.0
+            min_cons = 0.44 if pass_k == 0 else 0.48
+            min_agree = 0.55
             edge_bin = ((persist >= min_persist) & (cons >= min_cons) & (agree_frac >= min_agree)).astype(np.uint8)
             if ry == 0:
                 edge_bin[:6, :] = 0
@@ -816,18 +835,23 @@ def prepare_bug_hints_for_video(
             sub_gx = np.ascontiguousarray(mgx[ty0:ty1, tx0:tx1], dtype=np.float32)
             sub_gy = np.ascontiguousarray(mgy[ty0:ty1, tx0:tx1], dtype=np.float32)
 
-            # Classify which remaining frames had THIS overlay ON vs OFF (for Pass 1 peeling!)
+            # Remove ONLY this cluster's frames (and frames matching this exact template at corr >= 0.58)
+            # so overlapping secondary promos stay in `off_frames_k` for the next pass!
+            work_set = set(work_indices)
             m_bool = sub_mask > 32
             ref_sq = float(np.sum((sub_gx[m_bool] ** 2) + (sub_gy[m_bool] ** 2))) + 1e-5
             on_frames_k: list[int] = []
             off_frames_k: list[int] = []
             for fi in rem_indices:
+                if fi in work_set:
+                    on_frames_k.append(fi)
+                    continue
                 fgx = gx_arr[fi, ty0:ty1, tx0:tx1][m_bool]
                 fgy = gy_arr[fi, ty0:ty1, tx0:tx1][m_bool]
                 dot_f = float(np.sum(fgx * sub_gx[m_bool] + fgy * sub_gy[m_bool]))
                 cur_sq = float(np.sum(fgx * fgx + fgy * fgy)) + 1e-5
                 corr_f = dot_f / float(np.sqrt(cur_sq * ref_sq))
-                if corr_f >= 0.28:
+                if corr_f >= 0.58:
                     on_frames_k.append(fi)
                 else:
                     off_frames_k.append(fi)

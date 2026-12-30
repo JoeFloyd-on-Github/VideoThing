@@ -2455,6 +2455,27 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
     if plugin_chain is not None and not isinstance(plugin_chain, list):
         raise HTTPException(status_code=400, detail="plugin_chain must be a list")
 
+    # Enrich bug_removal step with this group's approved bug_blueprint (if available) so
+    # cosine-cluster peeling uses the exact approved corner boxes to separate swapped promos!
+    if isinstance(plugin_chain, list) and group_id:
+        bp_rep = db.get_diagnostic_report(group_id, "bug_blueprint")
+        if bp_rep:
+            from vidclean_ai.diagnostics import prepare_bug_hints_for_video
+            enriched_chain = []
+            for st in plugin_chain:
+                st_c = dict(st)
+                if st_c.get("id") == "bug_removal":
+                    p_c = dict(st_c.get("params") or {})
+                    if not p_c.get("bug_hints"):
+                        hints = prepare_bug_hints_for_video(
+                            video_path, bug_blueprint=bp_rep, compute_gpu=int(body.get("gpu_id", 0))
+                        )
+                        if hints:
+                            p_c["bug_hints"] = hints
+                    st_c["params"] = p_c
+                enriched_chain.append(st_c)
+            plugin_chain = enriched_chain
+
     try:
         return evaluate_video_with_params(
             video_path=video_path,

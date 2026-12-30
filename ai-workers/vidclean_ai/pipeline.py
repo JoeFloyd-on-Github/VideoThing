@@ -1583,6 +1583,26 @@ def run_group_pipeline(
                                 "vidclean_pipeline": chain_desc,
                             }
 
+                            # Enrich bug_removal step with this group's approved bug_blueprint (if available)
+                            if isinstance(chosen_chain, list) and any(st.get("id") == "bug_removal" for st in chosen_chain):
+                                bp_rep = db.get_diagnostic_report(group_id, "bug_blueprint")
+                                if bp_rep:
+                                    from .diagnostics import prepare_bug_hints_for_video
+                                    enriched_stage4 = []
+                                    for st in chosen_chain:
+                                        st_c = dict(st)
+                                        if st_c.get("id") == "bug_removal":
+                                            p_c = dict(st_c.get("params") or {})
+                                            if not p_c.get("bug_hints"):
+                                                hints = prepare_bug_hints_for_video(
+                                                    base_src_path, bug_blueprint=bp_rep, compute_gpu=0
+                                                )
+                                                if hints:
+                                                    p_c["bug_hints"] = hints
+                                            st_c["params"] = p_c
+                                        enriched_stage4.append(st_c)
+                                    chosen_chain = enriched_stage4
+
                             rem = gpu_store.remaster_chain_in_vram(
                                 base_src_path,
                                 keep_pairs,
