@@ -1,10 +1,15 @@
 #pragma once
 
 #include <stdint.h>
+#include "vidclean/plugin_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+// Register (or clear with nullptr) the Host AI Inpainting callback used by plugins
+// (e.g. bug_removal@4.0.0) for keyframe-sparse local-crop AI touch-ups.
+void vidclean_set_ai_inpaint_callback(VcHostAiInpaintFn cb, void* user_data);
 
 // Ingest a source media file from disk ONCE into the 3-Tier GPU-First Store
 // (Tier 1: GPU VRAM -> Tier 2: Host RAM -> Tier 3: Disk fallback).

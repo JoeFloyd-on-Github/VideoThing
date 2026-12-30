@@ -199,6 +199,13 @@ class GpuVideoStore:
             lib.vidclean_free_string.restype = None
 
             self._lib = lib
+            # Register bidirectional Host AI Touch-Up callback (Plugin <-> Host <-> Z-Image/Ollama)
+            try:
+                from .ai_touchup_host import AiTouchupHost
+                self._ai_touchup_host = AiTouchupHost()
+                self._ai_touchup_host.register(lib)
+            except Exception:
+                self._ai_touchup_host = None
         except Exception:
             self._lib = None
 

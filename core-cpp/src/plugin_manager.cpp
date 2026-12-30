@@ -55,6 +55,17 @@ PluginManager& PluginManager::instance() {
     return mgr;
 }
 
+void PluginManager::set_ai_inpaint_callback(VcHostAiInpaintFn cb, void* user_data) {
+    std::lock_guard<std::mutex> lk(mu_);
+    host_services_.struct_size = sizeof(VcHostServices);
+    host_services_.ai_inpaint = cb;
+    host_services_.user_data = user_data;
+}
+
+const VcHostServices* PluginManager::host_services() const {
+    return host_services_.ai_inpaint ? &host_services_ : nullptr;
+}
+
 std::string PluginManager::default_plugin_dir() {
     if (const char* env_dir = std::getenv("VIDCLEAN_PLUGIN_DIR")) {
         if (*env_dir) return std::string(env_dir);
@@ -546,6 +557,7 @@ bool PluginChainRunner::run_window_vram(
         req.output = stage_out;
         req.cuda_stream = nullptr;
         req.device_id = device_id_;
+        req.host_services = PluginManager::instance().host_services();
 
         VcProcessTelemetry tel{};
         int rc = st.plugin->process_fn(st.instance, &req, &tel);
@@ -803,6 +815,7 @@ bool PluginChainRunner::process_nv12_vram(
         req.output = stage_out;
         req.cuda_stream = nullptr;
         req.device_id = device_id_;
+        req.host_services = PluginManager::instance().host_services();
 
         VcProcessTelemetry tel{};
         int rc = st.plugin->process_fn(st.instance, &req, &tel);

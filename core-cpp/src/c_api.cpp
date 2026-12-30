@@ -25,6 +25,10 @@ char* dup_cstr(const std::string& s) {
 
 extern "C" {
 
+void vidclean_set_ai_inpaint_callback(VcHostAiInpaintFn cb, void* user_data) {
+    vidclean::PluginManager::instance().set_ai_inpaint_callback(cb, user_data);
+}
+
 int64_t vidclean_ingest_file(const char* path, int prefer_storage_gpu) {
     if (!path || !path[0]) return -1;
     return vidclean::TieredVideoStore::instance().ingest_file(path, prefer_storage_gpu);

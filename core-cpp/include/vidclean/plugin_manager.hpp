@@ -78,6 +78,10 @@ public:
     static std::vector<PluginChainStep> parse_chain_json(const std::string& chain_json);
     static std::string default_plugin_dir();
 
+    // Register / query bidirectional Host AI service callback for plugins
+    void set_ai_inpaint_callback(VcHostAiInpaintFn cb, void* user_data);
+    const VcHostServices* host_services() const;
+
 private:
     PluginManager() = default;
     ~PluginManager() = default;
@@ -85,6 +89,7 @@ private:
     mutable std::mutex mu_;
     std::vector<LoadedPlugin> plugins_;
     bool discovered_ = false;
+    VcHostServices host_services_{sizeof(VcHostServices), nullptr, nullptr};
 };
 
 // Executes a validated chain of versioned GPU processor plugins purely in GPU VRAM.

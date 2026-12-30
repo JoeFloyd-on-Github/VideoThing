@@ -21,6 +21,44 @@ typedef struct VcGpuFrameView {
     int64_t frame_index;
 } VcGpuFrameView;
 
+// Local crop + mask repaint request sent from a GPU plugin to the Host AI service
+typedef struct VcAiInpaintRequest {
+    const uint8_t* crop_bgr24;    // Host-memory BGR24 crop (crop_w * crop_h * 3)
+    const uint8_t* mask_u8;       // Host-memory binary mask (crop_w * crop_h; 255=repaint, 0=keep)
+    int crop_w;
+    int crop_h;
+    int frame_x0;                 // Top-left X in full frame
+    int frame_y0;                 // Top-left Y in full frame
+    int64_t frame_index;
+    double pts_sec;
+    float residual_score;         // Plugin's measured residual artifact energy
+    const char* prompt_hint;      // Optional guidance from plugin
+    const char* negative_hint;    // Optional negative prompt
+    int max_attempts;             // Max generate->check->refine rounds (e.g. 2)
+} VcAiInpaintRequest;
+
+typedef struct VcAiInpaintResponse {
+    uint8_t* out_bgr24;           // Caller-allocated BGR24 output buffer (crop_w * crop_h * 3)
+    int accepted;                 // 1 = AI output passed host quality check; 0 = rejected/unavailable
+    int attempts_used;            // How many generate->check->refine rounds ran
+    float quality_score;          // 0..1 host verifier score
+    char notes[256];              // Verifier feedback / model timing
+} VcAiInpaintResponse;
+
+typedef int (*VcHostAiInpaintFn)(
+    void* user_data,
+    const VcAiInpaintRequest* req,
+    VcAiInpaintResponse* resp
+);
+
+// Optional Host-provided bidirectional service callbacks (appended to VcProcessRequest
+// for 100% binary compatibility with existing ABI v1 plugins).
+typedef struct VcHostServices {
+    uint32_t struct_size;         // sizeof(VcHostServices)
+    VcHostAiInpaintFn ai_inpaint; // nullptr if AI touch-up disabled
+    void* user_data;
+} VcHostServices;
+
 // Multi-frame VRAM processing request passed from host to plugin.
 // `window[center_idx]` is the current frame; indices < center_idx are past frames
 // and indices > center_idx are future frames (up to plugin's declared lookback/lookahead).
@@ -31,6 +69,7 @@ typedef struct VcProcessRequest {
     VcGpuFrameView output;
     void* cuda_stream;  // cudaStream_t (nullptr = default stream)
     int device_id;
+    const VcHostServices* host_services; // Optional host callbacks (nullptr if none registered)
 } VcProcessRequest;
 
 // Per-frame telemetry returned by a processor plugin.
