@@ -315,15 +315,19 @@ Executed via [run_bug_regression.py](file:///home/jfloyd/GitHub/VideoThing/resea
 **TiVo Broadcast BUG — *Silver Bells* @ 300s (`v2.0.0` `-96.0%` vs. `v3.3.0` `-95.9%`, `73.5 fps`, `out_px=0`):**
 ![bug_removal v2 vs v3.3 on Silver Bells @ 300s](/home/jfloyd/.gemini/antigravity/brain/c0d14106-1455-4964-8e7e-86512729dad6/plugin_examples/bug_regression_v33/bug_reg_silver_bells_300s_tivo_broadcast.jpg)
 
-### 6.4 Next-Version (`v3.5` / `v4.0`) Template: Progressive-First & Keyframe-Sparse AI Touch-Up
-- **Progressive-First Rule (Enforced in `run_bug_regression.py`):** BUG removal operates significantly cleaner on progressive frames because combing teeth corrupt both Sobel presence correlation and Clone-Stamp patch matching. Interlaced broadcast sources (*A Boyfriend for Christmas*, *Silver Bells*, *The Good Witch's Gift*) must be fed progressive frames via `deinterlace@7.0.0 → bug_removal@3.4.0` (matching VidClean's stage order `100 → 650`).
-- **Short-lived promo bumper coverage (`boyfriend_2175s`):** Increase `prepare_bug_hints_for_video` probe density or add a fast post-commercial-break corner check so 15–30 second bumpers like *"Hallmark CHANNEL — The Heart of Christmas"* are always captured.
-- **Temporal Clone-Stamp Stabilization:** Smooth `(dx, dy)` offset fields across `(t-1, t, t+1)` to prevent subtle shimmer on long static shots.
-- **Tier 4 Fallback — Keyframe-Sparse Local-Crop AI Touch-Up + GPU Motion Tracking (for Unremovable / 1/3-Screen Banners):**
-  - When video-internal strategies (Inverse-Alpha + 49-Frame Temporal + YUV De-Glow + V2 Diffusion + Clone-Stamp) cannot remove an opaque overlay or 1/3-screen banner, extract **only the local BUG/banner crop + surrounding context** (`512×512` to `768×768`) + binary mask on **sparse keyframes** (e.g., 1–2 keyframes per shot / every scene cut or camera-pan break).
-  - Repaint only the masked crop using a kept-loaded local GPU model (e.g., `Z-Image-Turbo Q8_0` on P40 = `~9 s` per masked 512–768 px crop, per local `AI-Game-Asset-Creation-Engines/IMAGE_EDITING.md` benchmarks, or a fast dedicated inpainter like LaMa at `~0.08 s`/crop) with rim color matching.
-  - Propagate and blend the few AI-painted keyframe patches across all intermediate frames on the GPU via bidirectional optical-flow / tile-MV warping + illumination-aligned seam blending (`>100 fps`).
-  - **Strict Compute Budget Gate:** Enforce `max_ai_keyframes` (default `20` keyframes ≈ `~3 min` per 2-hour movie on P40 with `Z-Image-Turbo`, configurable upward only when near-perfection is explicitly requested) so AI touch-ups never turn a movie into a multi-hour render.
+### 6.4 `bug_removal@4.0.0` — Bidirectional Plugin ↔ Host ↔ AI Keyframe-Sparse Touch-Up & Wide-Context Banner Removal
+- **C ABI & Host Bridge:** [plugin_abi.h](file:///home/jfloyd/GitHub/VideoThing/core-cpp/include/vidclean/plugin_abi.h) (`VcHostServices`, `VcAiInpaintRequest/Response`), [bug_removal_v4.cu](file:///home/jfloyd/GitHub/VideoThing/core-cpp/plugins/bug_removal_v4.cu), [ai_touchup_host.py](file:///home/jfloyd/GitHub/VideoThing/ai-workers/vidclean_ai/ai_touchup_host.py).
+- **Two-AI Cooperation on GPU 1 (zero contention with GPU 0 video pipeline):**
+  1. `qwen3.5:9b` (`think=False`) inspects the **full wide-context frame** (`1024×576`) and writes a scene-specific visual continuation prompt describing the exact clothing, furniture, lighting, and depth of field above the banner.
+  2. `Z-Image-Turbo Q8_0` (`/sdapi/v1/img2img`, `steps=9`, `strength=0.68`) repaints only the masked region on top of a Telea pre-fill, followed by 6 px Lab rim color matching and 16 px Gaussian feathering (keeping the upper 70% of the 1080p frame 100% bit-exact).
+  3. `qwen3.5:9b` verifies `[BEFORE | AFTER]` quantitatively + visually and triggers prompt/strength refinement if needed.
+  4. On video clips (`bug_removal@4.0.0`), the plugin caches each AI keyframe in VRAM and warps/blends it across subsequent frames at `>100 fps` (`ai_kf=4/4, reused=236` on *Boyfriend* `605s`), capped by `max_ai_keyframes` (default `15`).
+
+**Wide-Context AI Banner Removal — *A Boyfriend for Christmas* @ 5706s (Full-Width Animated Banner, `q=0.95`, `drop=87%`, `rim=0.8`, `38.5s`):**
+![Wide-Context AI Banner Removal on Boyfriend 5706s](/home/jfloyd/.gemini/antigravity/brain/c0d14106-1455-4964-8e7e-86512729dad6/plugin_examples/ai_banners/comp_boyfriend_5706s_banner_v2.jpg)
+
+**Wide-Context AI Banner Removal — *The Good Witch's Gift* @ 1173s (1/3-Screen Animated Banner + Pop-Up Actor Cutout, `q=0.93`, `drop=77%`, `rim=0.5`, `38.2s`):**
+![Wide-Context AI Banner Removal on Good Witch 1173s](/home/jfloyd/.gemini/antigravity/brain/c0d14106-1455-4964-8e7e-86512729dad6/plugin_examples/ai_banners/comp_good_witch_1173s_banner_v2.jpg)
 
 ---
 

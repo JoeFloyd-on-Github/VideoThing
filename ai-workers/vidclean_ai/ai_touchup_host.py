@@ -80,15 +80,15 @@ def _encode_multipart(fields: dict[str, str], files: list[tuple[str, str, str, b
     return buf.getvalue(), f"multipart/form-data; boundary={boundary}"
 
 
-def _pad_to_64(img: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray, int, int]:
+def _pad_to_64(img: np.ndarray, mask: np.ndarray, max_dim: int = 1024) -> tuple[np.ndarray, np.ndarray, int, int]:
     h, w = img.shape[:2]
     tw = max(256, ((w + 63) // 64) * 64)
     th = max(256, ((h + 63) // 64) * 64)
-    # Cap max dimension at 768 so Z-Image-Turbo stays fast (~6-9s/keyframe on P40!)
-    if tw > 768 or th > 768:
-        scale = min(768.0 / tw, 768.0 / th)
-        tw = max(256, (int(tw * scale) // 64) * 64)
-        th = max(256, (int(th * scale) // 64) * 64)
+    # Allow up to 1024px on the long edge (e.g. 1024x576 full 16:9 context for lower-third banners!)
+    if tw > max_dim or th > max_dim:
+        scale = min(float(max_dim) / tw, float(max_dim) / th)
+        tw = max(256, (int(round(w * scale)) // 64) * 64)
+        th = max(256, (int(round(h * scale)) // 64) * 64)
         img_r = cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA)
         mask_r = cv2.resize(mask, (tw, th), interpolation=cv2.INTER_NEAREST)
         return img_r, mask_r, tw, th
@@ -233,6 +233,123 @@ class AiTouchupHost:
         score = max(0.0, min(1.0, 0.55 + 0.45 * drop - max(0.0, (rim_diff - 10.0) * 0.02)))
         return score, f"drop={drop*100:.0f}% rim={rim_diff:.1f}"
 
+    def describe_scene_for_inpaint(self, orig_bgr: np.ndarray, mask_u8: np.ndarray) -> str:
+        """Ask local Ollama vision model to look at the wide-context frame and describe what naturally
+        belongs behind the masked banner/BUG region (clothing, furniture, lighting, depth of field)."""
+        try:
+            vis = orig_bgr.copy()
+            # Light magenta tint over the masked region so the vision model sees exactly what will be repainted
+            m = mask_u8 > 127
+            vis[m] = (vis[m].astype(np.float32) * 0.55 + np.array([180, 40, 180], dtype=np.float32) * 0.45).astype(np.uint8)
+            h, w = vis.shape[:2]
+            if w > 960:
+                vis = cv2.resize(vis, (960, int(h * 960 / w)), interpolation=cv2.INTER_AREA)
+            ok, jpg = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 86])
+            if not ok:
+                return ""
+            b64 = base64.b64encode(jpg.tobytes()).decode("ascii")
+            payload = json.dumps({
+                "model": self.vision_model,
+                "stream": False,
+                "think": False,
+                "options": {"temperature": 0.15, "num_predict": 140},
+                "messages": [{
+                    "role": "user",
+                    "content": (
+                        "Look at this movie frame. The magenta-tinted region at the bottom is a TV promotional banner "
+                        "that we are erasing via inpainting. Look carefully at the UNMASKED scene above and around it "
+                        "(the person's clothes, furniture, table, walls, lighting, and camera blur). "
+                        "Write ONE concise image-generation prompt (max 35 words) describing ONLY the natural movie "
+                        "scene continuation that should fill the masked area so it matches seamlessly. "
+                        "Do NOT mention any banner, text, logo, or magenta tint."
+                    ),
+                    "images": [b64],
+                }],
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.ollama_url}/api/chat",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=45) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+            txt = ((resp.get("message") or {}).get("content") or "").strip().replace("\n", " ")
+            return txt[:300]
+        except Exception as e:
+            print(f"[AiTouchupHost] scene prompt err: {e}", flush=True)
+            return ""
+
+    def repaint_banner_with_context(
+        self,
+        full_bgr: np.ndarray,
+        banner_mask_u8: np.ndarray,
+        max_attempts: int = 3,
+        init_strength: float = 0.88,
+        debug_prefix: str = "",
+    ) -> dict[str, Any]:
+        """High-context AI banner removal: gives Z-Image-Turbo full-frame scene context (1024x576),
+        uses qwen3.5:9b to describe the surrounding scene, runs generate -> check -> improve loop,
+        and composites ONLY inside the feathered banner mask onto the native 1080p frame!"""
+        t0 = time.time()
+        # 1. Pre-fill the banner mask with fast OpenCV Telea so Z-Image doesn't see high-contrast banner text/bars!
+        init_clean = cv2.inpaint(full_bgr, banner_mask_u8, 7, cv2.INPAINT_TELEA)
+        # 2. Ask Vision AI to inspect the full frame and write a scene-accurate continuation prompt
+        scene_prompt = self.describe_scene_for_inpaint(full_bgr, banner_mask_u8)
+        base_prompt = (
+            (scene_prompt + " ") if scene_prompt else ""
+        ) + "Natural candid 35mm movie still seamlessly matching the exact lighting, color palette, and soft out-of-focus depth of field of the upper frame, with zero text, zero graphics, and zero new objects."
+        print(f"[BannerAI] scene_prompt: {scene_prompt}", flush=True)
+
+        best_full = None
+        best_score = -1.0
+        best_note = ""
+        cur_prompt = base_prompt
+        strength = init_strength
+
+        for attempt in range(1, max_attempts + 1):
+            seed = 7700 + attempt * 137
+            gen = self._call_sd_inpaint(init_clean, banner_mask_u8, cur_prompt, strength=strength, seed=seed, steps=9)
+            if gen is None:
+                best_note = "sd_server_unavailable"
+                break
+            gen = _rim_color_match(full_bgr, gen, banner_mask_u8)
+            # Composite ONLY inside the feathered banner mask so upper 70% of 1080p frame is 100% bit-exact!
+            m_soft = cv2.GaussianBlur((banner_mask_u8 > 127).astype(np.float32), (33, 33), 0.0)[:, :, None]
+            cand_full = np.clip(
+                full_bgr.astype(np.float32) * (1.0 - m_soft) + gen.astype(np.float32) * m_soft,
+                0.0, 255.0,
+            ).astype(np.uint8)
+
+            q_score, q_note = self._quant_check(full_bgr, cand_full, banner_mask_u8)
+            v_pass, v_score, v_issue, next_prompt = self._vision_check(full_bgr, cand_full, cur_prompt)
+            comb_score = 0.40 * q_score + 0.60 * v_score
+            print(
+                f"[BannerAI] attempt={attempt}/{max_attempts} q={q_score:.2f} v={v_score:.2f} "
+                f"pass={v_pass} ({q_note}; {v_issue})",
+                flush=True,
+            )
+            if debug_prefix:
+                cv2.imwrite(f"{debug_prefix}_a{attempt}.jpg", cand_full, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            if comb_score > best_score:
+                best_score = comb_score
+                best_full = cand_full
+                best_note = f"a={attempt} q={comb_score:.2f} {q_note} v={v_issue[:40]}"
+            if v_pass and comb_score >= 0.78:
+                break
+            cur_prompt = next_prompt if (next_prompt and next_prompt != cur_prompt) else (
+                base_prompt + " Completely smooth natural scene continuation, no invented people, no signs, no text, no artifacts."
+            )
+            strength = min(0.95, strength + 0.05)
+
+        return {
+            "accepted": best_full is not None,
+            "out_bgr": best_full if best_full is not None else full_bgr,
+            "quality_score": round(float(best_score), 3),
+            "scene_prompt": scene_prompt,
+            "notes": f"{best_note} ({time.time() - t0:.1f}s)",
+        }
+
     def _vision_check(self, orig_bgr: np.ndarray, gen_bgr: np.ndarray, prompt_used: str) -> tuple[bool, float, str, str]:
         """Ask local Ollama vision model to inspect [BEFORE | AFTER] and suggest refinements if needed."""
         if not self.enable_vision_check:
@@ -246,8 +363,9 @@ class AiTouchupHost:
             payload = json.dumps({
                 "model": self.vision_model,
                 "stream": False,
+                "think": False,
                 "format": "json",
-                "options": {"temperature": 0.1, "num_predict": 160},
+                "options": {"temperature": 0.1, "num_predict": 180},
                 "messages": [
                     {
                         "role": "user",
