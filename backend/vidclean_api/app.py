@@ -670,22 +670,8 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
 
     def _worker() -> None:
         try:
-            # Automatically index human-verified commercial cuts into Known Commercial Audio Fingerprint DB
-            try:
-                v0_c = (g.get("versions") or [{}])[0]
-                verified_ads = list(v0_c.get("commercials") or [])
-                if verified_ads and rec_paths:
-                    from vidclean_ai.commercial_fingerprints import index_verified_commercials
-                    index_verified_commercials(
-                        group_id,
-                        rec_paths[0],
-                        verified_ads,
-                        db,
-                        show_title=str(g.get("title") or ""),
-                        enqueue_ai=True,
-                    )
-            except Exception:
-                pass
+            # Start GPU mastering immediately (zero delay!) — commercial indexing & AI clip slicing
+            # runs asynchronously AFTER mastering finishes so it never blocks or contends with Stage 4.
             run_group_pipeline(
                 group_id=group_id,
                 title=g["title"],
@@ -696,6 +682,29 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
                 resume=True,
                 pause_before_stage4=False,
             )
+            # Post-master background indexing of human-verified commercial cuts into Known Commercial DB
+            v0_c = (g.get("versions") or [{}])[0]
+            verified_ads = list(v0_c.get("commercials") or [])
+            if verified_ads and rec_paths and _is_source_path_available(rec_paths[0]):
+                def _index_ads_bg() -> None:
+                    try:
+                        from vidclean_ai.commercial_fingerprints import index_verified_commercials
+                        index_verified_commercials(
+                            group_id,
+                            rec_paths[0],
+                            verified_ads,
+                            db,
+                            show_title=str(g.get("title") or ""),
+                            enqueue_ai=True,
+                        )
+                    except Exception as idx_exc:
+                        print(f"[stage4-post] background commercial indexing warning for {group_id}: {idx_exc}", flush=True)
+
+                threading.Thread(
+                    target=_index_ads_bg,
+                    name=f"vidclean-ad-index-{group_id}",
+                    daemon=True,
+                ).start()
         except Exception as exc:
             db.update_group_status(group_id, "FAILED", "failed", 0.0, last_error=str(exc))
 
