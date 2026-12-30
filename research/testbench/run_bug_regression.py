@@ -42,6 +42,7 @@ CASES: list[dict[str, Any]] = [
         "sample_sec": 603.0,
         "duration_sec": 4.0,
         "crop": (1344, 880, 1920, 1080),
+        "interlaced": True,
     },
     {
         "id": "ted_cooper_480s_dual_translucent",
@@ -78,6 +79,7 @@ CASES: list[dict[str, Any]] = [
         "sample_sec": 298.0,
         "duration_sec": 4.0,
         "crop": (1340, 860, 1860, 1075),
+        "interlaced": True,
     },
     # --- TIER 2: Hard / Unsolved Overlays (Banners, Animated, 1/3-Screen, Hashtags) ---
     {
@@ -88,6 +90,7 @@ CASES: list[dict[str, Any]] = [
         "sample_sec": 2173.0,
         "duration_sec": 4.0,
         "crop": (1344, 840, 1920, 1080),
+        "interlaced": True,
     },
     {
         "id": "silver_bells_45s_top_hashtag_credit",
@@ -206,21 +209,27 @@ def _ssim_gray(a_bgr: np.ndarray, b_bgr: np.ndarray) -> float:
 
 
 def run_one(store: GpuVideoStore, case: dict[str, Any], hints: list[dict[str, Any]], version: str) -> dict[str, Any]:
-    chain = [
-        {
-            "id": "bug_removal",
-            "version": version,
-            "params": {
-                "strength": 1.0,
-                "auto_discover": 0.0,
-                "temporal_weight": 1.0,
-                "deblend_detail": 1.0,
-                "clone_stamp": 1.0,
-                "self_check": 1.0,
-                "bug_hints": hints,
-            },
-        }
-    ]
+    chain: list[dict[str, Any]] = []
+    # BUG removal operates best on progressive frames: prepend deinterlace@7.0.0 on interlaced broadcast sources!
+    if case.get("interlaced"):
+        chain.append({
+            "id": "deinterlace",
+            "version": "7.0.0",
+            "params": {},
+        })
+    chain.append({
+        "id": "bug_removal",
+        "version": version,
+        "params": {
+            "strength": 1.0,
+            "auto_discover": 0.0,
+            "temporal_weight": 1.0,
+            "deblend_detail": 1.0,
+            "clone_stamp": 1.0,
+            "self_check": 1.0,
+            "bug_hints": hints,
+        },
+    })
     t0 = time.time()
     res = store.eval_chain_raw_vram(
         case["video"],

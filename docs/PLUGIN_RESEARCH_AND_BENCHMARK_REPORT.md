@@ -315,9 +315,15 @@ Executed via [run_bug_regression.py](file:///home/jfloyd/GitHub/VideoThing/resea
 **TiVo Broadcast BUG — *Silver Bells* @ 300s (`v2.0.0` `-96.0%` vs. `v3.3.0` `-95.9%`, `73.5 fps`, `out_px=0`):**
 ![bug_removal v2 vs v3.3 on Silver Bells @ 300s](/home/jfloyd/.gemini/antigravity/brain/c0d14106-1455-4964-8e7e-86512729dad6/plugin_examples/bug_regression_v33/bug_reg_silver_bells_300s_tivo_broadcast.jpg)
 
-### 6.4 Next-Version (`v3.4` / `v4.0`) Template
-- **Short-lived promo bumper coverage (`boyfriend_2175s`):** Increase `prepare_bug_hints_for_video` probe density or add a fast scene-change-triggered corner check so 15–30 second bumpers like *"Hallmark CHANNEL — The Heart of Christmas"* at `2175s` are always captured in the multi-overlay hint set.
-- **Temporal Clone-Stamp Stabilization:** Blend `(dx, dy)` offset fields smoothly across consecutive frames `(t-1, t, t+1)` to guarantee zero subtle shimmer on long static-camera shots with large opaque BUGs.
+### 6.4 Next-Version (`v3.5` / `v4.0`) Template: Progressive-First & Keyframe-Sparse AI Touch-Up
+- **Progressive-First Rule (Enforced in `run_bug_regression.py`):** BUG removal operates significantly cleaner on progressive frames because combing teeth corrupt both Sobel presence correlation and Clone-Stamp patch matching. Interlaced broadcast sources (*A Boyfriend for Christmas*, *Silver Bells*, *The Good Witch's Gift*) must be fed progressive frames via `deinterlace@7.0.0 → bug_removal@3.4.0` (matching VidClean's stage order `100 → 650`).
+- **Short-lived promo bumper coverage (`boyfriend_2175s`):** Increase `prepare_bug_hints_for_video` probe density or add a fast post-commercial-break corner check so 15–30 second bumpers like *"Hallmark CHANNEL — The Heart of Christmas"* are always captured.
+- **Temporal Clone-Stamp Stabilization:** Smooth `(dx, dy)` offset fields across `(t-1, t, t+1)` to prevent subtle shimmer on long static shots.
+- **Tier 4 Fallback — Keyframe-Sparse Local-Crop AI Touch-Up + GPU Motion Tracking (for Unremovable / 1/3-Screen Banners):**
+  - When video-internal strategies (Inverse-Alpha + 49-Frame Temporal + YUV De-Glow + V2 Diffusion + Clone-Stamp) cannot remove an opaque overlay or 1/3-screen banner, extract **only the local BUG/banner crop + surrounding context** (`512×512` to `768×768`) + binary mask on **sparse keyframes** (e.g., 1–2 keyframes per shot / every scene cut or camera-pan break).
+  - Repaint only the masked crop using a kept-loaded local GPU model (e.g., `Z-Image-Turbo Q8_0` on P40 = `~9 s` per masked 512–768 px crop, per local `AI-Game-Asset-Creation-Engines/IMAGE_EDITING.md` benchmarks, or a fast dedicated inpainter like LaMa at `~0.08 s`/crop) with rim color matching.
+  - Propagate and blend the few AI-painted keyframe patches across all intermediate frames on the GPU via bidirectional optical-flow / tile-MV warping + illumination-aligned seam blending (`>100 fps`).
+  - **Strict Compute Budget Gate:** Enforce `max_ai_keyframes` (default `20` keyframes ≈ `~3 min` per 2-hour movie on P40 with `Z-Image-Turbo`, configurable upward only when near-perfection is explicitly requested) so AI touch-ups never turn a movie into a multi-hour render.
 
 ---
 
