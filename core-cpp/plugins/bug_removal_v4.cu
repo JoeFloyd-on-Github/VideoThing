@@ -47,6 +47,8 @@ struct ActiveRoi {
     float est_alpha = 0.65f;
     float gate = 1.0f;
     int hint_idx = -1; // index into st->hints (-1 for unhinted auto_discover corner)
+    int slide_dx = 0;  // v4.2.0: per-frame horizontal slide offset for animated banners
+    int slide_dy = 0;  // v4.2.0: per-frame vertical slide offset for animated banners
 };
 
 struct BugRemovalState {
@@ -57,19 +59,22 @@ struct BugRemovalState {
     int distinct_scenes_seen = 0;
     int last_scene_frame = -1000;
 
-    // User-tunable parameters (self-calibrating defaults)
+    // User-tunable parameters (self-calibrating defaults — composable technique switches!)
     float strength        = 1.0f; // 0.0..1.5
     float auto_discover   = 0.0f; // 0.0..1.0 (off by default: VRAM multi-scene hint probe already scans all 4 corners!)
-    float temporal_weight = 1.0f; // 0.0..2.0
-    float deblend_detail  = 1.0f; // 0.0..1.5
-    float clone_stamp     = 1.0f; // 0.0..1.5 (adjacent exemplar patch-clone + X-Y edge blend for opaque/static-camera BUGs)
-    float ai_touchup      = 0.0f; // 0.0..1.0 (enable keyframe-sparse local-crop AI touch-up via Host callback)
+    float temporal_weight = 1.0f; // 0.0..2.0 (Stage 1: 49-frame bidirectional motion-compensated propagation)
+    float spatial_inpaint = 1.0f; // 0.0..1.0 (Stage 2: harmonic + structure-tensor anisotropic diffusion)
+    float deblend_detail  = 1.0f; // 0.0..1.5 (Stage 0/1: exact inverse-alpha de-blending for translucent BUGs)
+    float clone_stamp     = 1.0f; // 0.0..1.5 (Stage 2b: adjacent exemplar patch-clone + X-Y edge blend)
+    float seam_align      = 1.0f; // 0.0..1.0 (Stage 2c: v4.2.0 per-column vertical Y/U/V boundary seam alignment)
+    float ai_touchup      = 0.0f; // 0.0..1.0 (Stage 3: seam-gated keyframe-sparse local-crop AI touch-up via Host)
     int   max_ai_keyframes = 15;  // Hard per-movie AI keyframe budget cap (prevents multi-hour renders!)
     float self_check      = 1.0f; // 0.0..1.0 (post-removal heatmap verifier + pre-modified pixel restoration)
 
     int   ai_calls_used   = 0;
     int   ai_kf_reuses    = 0;
     float last_ai_quality = 0.0f;
+    float last_seam_err   = 0.0f;
 
     struct AiKeyframeSlot {
         bool valid = false;
@@ -380,13 +385,15 @@ __global__ void update_ema_and_discover_kernel(
     out_bin[idx] = disc;
 }
 
-// Kernel 2: Measure per-frame signed-gradient correlation inside a hinted BUG ROI (using per-hint local w*h buffers!)
+// Kernel 2: Measure per-frame signed-gradient correlation inside a hinted BUG/banner ROI
+// Supports (slide_dx, slide_dy) offsets for animated/sliding banners!
 __global__ void hint_presence_corr_kernel(
     const uint8_t* __restrict__ cur_y, int cur_stride,
     const uint8_t* __restrict__ hint_mask,
     const float* __restrict__ hint_gx,
     const float* __restrict__ hint_gy,
     int hx, int hy, int hw, int hh,
+    int slide_dx, int slide_dy,
     int w, int h,
     float* __restrict__ acc // [0]=dot, [1]=cur_sq, [2]=ref_sq, [3]=cnt
 ) {
@@ -394,8 +401,8 @@ __global__ void hint_presence_corr_kernel(
     int ry = blockIdx.y * blockDim.y + threadIdx.y;
     if (rx >= hw || ry >= hh) return;
 
-    int x = hx + rx;
-    int y = hy + ry;
+    int x = hx + slide_dx + rx;
+    int y = hy + slide_dy + ry;
     if (x < 1 || y < 1 || x >= w - 1 || y >= h - 1) return;
 
     int ridx = ry * hw + rx;
@@ -415,12 +422,13 @@ __global__ void hint_presence_corr_kernel(
     atomicAdd(&acc[3], 1.0f);
 }
 
-// Kernel 2b: Stamp a verified per-hint mask/grad into the active W*H scratch planes (zero overlap collision!)
+// Kernel 2b: Stamp a verified per-hint mask/grad into the active W*H scratch planes (supports slide_dx/dy!)
 __global__ void stamp_hint_into_scratch_kernel(
     const uint8_t* __restrict__ h_mask,
     const float* __restrict__ h_gx,
     const float* __restrict__ h_gy,
     int hx, int hy, int hw, int hh,
+    int slide_dx, int slide_dy,
     uint8_t* __restrict__ dst_mask,
     float* __restrict__ dst_gx,
     float* __restrict__ dst_gy,
@@ -432,8 +440,8 @@ __global__ void stamp_hint_into_scratch_kernel(
     if (x >= x1 || y >= y1 || x >= w || y >= h) return;
 
     int idx = y * w + x;
-    int rx = x - hx;
-    int ry = y - hy;
+    int rx = x - (hx + slide_dx);
+    int ry = y - (hy + slide_dy);
     if (h_mask && rx >= 0 && rx < hw && ry >= 0 && ry < hh) {
         int ridx = ry * hw + rx;
         dst_mask[idx] = h_mask[ridx];
@@ -1959,6 +1967,202 @@ __global__ void ai_kf_blend_uv_kernel(
     out_uv[uy * out_uv_stride + (ux << 1) + 1] = (uint8_t)lrintf(clampf(cv * (1.0f - eff) + kv * eff, 16.0f, 240.0f));
 }
 
+// ----------------------------------------------------------------------------
+// v4.2.0 Kernels: GPU-Native Per-Column Vertical Seam Alignment + Boundary Seam Detector
+// Runs 100% in GPU 0 VRAM (1 thread per column, <0.05 ms/frame):
+//   1. `columnwise_seam_align_y_kernel` / `_uv_kernel`: removes horizontal top/bottom
+//      luma & chroma bands across replaced BUG/banner regions by interpolating the
+//      exact per-column vertical boundary offset between top and bottom clean anchors.
+//   2. `measure_boundary_seam_kernel`: computes mean_abs & signed top/bottom seam
+//      discontinuity in VRAM to gate AI keyframe escalation & cache invalidation!
+// ----------------------------------------------------------------------------
+__global__ void columnwise_seam_align_y_kernel(
+    uint8_t* __restrict__ out_y, int out_stride,
+    const float* __restrict__ active_mask,
+    int x0, int y0, int x1, int y1,
+    int w, int h,
+    float seam_strength
+) {
+    int x = x0 + blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= x1 || x < 2 || x >= w - 2) return;
+
+    // Find top-most and bottom-most masked row in this column
+    int yt = -1, yb = -1;
+    for (int y = max(2, y0); y < min(h - 2, y1); ++y) {
+        if (active_mask[y * w + x] >= 0.25f) {
+            if (yt < 0) yt = y;
+            yb = y;
+        }
+    }
+    if (yt < 0 || (yb - yt) < 6) return;
+
+    // Sample 5px clean anchor above yt and 5px replaced band inside yt
+    float top_out = 0.0f, top_out_c = 0.0f;
+    float top_in  = 0.0f, top_in_c  = 0.0f;
+    for (int k = 1; k <= 5; ++k) {
+        int yo = yt - k - 1;
+        if (yo >= 2 && active_mask[yo * w + x] < 0.05f) {
+            top_out += (float)out_y[yo * out_stride + x];
+            top_out_c += 1.0f;
+        }
+        int yi = yt + k;
+        if (yi <= yb && active_mask[yi * w + x] >= 0.25f) {
+            top_in += (float)out_y[yi * out_stride + x];
+            top_in_c += 1.0f;
+        }
+    }
+    bool has_top = (top_out_c >= 2.0f && top_in_c >= 2.0f);
+    float d_top = has_top ? clampf((top_out / top_out_c) - (top_in / top_in_c), -18.0f, 18.0f) : 0.0f;
+
+    // Sample 5px clean anchor below yb and 5px replaced band inside yb
+    float bot_out = 0.0f, bot_out_c = 0.0f;
+    float bot_in  = 0.0f, bot_in_c  = 0.0f;
+    for (int k = 1; k <= 5; ++k) {
+        int yo = yb + k + 1;
+        if (yo < h - 4 && active_mask[yo * w + x] < 0.05f) {
+            bot_out += (float)out_y[yo * out_stride + x];
+            bot_out_c += 1.0f;
+        }
+        int yi = yb - k;
+        if (yi >= yt && active_mask[yi * w + x] >= 0.25f) {
+            bot_in += (float)out_y[yi * out_stride + x];
+            bot_in_c += 1.0f;
+        }
+    }
+    bool has_bot = (bot_out_c >= 2.0f && bot_in_c >= 2.0f);
+    float d_bot = has_bot ? clampf((bot_out / bot_out_c) - (bot_in / bot_in_c), -18.0f, 18.0f) : d_top;
+    if (!has_top && !has_bot) return;
+    if (!has_top) d_top = d_bot;
+
+    float gain = 0.72f * clampf(seam_strength, 0.0f, 1.0f);
+    float inv_span = 1.0f / (float)max(1, yb - yt);
+    for (int y = yt; y <= yb; ++y) {
+        float m = active_mask[y * w + x];
+        if (m < 0.08f) continue;
+        float frac = (float)(y - yt) * inv_span;
+        float delta = (d_top * (1.0f - frac) + d_bot * frac) * gain * clampf(m, 0.0f, 1.0f);
+        float v = (float)out_y[y * out_stride + x] + delta;
+        out_y[y * out_stride + x] = (uint8_t)lrintf(clampf(v, 16.0f, 235.0f));
+    }
+}
+
+__global__ void columnwise_seam_align_uv_kernel(
+    uint8_t* __restrict__ out_uv, int out_uv_stride,
+    const float* __restrict__ active_mask,
+    int ux0, int uy0, int ux1, int uy1,
+    int uw, int uh, int w, int h,
+    float seam_strength
+) {
+    int ux = ux0 + blockIdx.x * blockDim.x + threadIdx.x;
+    if (ux >= ux1 || ux < 1 || ux >= uw - 1) return;
+    int lx = min(w - 1, ux << 1);
+
+    int uyt = -1, uyb = -1;
+    for (int uy = max(1, uy0); uy < min(uh - 1, uy1); ++uy) {
+        int ly = min(h - 1, uy << 1);
+        if (active_mask[ly * w + lx] >= 0.25f) {
+            if (uyt < 0) uyt = uy;
+            uyb = uy;
+        }
+    }
+    if (uyt < 0 || (uyb - uyt) < 3) return;
+
+    float tu_o = 0.0f, tv_o = 0.0f, tc_o = 0.0f;
+    float tu_i = 0.0f, tv_i = 0.0f, tc_i = 0.0f;
+    for (int k = 1; k <= 3; ++k) {
+        int uyo = uyt - k - 1;
+        if (uyo >= 1 && active_mask[min(h - 1, uyo << 1) * w + lx] < 0.05f) {
+            tu_o += (float)out_uv[uyo * out_uv_stride + (ux << 1)];
+            tv_o += (float)out_uv[uyo * out_uv_stride + (ux << 1) + 1];
+            tc_o += 1.0f;
+        }
+        int uyi = uyt + k;
+        if (uyi <= uyb && active_mask[min(h - 1, uyi << 1) * w + lx] >= 0.25f) {
+            tu_i += (float)out_uv[uyi * out_uv_stride + (ux << 1)];
+            tv_i += (float)out_uv[uyi * out_uv_stride + (ux << 1) + 1];
+            tc_i += 1.0f;
+        }
+    }
+    bool has_top = (tc_o >= 1.5f && tc_i >= 1.5f);
+    float du_t = has_top ? clampf((tu_o / tc_o) - (tu_i / tc_i), -10.0f, 10.0f) : 0.0f;
+    float dv_t = has_top ? clampf((tv_o / tc_o) - (tv_i / tc_i), -10.0f, 10.0f) : 0.0f;
+
+    float bu_o = 0.0f, bv_o = 0.0f, bc_o = 0.0f;
+    float bu_i = 0.0f, bv_i = 0.0f, bc_i = 0.0f;
+    for (int k = 1; k <= 3; ++k) {
+        int uyo = uyb + k + 1;
+        if (uyo < uh - 2 && active_mask[min(h - 1, uyo << 1) * w + lx] < 0.05f) {
+            bu_o += (float)out_uv[uyo * out_uv_stride + (ux << 1)];
+            bv_o += (float)out_uv[uyo * out_uv_stride + (ux << 1) + 1];
+            bc_o += 1.0f;
+        }
+        int uyi = uyb - k;
+        if (uyi >= uyt && active_mask[min(h - 1, uyi << 1) * w + lx] >= 0.25f) {
+            bu_i += (float)out_uv[uyi * out_uv_stride + (ux << 1)];
+            bv_i += (float)out_uv[uyi * out_uv_stride + (ux << 1) + 1];
+            bc_i += 1.0f;
+        }
+    }
+    bool has_bot = (bc_o >= 1.5f && bc_i >= 1.5f);
+    float du_b = has_bot ? clampf((bu_o / bc_o) - (bu_i / bc_i), -10.0f, 10.0f) : du_t;
+    float dv_b = has_bot ? clampf((bv_o / bc_o) - (bv_i / bc_i), -10.0f, 10.0f) : dv_t;
+    if (!has_top && !has_bot) return;
+    if (!has_top) { du_t = du_b; dv_t = dv_b; }
+
+    float gain = 0.68f * clampf(seam_strength, 0.0f, 1.0f);
+    float inv_span = 1.0f / (float)max(1, uyb - uyt);
+    for (int uy = uyt; uy <= uyb; ++uy) {
+        float m = active_mask[min(h - 1, uy << 1) * w + lx];
+        if (m < 0.08f) continue;
+        float frac = (float)(uy - uyt) * inv_span;
+        float du = (du_t * (1.0f - frac) + du_b * frac) * gain * clampf(m, 0.0f, 1.0f);
+        float dv = (dv_t * (1.0f - frac) + dv_b * frac) * gain * clampf(m, 0.0f, 1.0f);
+        float u = (float)out_uv[uy * out_uv_stride + (ux << 1)] + du;
+        float v = (float)out_uv[uy * out_uv_stride + (ux << 1) + 1] + dv;
+        out_uv[uy * out_uv_stride + (ux << 1)]     = (uint8_t)lrintf(clampf(u, 16.0f, 240.0f));
+        out_uv[uy * out_uv_stride + (ux << 1) + 1] = (uint8_t)lrintf(clampf(v, 16.0f, 240.0f));
+    }
+}
+
+__global__ void measure_boundary_seam_kernel(
+    const uint8_t* __restrict__ out_y, int out_stride,
+    const float* __restrict__ active_mask,
+    int x0, int y0, int x1, int y1,
+    int w, int h,
+    float* __restrict__ acc // [0]=abs_sum, [1]=signed_sum, [2]=cnt
+) {
+    int x = x0 + (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    if (x >= x1 || x < 2 || x >= w - 2) return;
+
+    int yt = -1, yb = -1;
+    for (int y = max(2, y0); y < min(h - 2, y1); ++y) {
+        if (active_mask[y * w + x] >= 0.25f) {
+            if (yt < 0) yt = y;
+            yb = y;
+        }
+    }
+    if (yt < 0 || (yb - yt) < 6) return;
+
+    // Top edge jump
+    if (yt >= 6 && active_mask[(yt - 3) * w + x] < 0.05f && active_mask[(yt + 3) * w + x] >= 0.25f) {
+        float vo = 0.5f * ((float)out_y[(yt - 2) * out_stride + x] + (float)out_y[(yt - 4) * out_stride + x]);
+        float vi = 0.5f * ((float)out_y[(yt + 2) * out_stride + x] + (float)out_y[(yt + 4) * out_stride + x]);
+        float d = vo - vi;
+        atomicAdd(&acc[0], fabsf(d));
+        atomicAdd(&acc[1], d);
+        atomicAdd(&acc[2], 1.0f);
+    }
+    // Bottom edge jump
+    if (yb < h - 8 && active_mask[(yb + 3) * w + x] < 0.05f && active_mask[(yb - 3) * w + x] >= 0.25f) {
+        float vo = 0.5f * ((float)out_y[(yb + 2) * out_stride + x] + (float)out_y[(yb + 4) * out_stride + x]);
+        float vi = 0.5f * ((float)out_y[(yb - 2) * out_stride + x] + (float)out_y[(yb - 4) * out_stride + x]);
+        float d = vo - vi;
+        atomicAdd(&acc[0], fabsf(d));
+        atomicAdd(&acc[1], d);
+        atomicAdd(&acc[2], 1.0f);
+    }
+}
+
 // Host-side BT.709 NV12 <-> BGR24 local-crop helpers (only called on sparse AI keyframes!)
 static void nv12_crop_to_bgr24(
     const std::vector<uint8_t>& y_buf,
@@ -2186,10 +2390,12 @@ bool ensure_state_buffers(BugRemovalState* st, int w, int h) {
 static const char* kParamsSchemaJson = R"JSON([
   {"name":"strength","label":"BUG Removal Blend Strength","type":"float","min":0.0,"max":1.5,"step":0.05,"default":1.0,"description":"Overall blend strength of reconstructed pixels across detected BUG strokes"},
   {"name":"auto_discover","label":"Online Self-Discovery (Unhinted BUGs)","type":"float","min":0.0,"max":1.0,"step":0.1,"default":0.0,"description":"Optional real-time perimeter discovery across >=15 distinct scenes (off by default; full-movie VRAM hint probe already scans all 4 corners)"},
-  {"name":"temporal_weight","label":"Temporal Motion Propagation","type":"float","min":0.0,"max":2.0,"step":0.1,"default":1.0,"description":"Weight of 49-frame bidirectional motion-compensated clean background pixels"},
+  {"name":"temporal_weight","label":"Temporal Motion Propagation","type":"float","min":0.0,"max":2.0,"step":0.1,"default":1.0,"description":"Stage 1: Weight of 49-frame bidirectional motion-compensated clean background pixels"},
+  {"name":"spatial_inpaint","label":"Anisotropic Spatial Inpainting","type":"float","min":0.0,"max":1.0,"step":0.1,"default":1.0,"description":"Stage 2: Edge-directed harmonic + structure-tensor diffusion inside occluded regions"},
   {"name":"deblend_detail","label":"Transparent Detail Recovery","type":"float","min":0.0,"max":1.5,"step":0.1,"default":1.0,"description":"Recover underlying orthogonal fine texture through semi-transparent watermarks"},
-  {"name":"clone_stamp","label":"Adjacent Clone-Stamp + X-Y Blend","type":"float","min":0.0,"max":1.5,"step":0.1,"default":1.0,"description":"Clone coherent real texture from adjacent clean pixels onto opaque/static-camera BUGs with seamless X-Y edge blending"},
-  {"name":"ai_touchup","label":"Keyframe-Sparse AI Touch-Up","type":"float","min":0.0,"max":1.0,"step":1.0,"default":0.0,"description":"Call Host AI inpainting (Z-Image + Vision Verifier) on sparse local-crop keyframes and propagate via GPU motion tracking"},
+  {"name":"clone_stamp","label":"Adjacent Clone-Stamp + X-Y Blend","type":"float","min":0.0,"max":1.5,"step":0.1,"default":1.0,"description":"Stage 2b: Clone coherent real texture from adjacent clean pixels onto opaque/static-camera BUGs"},
+  {"name":"seam_align","label":"Per-Column Vertical Seam Alignment","type":"float","min":0.0,"max":1.0,"step":0.1,"default":1.0,"description":"Stage 2c: GPU per-column Y/U/V top-and-bottom edge alignment eliminating horizontal replacement bands"},
+  {"name":"ai_touchup","label":"Seam-Gated Sparse AI Touch-Up","type":"float","min":0.0,"max":1.0,"step":1.0,"default":0.0,"description":"Stage 3: Call Host AI inpainting on sparse keyframes only when boundary seam error exceeds threshold"},
   {"name":"max_ai_keyframes","label":"AI Keyframe Budget Cap","type":"float","min":0.0,"max":60.0,"step":1.0,"default":15.0,"description":"Hard per-movie limit on AI keyframe calls (prevents multi-hour renders)"},
   {"name":"self_check","label":"Post-Removal Heatmap Self-Check","type":"float","min":0.0,"max":1.0,"step":1.0,"default":1.0,"description":"Inspect post-removal diff heatmap and automatically restore original pixels for diffuse/non-BUG false positives"}
 ])JSON";
@@ -2205,11 +2411,11 @@ static const char* kCompatJson = R"JSON({
 static const VcPluginDescriptor kDescriptor = {
     VIDCLEAN_PLUGIN_ABI_VERSION,
     "bug_removal",
-    "4.1.0",
-    "Adaptive Multi-Strategy + Wide-Context Keyframe-Sparse AI Touch-Up BUG Remover (v4.1)",
+    "4.2.0",
+    "Composable Multi-Stage + GPU Seam-Aligned & Seam-Gated AI BUG/Banner Remover (v4.2)",
     "bug_removal",
     650,
-    "Triple-mode GPU BUG remover: (1) per-pixel inverse-alpha de-blending for semi-transparent logos, (2) 49-frame bidirectional motion-compensated temporal propagation, and (3) coherent GPU Exemplar Clone-Stamp + X-Y boundary-aligned texture/chroma blending for opaque and static-camera multi-color BUGs (eliminating flat diffusion blur).",
+    "Composable GPU BUG & banner remover: (1) inverse-alpha de-blending for translucent logos, (2) 49-frame bidirectional motion-compensated temporal propagation, (3) edge-directed spatial + coherent Clone-Stamp, (4) GPU per-column Y/U/V boundary seam alignment + slide-offset tracking, and (5) seam-gated keyframe-sparse wide-context AI touch-up.",
     24,
     24,
     1,
@@ -2231,8 +2437,10 @@ void* vidclean_plugin_create(int device_id, const char* params_json) {
     st->strength        = std::max(0.0f, std::min(1.5f, parse_json_float(params_json, "strength", 1.0f)));
     st->auto_discover   = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "auto_discover", 0.0f)));
     st->temporal_weight = std::max(0.0f, std::min(2.0f, parse_json_float(params_json, "temporal_weight", 1.0f)));
+    st->spatial_inpaint = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "spatial_inpaint", 1.0f)));
     st->deblend_detail  = std::max(0.0f, std::min(1.5f, parse_json_float(params_json, "deblend_detail", 1.0f)));
     st->clone_stamp      = std::max(0.0f, std::min(1.5f, parse_json_float(params_json, "clone_stamp", 1.0f)));
+    st->seam_align       = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "seam_align", 1.0f)));
     st->ai_touchup       = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "ai_touchup", 0.0f)));
     st->max_ai_keyframes = std::max(0, std::min(60, (int)std::lrintf(parse_json_float(params_json, "max_ai_keyframes", 15.0f))));
     st->self_check       = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "self_check", 1.0f)));
@@ -2350,21 +2558,50 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
         r.hint_idx = hi;
 
         // Per-frame signed-gradient presence verification using this hint's own independent VRAM template!
+        // For wide banner hints (w >= 30% frame width), also probes GPU slide-in/slide-out offsets!
         if (hint.has_grad_prior && hint.d_gx && hint.d_gy) {
-            cudaMemsetAsync(st->d_corr_acc, 0, 4 * sizeof(float), stream);
             dim3 hgrid((hint.w + 15) / 16, (hint.h + 15) / 16);
-            hint_presence_corr_kernel<<<hgrid, blk, 0, stream>>>(
-                cur.d_y, cur.y_stride,
-                hint.d_mask, hint.d_gx, hint.d_gy,
-                hint.x, hint.y, hint.w, hint.h, w, h,
-                st->d_corr_acc
-            );
-            float h_acc[4] = {0, 0, 0, 0};
-            cudaMemcpyAsync(h_acc, st->d_corr_acc, 4 * sizeof(float), cudaMemcpyDeviceToHost, stream);
-            cudaStreamSynchronize(stream);
-            float denom = sqrtf(std::max(1e-5f, h_acc[1] * h_acc[2]));
-            float corr = (h_acc[3] > 20.0f) ? (h_acc[0] / denom) : 0.0f;
-            float t = std::max(0.0f, std::min(1.0f, (corr - 0.16f) / 0.18f));
+            auto eval_slide = [&](int sdx, int sdy) -> float {
+                cudaMemsetAsync(st->d_corr_acc, 0, 4 * sizeof(float), stream);
+                hint_presence_corr_kernel<<<hgrid, blk, 0, stream>>>(
+                    cur.d_y, cur.y_stride,
+                    hint.d_mask, hint.d_gx, hint.d_gy,
+                    hint.x, hint.y, hint.w, hint.h,
+                    sdx, sdy, w, h,
+                    st->d_corr_acc
+                );
+                float h_acc[4] = {0, 0, 0, 0};
+                cudaMemcpyAsync(h_acc, st->d_corr_acc, 4 * sizeof(float), cudaMemcpyDeviceToHost, stream);
+                cudaStreamSynchronize(stream);
+                float denom = sqrtf(std::max(1e-5f, h_acc[1] * h_acc[2]));
+                return (h_acc[3] > 20.0f) ? (h_acc[0] / denom) : 0.0f;
+            };
+
+            float best_corr = eval_slide(0, 0);
+            int best_sdx = 0, best_sdy = 0;
+            if (hint.w >= (int)(w * 0.30f) && best_corr < 0.38f) {
+                const int cand_dy[5] = {16, 32, 56, 88, 128};
+                const int cand_dx[4] = {-48, 48, -96, 96};
+                for (int dy : cand_dy) {
+                    float c = eval_slide(0, dy);
+                    if (c > best_corr) { best_corr = c; best_sdx = 0; best_sdy = dy; }
+                }
+                if (best_corr < 0.38f) {
+                    for (int dx : cand_dx) {
+                        float c = eval_slide(dx, 0);
+                        if (c > best_corr) { best_corr = c; best_sdx = dx; best_sdy = 0; }
+                    }
+                }
+            }
+            r.slide_dx = best_sdx;
+            r.slide_dy = best_sdy;
+            if (best_sdx != 0 || best_sdy != 0) {
+                r.x0 = std::max(0, hint.x + best_sdx - 12);
+                r.y0 = std::max(0, hint.y + best_sdy - 12);
+                r.x1 = std::min(w, hint.x + best_sdx + hint.w + 12);
+                r.y1 = std::min(h, hint.y + best_sdy + hint.h + 12);
+            }
+            float t = std::max(0.0f, std::min(1.0f, (best_corr - 0.16f) / 0.18f));
             r.gate = t * t * (3.0f - 2.0f * t);
         }
         if (r.gate > 0.02f) {
@@ -2425,18 +2662,19 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
 
         dim3 rgrid((rw + 15) / 16, (rh + 15) / 16);
 
-        // 3a. Stamp this ROI's own independent per-hint mask/grad into scratch (zero overlap collision!)
+        // 3a. Stamp this ROI's own independent per-hint mask/grad into scratch (supports slide_dx/dy!)
         if (r.hint_idx >= 0 && r.hint_idx < (int)st->hints.size()) {
             const auto& h_ref = st->hints[r.hint_idx];
             stamp_hint_into_scratch_kernel<<<rgrid, blk, 0, stream>>>(
                 h_ref.d_mask, h_ref.d_gx, h_ref.d_gy,
                 h_ref.x, h_ref.y, h_ref.w, h_ref.h,
+                r.slide_dx, r.slide_dy,
                 st->d_hint_mask, st->d_hint_gx, st->d_hint_gy,
                 r.x0, r.y0, r.x1, r.y1, w, h
             );
         } else {
             stamp_hint_into_scratch_kernel<<<rgrid, blk, 0, stream>>>(
-                nullptr, nullptr, nullptr, 0, 0, 0, 0,
+                nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0,
                 st->d_hint_mask, st->d_hint_gx, st->d_hint_gy,
                 r.x0, r.y0, r.x1, r.y1, w, h
             );
@@ -2585,30 +2823,32 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
             st->d_work_y0, st->d_work_y1
         );
 
-        // 32 harmonic relaxation iterations for smooth boundary anchoring
-        for (int it = 0; it < 32; ++it) {
-            float* s_ptr = (it % 2 == 0) ? st->d_work_y0 : st->d_work_y1;
-            float* d_ptr = (it % 2 == 0) ? st->d_work_y1 : st->d_work_y0;
-            harmonic_step_y_kernel<<<rgrid, blk, 0, stream>>>(
-                s_ptr, d_ptr, st->d_active_mask, r.x0, r.y0, r.x1, r.y1, w, h
-            );
-        }
+        if (st->spatial_inpaint > 0.05f) {
+            // 32 harmonic relaxation iterations for smooth boundary anchoring
+            for (int it = 0; it < 32; ++it) {
+                float* s_ptr = (it % 2 == 0) ? st->d_work_y0 : st->d_work_y1;
+                float* d_ptr = (it % 2 == 0) ? st->d_work_y1 : st->d_work_y0;
+                harmonic_step_y_kernel<<<rgrid, blk, 0, stream>>>(
+                    s_ptr, d_ptr, st->d_active_mask, r.x0, r.y0, r.x1, r.y1, w, h
+                );
+            }
 
-        // Structure tensor orientation field
-        structure_tensor_roi_kernel<<<rgrid, blk, 0, stream>>>(
-            st->d_work_y0, st->d_tx, st->d_ty, st->d_coh,
-            r.x0, r.y0, r.x1, r.y1, w, h
-        );
-
-        // 28 anisotropic edge-directed iterations along isophotes -> smooth X-Y boundary-anchored illumination guide
-        for (int it = 0; it < 28; ++it) {
-            float* s_ptr = (it % 2 == 0) ? st->d_work_y0 : st->d_work_y1;
-            float* d_ptr = (it % 2 == 0) ? st->d_work_y1 : st->d_work_y0;
-            anisotropic_step_y_kernel<<<rgrid, blk, 0, stream>>>(
-                s_ptr, d_ptr, st->d_active_mask,
-                st->d_tx, st->d_ty, st->d_coh,
+            // Structure tensor orientation field
+            structure_tensor_roi_kernel<<<rgrid, blk, 0, stream>>>(
+                st->d_work_y0, st->d_tx, st->d_ty, st->d_coh,
                 r.x0, r.y0, r.x1, r.y1, w, h
             );
+
+            // 28 anisotropic edge-directed iterations along isophotes -> smooth X-Y boundary-anchored illumination guide
+            for (int it = 0; it < 28; ++it) {
+                float* s_ptr = (it % 2 == 0) ? st->d_work_y0 : st->d_work_y1;
+                float* d_ptr = (it % 2 == 0) ? st->d_work_y1 : st->d_work_y0;
+                anisotropic_step_y_kernel<<<rgrid, blk, 0, stream>>>(
+                    s_ptr, d_ptr, st->d_active_mask,
+                    st->d_tx, st->d_ty, st->d_coh,
+                    r.x0, r.y0, r.x1, r.y1, w, h
+                );
+            }
         }
 
         // 5b. Pre-solve Chroma UV Harmonic Guide BEFORE Clone-Stamp so Clone-Stamp matches BOTH Luma AND Chroma!
@@ -2757,10 +2997,60 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
             );
         }
 
-        // 7b (v4.0.0): Keyframe-Sparse Local-Crop AI Touch-Up + GPU Motion-Tracked Propagation
-        //     Only runs on opaque ROIs when `ai_touchup > 0.5` and Host registered `host_services->ai_inpaint`.
+        // 7a (v4.2.0): GPU Per-Column Vertical Y/U/V Seam Alignment (for opaque BUGs & wide banners!)
+        //     Eliminates horizontal dark/bright/color banding across top & bottom borders in <0.05ms in VRAM.
+        auto run_gpu_seam_align = [&]() {
+            if (will_use_inv_alpha || st->seam_align <= 0.05f) return;
+            int col_blocks = (rw + 127) / 128;
+            columnwise_seam_align_y_kernel<<<col_blocks, 128, 0, stream>>>(
+                req->output.d_y, req->output.y_stride,
+                st->d_active_mask,
+                r.x0, r.y0, r.x1, r.y1, w, h,
+                st->seam_align
+            );
+            if (req->output.d_uv && urw >= 4) {
+                int ucol_blocks = (urw + 127) / 128;
+                columnwise_seam_align_uv_kernel<<<ucol_blocks, 128, 0, stream>>>(
+                    req->output.d_uv, req->output.uv_stride,
+                    st->d_active_mask,
+                    ux0, uy0, ux1, uy1, uw, uh, w, h,
+                    st->seam_align
+                );
+            }
+        };
+        auto measure_gpu_seam = [&](float& out_abs, float& out_signed) {
+            cudaMemsetAsync(st->d_corr_acc, 0, 3 * sizeof(float), stream);
+            int mblocks = ((rw / 2) + 127) / 128;
+            measure_boundary_seam_kernel<<<std::max(1, mblocks), 128, 0, stream>>>(
+                req->output.d_y, req->output.y_stride,
+                st->d_active_mask,
+                r.x0, r.y0, r.x1, r.y1, w, h,
+                st->d_corr_acc
+            );
+            float h_sm[3] = {0, 0, 0};
+            cudaMemcpyAsync(h_sm, st->d_corr_acc, 3 * sizeof(float), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            if (h_sm[2] >= 4.0f) {
+                out_abs = h_sm[0] / h_sm[2];
+                out_signed = h_sm[1] / h_sm[2];
+            } else {
+                out_abs = 0.0f;
+                out_signed = 0.0f;
+            }
+        };
+
+        run_gpu_seam_align();
+        float base_seam_abs = 0.0f, base_seam_signed = 0.0f;
+        if (!will_use_inv_alpha) {
+            measure_gpu_seam(base_seam_abs, base_seam_signed);
+            st->last_seam_err = base_seam_abs;
+        }
+
+        // 7b (v4.0.0 -> v4.2.0): Seam-Gated Keyframe-Sparse Local-Crop AI Touch-Up + GPU Motion-Tracked Propagation
+        //     Only escalates to Host AI when cheaper GPU stages leave a visible seam or large opaque gap!
         int roi_slot = (r.hint_idx >= 0 && r.hint_idx < kMaxRois) ? r.hint_idx : 0;
-        if (!will_use_inv_alpha && st->ai_touchup > 0.5f &&
+        bool need_ai_escalation = (base_seam_abs >= 4.5f || std::fabs(base_seam_signed) >= 2.5f || (rw * rh) >= 40000);
+        if (!will_use_inv_alpha && st->ai_touchup > 0.5f && need_ai_escalation &&
             req->host_services && req->host_services->ai_inpaint) {
             auto& kf = st->ai_kfs[roi_slot];
             bool reused_kf = false;
@@ -2888,6 +3178,17 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
                         best_mdx, best_mdy, st->ai_touchup
                     );
                 }
+                // Re-run GPU per-column seam alignment after AI patch blend so AI patch matches frame lighting!
+                run_gpu_seam_align();
+                float post_ai_abs = 0.0f, post_ai_signed = 0.0f;
+                measure_gpu_seam(post_ai_abs, post_ai_signed);
+                st->last_seam_err = post_ai_abs;
+                // If a reused cached AI keyframe shows a consistent top/bottom seam mismatch, invalidate it
+                // so the next frame triggers a fresh AI keyframe!
+                if (reused_kf && kf.kf_frame < st->frames_seen - 1 &&
+                    (post_ai_abs > 9.0f || std::fabs(post_ai_signed) > 5.5f)) {
+                    kf.valid = false;
+                }
             }
         }
 
@@ -2952,8 +3253,9 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
         out_telemetry->primary_metric = (float)active_hints;
         std::snprintf(
             out_telemetry->notes, sizeof(out_telemetry->notes),
-            "BugRemoval[rois=%zu active_hints=%d/%zu restored=%d ai_kf=%d/%d reused=%d q=%.2f win=%df]",
+            "BugRemoval[rois=%zu active_hints=%d/%zu restored=%d seam=%.1f ai_kf=%d/%d reused=%d q=%.2f win=%df]",
             rois.size(), active_hints, st->hints.size(), reverted_rois,
+            st->last_seam_err,
             st->ai_calls_used, st->max_ai_keyframes, st->ai_kf_reuses, st->last_ai_quality, req->window_len
         );
     }
