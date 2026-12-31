@@ -1498,7 +1498,46 @@
         "banner_mask_pct": 1.8
       },
       "mined_at": 1798679657
+    },
+    {
+      "clip_id": "keller_vacation_2025_hallmarkplus_qr_banner_5129s",
+      "category": "banner_removal_failed",
+      "source_name": "A Keller Christmas Vacation.mp4",
+      "source_path": "/home/jfloyd/Desktop/2025/A Keller Christmas Vacation.mp4",
+      "source_timestamp_sec": 5117.0,
+      "peak_banner_sec_in_clip": 12.8,
+      "peak_banner_sec_in_source": 5129.8,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/keller_vacation_2025_hallmarkplus_qr_banner_5129s.mp4",
+      "duration_sec": 22.03,
+      "reason": "FAILED BANNER REMOVAL BENCHMARK: Opaque full-width purple Hallmark+ 'Second Chance Love' promo bar + separate high-contrast white QR code box (banner_removal@0.1.0 only smears interior text into purple and leaves the solid purple bar and right-hand QR box intact).",
+      "ground_truth": {
+        "banner_active_clip_sec": [6.5, 19.7],
+        "purple_bar_bbox_px": [72, 855, 1406, 189],
+        "qr_box_bbox_px": [1472, 845, 182, 196],
+        "combined_bbox_px": [72, 845, 1582, 199],
+        "expected_status": "known_failed_baseline_v0.1.0"
+      },
+      "baseline": {
+        "width": 1920,
+        "height": 1080,
+        "fps": 60.0,
+        "field_order": "progressive",
+        "banner_removal_v0_1_0": {
+          "status": "FAILED",
+          "fps": 113.2,
+          "detected_bbox_px": [57, 843, 1452, 213],
+          "full_mask_coverage_pct": 56.5,
+          "purple_mask_coverage_pct": 62.0,
+          "qr_mask_coverage_pct": 16.66,
+          "purple_bar_removed_pct": 28.95,
+          "qr_box_removed_pct": 36.14,
+          "edge_energy_reduction_pct": 83.22,
+          "boundary_seam_l1": 7.78,
+          "outside_leak_px": 0
+        }
+      },
+      "mined_at": 1798750800
     }
   ],
-  "updated_at": 1798138098
+  "updated_at": 1798750800
 }
