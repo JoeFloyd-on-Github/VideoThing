@@ -705,9 +705,16 @@ class ComSkipBlocksDetector(BaseDetectorPlugin):
                         end_cp = best_end
                 else:
                     near_e_t, near_e_cp = _snap_edge_to_cutpoint(re_, cutpoints, 6.0, 11.0, prefer_hard=True)
+                    near_is_strong_at_end = bool(
+                        near_e_cp is not None
+                        and near_e_cp.is_hard_splice
+                        and abs(near_e_t - re_) <= 10.0
+                        and (near_e_t - start_t) <= 325.0
+                    )
+                    inward_span = 52.0 if near_is_strong_at_end else 62.0
                     inward_e_cps = [
                         c for c in cutpoints
-                        if max(start_t + 150.0, re_ - 52.0) <= c.t < (re_ - 3.0)
+                        if max(start_t + 150.0, re_ - inward_span) <= c.t < (re_ - 3.0)
                         and (c.is_hard_splice or (c.has_soft_sil and c.has_black) or (c.has_soft_sil and (re_ - c.t) <= 22.0))
                     ]
 
@@ -742,12 +749,6 @@ class ComSkipBlocksDetector(BaseDetectorPlugin):
                             - 0.005 * (re_ - c.t),
                         )
 
-                    near_is_strong_at_end = bool(
-                        near_e_cp is not None
-                        and near_e_cp.is_hard_splice
-                        and abs(near_e_t - re_) <= 10.0
-                        and (near_e_t - start_t) <= 325.0
-                    )
                     if best_ie is not None and (
                         (not near_is_strong_at_end)
                         or (tv_t is not None and 0.0 <= (tv_t - best_ie.t) <= 14.0)

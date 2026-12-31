@@ -1822,10 +1822,16 @@ def recheck_group_commercials(group_id: str, body: dict[str, Any] | None = None)
     - Explains for each saved cut whether it is confirmed, drifted/warning, or unconfirmed,
       and lists any missed commercial breaks found by the fresh scan.
     """
+    from vidclean_ai.comdetect_plugins import DetectorContext, get_comdetect_registry
     from vidclean_ai.gpu_store import GpuVideoStore
 
     body = body or {}
     replace_cuts = bool(body.get("replace_cuts", False))
+    detector_specs = body.get("detector_specs")
+    resolver_id = str(body.get("resolver_id") or "ad_resolver")
+    resolver_version = str(body.get("resolver_version") or "latest")
+    run_parallel = bool(body.get("parallel", True))
+
     g = db.load_full_group_state(group_id)
     if not g or not (g.get("versions") or []):
         raise HTTPException(status_code=404, detail="Group or source video not found")
@@ -1844,26 +1850,35 @@ def recheck_group_commercials(group_id: str, body: dict[str, Any] | None = None)
         raise HTTPException(status_code=503, detail="GPU VRAM commercial detector is unavailable")
 
     dump_path = str(Path(g["work_dir"]) / "comdetect_features.json")
-    raw = store.comdetect_from_vram(src_path, compute_gpu=0, dump_features_path=dump_path)
-    detected_breaks = list(raw.get("breaks") or [])
-    det_dur = float(raw.get("duration_sec") or 0.0)
+    dur_hint = float((v0.get("stream") or {}).get("duration_sec") or 0.0)
+    ctx = DetectorContext(
+        video_path=src_path,
+        duration_sec=dur_hint if dur_hint > 0 else 7200.0,
+        group_id=group_id,
+        db=db,
+        gpu_id=0,
+        dump_features_path=dump_path,
+    )
+    reg = get_comdetect_registry()
+    plugin_res = reg.run_pipeline(
+        ctx,
+        detector_specs=detector_specs if isinstance(detector_specs, list) and detector_specs else None,
+        resolver_id=resolver_id,
+        resolver_version=resolver_version,
+        persist_reports=True,
+        parallel=run_parallel,
+    )
+    raw = ctx.shared.get("comdetect_raw") or {}
+    sf = ctx.shared.get("stream_features")
+    detected_breaks = list(plugin_res.get("commercials") or [])
+    det_dur = float((sf.duration_sec if sf is not None else 0.0) or raw.get("duration_sec") or dur_hint or 0.0)
     dom_bug = str(raw.get("dominant_bug_name") or "none")
-
-    # Enhance fresh detections with Known Commercial Audio Fingerprint DB matches
-    fp_match_summary: dict[str, Any] = {"snapped_breaks": 0, "rescued_breaks": 0, "matched_spots": 0}
-    try:
-        if int(db.get_commercial_fp_stats().get("total_spots") or 0) > 0:
-            from vidclean_ai.commercial_fingerprints import (
-                apply_commercial_fingerprint_matches,
-                match_known_commercials_in_video,
-            )
-            m_res = match_known_commercials_in_video(src_path, db, duration_sec=det_dur or 10800.0)
-            if m_res.get("matched_spots"):
-                detected_breaks, fp_match_summary = apply_commercial_fingerprint_matches(
-                    detected_breaks, m_res["matched_spots"]
-                )
-    except Exception:
-        pass
+    rmeta = plugin_res.get("resolver_meta") or {}
+    fp_match_summary: dict[str, Any] = {
+        "snapped_breaks": int(rmeta.get("fp_pinned_breaks") or 0),
+        "rescued_breaks": sum(1 for c in detected_breaks if c.get("origin") == "fingerprint"),
+        "matched_spots": sum(len(c.get("fp_match_ids") or []) for c in detected_breaks),
+    }
 
     # Compare saved cuts against fresh GPU detections
     matched_det_indices: set[int] = set()
@@ -1975,7 +1990,15 @@ def recheck_group_commercials(group_id: str, body: dict[str, Any] | None = None)
                 "end_sec": de,
                 "duration_sec": round(de - ds, 3),
                 "confidence": float(dbk.get("confidence", 0.9)),
-                "signals": dbk,
+                "origin": dbk.get("origin") or "adjudicated",
+                "needs_review": bool(dbk.get("needs_review", False)),
+                "detectors_agreed": dbk.get("detectors_agreed") or [],
+                "pinned_by": dbk.get("pinned_by") or {},
+                "fp_match_ids": dbk.get("fp_match_ids") or [],
+                "disagreements": dbk.get("disagreements") or [],
+                "adjudication": dbk.get("adjudication") or {},
+                "reasoning": dbk.get("reasoning", ""),
+                "signals": dbk.get("signals") or {},
             })
         dur_ref = det_dur or float((v0.get("stream") or {}).get("duration_sec") or 0.0)
         segs = []
@@ -1989,13 +2012,14 @@ def recheck_group_commercials(group_id: str, body: dict[str, Any] | None = None)
         db.update_version_commercials(group_id, v0["version_id"], new_comms, segs)
 
     all_ok = (warning_cnt == 0 and unconfirmed_cnt == 0 and len(missed_breaks) == 0)
+    det_names = ", ".join(plugin_res.get("participating_break_detectors") or ["comskip_blocks", "ad_dp_solver"])
     if len(saved_cuts) == 0 and len(detected_breaks) == 0:
-        headline = f"Verified: 0 commercial breaks detected across {det_dur:.0f}s (commercial-free recording, BUG={dom_bug})."
+        headline = f"Verified: 0 commercial breaks detected by parallel ensemble ({det_names}) across {det_dur:.0f}s."
     elif all_ok:
-        headline = f"All {confirmed_cnt} saved commercial cuts confirmed by fresh GPU scan ({det_dur:.0f}s, BUG={dom_bug})."
+        headline = f"All {confirmed_cnt} saved cuts confirmed by parallel ensemble ({det_names} -> {rmeta.get('resolver', 'ad_resolver@3.0.0')})."
     else:
         headline = (
-            f"GPU scan ({det_dur:.0f}s, BUG={dom_bug}) found {len(detected_breaks)} breaks: "
+            f"Parallel ensemble ({det_names}) adjudicated {len(detected_breaks)} breaks: "
             f"{confirmed_cnt} confirmed, {warning_cnt} boundary warnings, {unconfirmed_cnt} unconfirmed, {len(missed_breaks)} missed."
         )
 
@@ -2013,11 +2037,17 @@ def recheck_group_commercials(group_id: str, body: dict[str, Any] | None = None)
             "missed_count": len(missed_breaks),
             "source_duration_sec": round(det_dur, 2),
             "dominant_bug_corner": dom_bug,
-            "elapsed_sec": round(float(raw.get("elapsed_sec") or 0.0), 2),
+            "elapsed_sec": round(float(plugin_res.get("plugin_pipeline_elapsed_sec") or 0.0), 2),
             "fingerprint_match_summary": fp_match_summary,
+            "participating_break_detectors": plugin_res.get("participating_break_detectors") or [],
+            "adjudication_counts": rmeta.get("adjudication_counts") or {},
         },
         "saved_cut_reports": saved_reports,
         "missed_breaks": missed_breaks,
+        "adjudication_audit": plugin_res.get("adjudication_audit") or [],
+        "pending_candidates": plugin_res.get("pending_candidates") or [],
+        "detector_runs": plugin_res.get("detector_runs") or [],
+        "resolver_meta": rmeta,
     }
     db.save_artifact(group_id, "comdetect_recheck", report)
     return report
@@ -3141,10 +3171,13 @@ def get_group_stream_bugs(group_id: str) -> dict[str, Any]:
 @app.post("/api/groups/{group_id}/re-resolve")
 def re_resolve_group_commercials(group_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
     """
-    Re-run any commercial resolver plugin on a group's persisted detector reports
-    in milliseconds WITHOUT rescanning the video!
+    Re-run any commercial adjudicator / resolver plugin (default `ad_resolver@3.0.0`) on a group's
+    persisted detector reports in milliseconds WITHOUT rescanning the video!
+    Optionally loads persisted `comdetect_features.json` for full automated rubric scoring and
+    applies the newly adjudicated cuts when `apply_cuts=True`.
     """
     from vidclean_ai.comdetect_plugins import DetectorContext, DetectorReport, get_comdetect_registry
+    from vidclean_ai.comdetect_plugins.feature_bus import StreamFeatures
 
     opts = body or {}
     g = db.load_full_group_state(group_id)
@@ -3156,18 +3189,37 @@ def re_resolve_group_commercials(group_id: str, body: dict[str, Any] | None = No
         raise HTTPException(status_code=400, detail="No persisted detector reports for this group yet")
 
     enabled_detectors = opts.get("detectors")
+    participating_break_detectors: list[str] | None = None
     if isinstance(enabled_detectors, list) and enabled_detectors:
         allowed = {str(d) for d in enabled_detectors}
-        raw_reports = [r for r in raw_reports if r["detector"] in allowed]
+        # Always retain atomic Stage-1 signal cutpoints for rubric boundary scoring
+        sig_keep = {"ad_black_fade", "ad_audio_silence_ch", "ad_logo", "ad_aspect_cc", "ad_scene_cadence", "ad_fade_audio"}
+        raw_reports = [r for r in raw_reports if r["detector"] in allowed or r["detector"] in sig_keep]
+        participating_break_detectors = [d for d in enabled_detectors if d not in sig_keep and d != "ad_fingerprint"]
 
     v0 = g["versions"][0]
     dur = float((v0.get("stream") or {}).get("duration_sec") or 0.0)
+    shared: dict[str, Any] = {}
+    if participating_break_detectors is not None:
+        shared["participating_break_detectors"] = participating_break_detectors
+
+    # Hydrate cached StreamFeatures if present (instant rubric scoring with zero video decoding!)
+    feat_path = Path(g["work_dir"]) / "comdetect_features.json"
+    if feat_path.exists():
+        try:
+            shared["stream_features"] = StreamFeatures.from_file(feat_path)
+            if dur <= 0.0:
+                dur = float(shared["stream_features"].duration_sec)
+        except Exception:
+            pass
+
     ctx = DetectorContext(
         video_path=str(v0.get("path") or ""),
         duration_sec=dur,
         group_id=group_id,
         db=db,
         conservative_mode=bool(opts.get("conservative_mode", False)),
+        shared=shared,
         params=dict(opts.get("resolver_params") or {}),
     )
     if isinstance(opts.get("detector_weights"), dict):
@@ -3180,7 +3232,155 @@ def re_resolve_group_commercials(group_id: str, body: dict[str, Any] | None = No
         resolver_id=str(opts.get("resolver_id", "ad_resolver")),
         resolver_version=str(opts.get("resolver_version", "latest")),
     )
+
+    if bool(opts.get("apply_cuts", False)):
+        comms = list(resolved.get("commercials") or [])
+        segs = list(resolved.get("show_segments") or [])
+        db.update_version_commercials(group_id, v0["version_id"], comms, segs)
+
     return {"group_id": group_id, **resolved}
+
+
+@app.post("/api/groups/{group_id}/adjudicate-break")
+def adjudicate_group_break(group_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    """
+    Tier-3 Human Adjudication endpoint:
+      - `action="accept_proposal"`: accept a competing detector's proposal (`detector`, `start_sec`, `end_sec`) on `break_id`
+      - `action="accept_candidate"`: promote a rejected/pending single-detector candidate (`start_sec`, `end_sec`) into cuts
+      - `action="reject"`: remove `break_id` as a false positive
+      - `action="manual"`: set manual (`start_sec`, `end_sec`) on `break_id`
+    Persists human verdict, updates SQLite detector accuracy weights, and auto-indexes verified fingerprints!
+    """
+    g = db.load_full_group_state(group_id)
+    if not g or not (g.get("versions") or []):
+        raise HTTPException(status_code=404, detail="Media group not found")
+
+    v0 = g["versions"][0]
+    dur = float((v0.get("stream") or {}).get("duration_sec") or 0.0)
+    comms = [dict(c) for c in (v0.get("commercials") or [])]
+
+    action = str(body.get("action") or "accept_proposal")
+    break_id = str(body.get("break_id") or "")
+    chosen_detector = str(body.get("detector") or "human")
+    start_sec = body.get("start_sec")
+    end_sec = body.get("end_sec")
+
+    if action == "reject":
+        comms = [c for c in comms if str(c.get("id")) != break_id]
+    elif action == "accept_candidate":
+        if start_sec is None or end_sec is None or float(end_sec) <= float(start_sec) + 1.0:
+            raise HTTPException(status_code=400, detail="Valid start_sec < end_sec required")
+        s_f, e_f = round(float(start_sec), 3), round(float(end_sec), 3)
+        comms.append({
+            "id": f"ad_{len(comms) + 1}",
+            "start_sec": s_f,
+            "end_sec": e_f,
+            "duration_sec": round(e_f - s_f, 3),
+            "confidence": 1.0,
+            "origin": "human_adjudicated",
+            "needs_review": False,
+            "reviewed": True,
+            "adjudication": {
+                "method": "human_adjudicated",
+                "verdict": "accepted",
+                "chosen_detector": chosen_detector,
+                "human_action_required": False,
+                "resolution_rationale": f"Human promoted candidate from {chosen_detector} ({s_f:.2f}s -> {e_f:.2f}s)",
+            },
+            "reasoning": f"Human adjudicated ({chosen_detector})",
+        })
+    elif action in ("accept_proposal", "manual"):
+        if start_sec is None or end_sec is None or float(end_sec) <= float(start_sec) + 1.0:
+            raise HTTPException(status_code=400, detail="Valid start_sec < end_sec required")
+        s_f, e_f = round(float(start_sec), 3), round(float(end_sec), 3)
+        matched = False
+        for c in comms:
+            if str(c.get("id")) == break_id:
+                c["start_sec"] = s_f
+                c["end_sec"] = e_f
+                c["duration_sec"] = round(e_f - s_f, 3)
+                c["confidence"] = 1.0
+                c["origin"] = "human_adjudicated"
+                c["needs_review"] = False
+                c["is_difficult_judgment"] = False
+                c["reviewed"] = True
+                adj = dict(c.get("adjudication") or {})
+                adj["method"] = "human_adjudicated"
+                adj["verdict"] = "accepted"
+                adj["chosen_detector"] = chosen_detector
+                adj["human_action_required"] = False
+                adj["resolution_rationale"] = (
+                    f"Human selected {chosen_detector} proposal ({s_f:.2f}s -> {e_f:.2f}s)"
+                    if action == "accept_proposal"
+                    else f"Human adjusted cut manually ({s_f:.2f}s -> {e_f:.2f}s)"
+                )
+                c["adjudication"] = adj
+                c["reasoning"] = adj["resolution_rationale"]
+                matched = True
+                break
+        if not matched:
+            raise HTTPException(status_code=404, detail=f"Break not found: {break_id}")
+    else:
+        raise HTTPException(status_code=400, detail=f"Unsupported adjudication action: {action}")
+
+    comms.sort(key=lambda x: float(x.get("start_sec", 0.0)))
+    for i, c in enumerate(comms, start=1):
+        c["id"] = f"ad_{i}"
+
+    segs = []
+    cur_t = 0.0
+    for c in comms:
+        cs, ce = float(c["start_sec"]), float(c["end_sec"])
+        if cs > cur_t + 0.5:
+            segs.append({"start_sec": round(cur_t, 3), "end_sec": round(cs, 3)})
+        cur_t = max(cur_t, ce)
+    if dur > cur_t + 0.5:
+        segs.append({"start_sec": round(cur_t, 3), "end_sec": round(dur, 3)})
+
+    db.update_version_commercials(group_id, v0["version_id"], comms, segs)
+
+    # Record human adjudication into V2 resolver_decisions + recompute detector accuracy weights
+    try:
+        run_uid = db.create_pipeline_run(
+            run_kind="human_adjudication",
+            group_id=group_id,
+            config_snapshot={"action": action, "break_id": break_id, "detector": chosen_detector},
+        )
+        db.save_resolver_decisions(
+            run_uid=run_uid,
+            group_id=group_id,
+            resolver_id="human_adjudicator",
+            resolver_version="1.0.0",
+            commercials=comms,
+        )
+        db.finish_pipeline_run(run_uid, status="completed", summary={"action": action, "breaks": len(comms)})
+    except Exception:
+        pass
+
+    # Auto-index verified commercial A/V fingerprints in the background
+    src_path = str(v0.get("path") or "")
+    if comms and _is_source_path_available(src_path):
+        def _bg_index():
+            try:
+                from vidclean_ai.commercial_fingerprints import index_commercials_from_confirmed_cuts
+                index_commercials_from_confirmed_cuts(
+                    video_path=src_path,
+                    commercials=comms,
+                    db=db,
+                    group_id=group_id,
+                    title=str(g.get("title") or group_id),
+                )
+            except Exception:
+                pass
+        threading.Thread(target=_bg_index, daemon=True, name="vc_adjudicate_fp_index").start()
+
+    return {
+        "ok": True,
+        "group_id": group_id,
+        "action": action,
+        "commercials": comms,
+        "reviewed_weights": db.compute_detector_weights_from_reviewed(),
+    }
 
 
 # ============================================================================

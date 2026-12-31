@@ -67,6 +67,32 @@ interface LiveTelemetry {
   output_duration_sec?: number | null;
 }
 
+interface CompetingProposal {
+  detector: string;
+  version: string;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  confidence: number;
+  edge_error_sec: number;
+  snapped_start?: boolean;
+  snapped_end?: boolean;
+}
+
+interface BreakAdjudication {
+  method: string;
+  verdict?: string;
+  participating_detectors?: string[];
+  detectors_voted_ad?: string[];
+  detectors_voted_no_ad?: string[];
+  proposals?: CompetingProposal[];
+  ambiguity_reasons?: string[];
+  resolution_rationale?: string;
+  rubric_margin?: number;
+  human_action_required?: boolean;
+  chosen_detector?: string;
+}
+
 interface CommercialBreak {
   id: string;
   start_sec: number;
@@ -74,6 +100,12 @@ interface CommercialBreak {
   duration_sec?: number;
   confidence?: number;
   origin?: string;
+  needs_review?: boolean;
+  detectors_agreed?: string[];
+  fp_match_ids?: string[];
+  disagreements?: string[];
+  adjudication?: BreakAdjudication;
+  reasoning?: string;
 }
 
 interface RecheckSavedCutReport {
@@ -121,6 +153,9 @@ interface CommercialRecheckReport {
   };
   saved_cut_reports: RecheckSavedCutReport[];
   missed_breaks: RecheckMissedBreak[];
+  adjudication_audit?: any[];
+  pending_candidates?: any[];
+  resolver_meta?: any;
 }
 
 interface ProcessingMethodResult {
@@ -683,6 +718,11 @@ export default function App() {
   } | null>(null);
   const [recheckLoading, setRecheckLoading] = useState(false);
   const [recheckReport, setRecheckReport] = useState<CommercialRecheckReport | null>(null);
+  const [comdetectPlugins, setComdetectPlugins] = useState<Array<{ id: string; version: string; kind: string; name: string; role?: string }>>([]);
+  const [selectedBreakDetectors, setSelectedBreakDetectors] = useState<string[]>(['comskip_blocks', 'ad_dp_solver', 'ad_fingerprint']);
+  const [selectedResolverVer, setSelectedResolverVer] = useState<string>('3.0.0');
+  const [reResolveLoading, setReResolveLoading] = useState(false);
+  const [pendingCandidates, setPendingCandidates] = useState<any[]>([]);
   const [adFpStats, setAdFpStats] = useState<{
     total_spots: number;
     total_hashes: number;
@@ -852,6 +892,12 @@ export default function App() {
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d?.plugins) setPlugins(d.plugins);
+      })
+      .catch(() => {});
+    fetch('/api/comdetect/plugins')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && Array.isArray(d.plugins)) setComdetectPlugins(d.plugins);
       })
       .catch(() => {});
     const t = setInterval(fetchGroups, 2500);
@@ -1203,19 +1249,38 @@ export default function App() {
     }
   };
 
+  const buildParallelDetectorSpecs = () => {
+    const sigSpecs = [
+      { id: 'bug_scanner', version: 'latest' },
+      { id: 'ad_black_fade', version: '2.0.0' },
+      { id: 'ad_audio_silence_ch', version: '2.0.0' },
+      { id: 'ad_logo', version: '2.0.0' },
+      { id: 'ad_aspect_cc', version: '1.0.0' },
+      { id: 'ad_scene_cadence', version: '1.0.0' },
+    ];
+    const breakSpecs = selectedBreakDetectors.map((id) => ({ id, version: 'latest' }));
+    return [...sigSpecs, ...breakSpecs];
+  };
+
   const runCommercialRecheck = async (replaceCuts = false) => {
     if (!group || recheckLoading) return;
     setRecheckLoading(true);
     setBusyMsg(
       replaceCuts
-        ? 'Running GPU commercial scan & replacing cuts...'
-        : 'Re-running GPU commercial check & validating saved cuts...'
+        ? `Running parallel detectors (${selectedBreakDetectors.join(' || ')}) & replacing cuts...`
+        : `Running parallel detectors (${selectedBreakDetectors.join(' || ')}) & validating saved cuts...`
     );
     try {
       const r = await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/recheck-commercials`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ replace_cuts: replaceCuts }),
+        body: JSON.stringify({
+          replace_cuts: replaceCuts,
+          detector_specs: buildParallelDetectorSpecs(),
+          resolver_id: 'ad_resolver',
+          resolver_version: selectedResolverVer,
+          parallel: true,
+        }),
       });
       if (!r.ok) {
         const txt = await r.text().catch(() => '');
@@ -1224,6 +1289,7 @@ export default function App() {
       }
       const data: CommercialRecheckReport = await r.json();
       setRecheckReport(data);
+      if (Array.isArray(data.pending_candidates)) setPendingCandidates(data.pending_candidates);
       await fetchGroupDetail(group.group_id);
       setBusyMsg(data.summary.headline);
       setTimeout(() => setBusyMsg((prev) => (prev === data.summary.headline ? null : prev)), 5000);
@@ -1231,6 +1297,67 @@ export default function App() {
       setBusyMsg(`Commercial recheck failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setRecheckLoading(false);
+    }
+  };
+
+  const reAdjudicateInstant = async (applyCuts = true) => {
+    if (!group || reResolveLoading) return;
+    setReResolveLoading(true);
+    setBusyMsg(`Re-adjudicating persisted reports with ad_resolver@${selectedResolverVer} (no video rescan)...`);
+    try {
+      const r = await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/re-resolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          detectors: selectedBreakDetectors,
+          resolver_id: 'ad_resolver',
+          resolver_version: selectedResolverVer,
+          apply_cuts: applyCuts,
+        }),
+      });
+      if (!r.ok) {
+        const txt = await r.text().catch(() => '');
+        setBusyMsg(`Instant re-adjudication failed (HTTP ${r.status}): ${txt.slice(0, 200)}`);
+        return;
+      }
+      const d = await r.json();
+      if (Array.isArray(d.pending_candidates)) setPendingCandidates(d.pending_candidates);
+      await fetchGroupDetail(group.group_id);
+      const cnt = (d.commercials || []).length;
+      const rej = d.resolver_meta?.rejected_false_positives ?? 0;
+      setBusyMsg(`Adjudicated ${cnt} breaks via ad_resolver@${selectedResolverVer} (${rej} false positives rejected, 0s video decode).`);
+    } catch (e: unknown) {
+      setBusyMsg(`Re-adjudication failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setReResolveLoading(false);
+    }
+  };
+
+  const adjudicateBreak = async (
+    action: 'accept_proposal' | 'accept_candidate' | 'reject' | 'manual',
+    payload: { break_id?: string; detector?: string; start_sec?: number; end_sec?: number }
+  ) => {
+    if (!group) return;
+    setBusyMsg(`Applying human adjudication (${action})...`);
+    try {
+      const r = await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/adjudicate-break`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, ...payload }),
+      });
+      if (!r.ok) {
+        const txt = await r.text().catch(() => '');
+        setBusyMsg(`Adjudication failed (HTTP ${r.status}): ${txt.slice(0, 200)}`);
+        return;
+      }
+      if (action === 'accept_candidate' && payload.start_sec != null) {
+        setPendingCandidates((prev) => prev.filter((c) => Math.abs(c.start_sec - payload.start_sec!) > 1.0));
+      }
+      await fetchGroupDetail(group.group_id);
+      setBusyMsg('Human adjudication saved — detector weights updated & verified fingerprints indexing.');
+      setTimeout(() => setBusyMsg((prev) => (prev?.startsWith('Human adjudication') ? null : prev)), 4000);
+    } catch (e: unknown) {
+      setBusyMsg(`Adjudication failed: ${e instanceof Error ? e.message : String(e)}`);
     }
   };
 
@@ -2031,6 +2158,100 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Parallel Commercial Detectors & 3-Tier Adjudication Control Bar */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 10,
+                      padding: '8px 12px',
+                      borderRadius: 8,
+                      background: 'rgba(15,23,42,0.72)',
+                      border: '1px solid rgba(56,189,248,0.25)',
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <span style={{ fontWeight: 700, color: '#7dd3fc', fontSize: 11.5 }}>Parallel Detectors:</span>
+                      {(() => {
+                        const builtIns = [
+                          { id: 'comskip_blocks', label: 'ComSkip Blocks' },
+                          { id: 'ad_dp_solver', label: 'DP Signal Solver' },
+                          { id: 'ad_fingerprint', label: 'Ad Fingerprints' },
+                          { id: 'ad_gpu_scan', label: 'Legacy GPU Scan' },
+                        ];
+                        const knownIds = new Set(builtIns.map((x) => x.id));
+                        const extras = comdetectPlugins
+                          .filter((p) => p.kind === 'detector' && p.role === 'break_detector' && !knownIds.has(p.id))
+                          .map((p) => ({ id: p.id, label: p.name || p.id }));
+                        return [...builtIns, ...extras].map((d) => {
+                          const on = selectedBreakDetectors.includes(d.id);
+                          return (
+                            <label
+                              key={d.id}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 5,
+                                cursor: 'pointer',
+                                padding: '2px 8px',
+                                borderRadius: 5,
+                                background: on ? 'rgba(56,189,248,0.16)' : 'rgba(15,23,42,0.5)',
+                                border: `1px solid ${on ? 'rgba(56,189,248,0.5)' : 'rgba(148,163,184,0.2)'}`,
+                                color: on ? '#e0f2fe' : '#94a3b8',
+                                fontSize: 11.5,
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={on}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setSelectedBreakDetectors((prev) => Array.from(new Set([...prev, d.id])));
+                                  } else if (selectedBreakDetectors.length > 1) {
+                                    setSelectedBreakDetectors((prev) => prev.filter((x) => x !== d.id));
+                                  }
+                                }}
+                                style={{ accentColor: '#38bdf8' }}
+                              />
+                              {d.label}
+                            </label>
+                          );
+                        });
+                      })()}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span style={{ color: '#94a3b8', fontSize: 11.5 }}>Adjudicator:</span>
+                      <select
+                        value={selectedResolverVer}
+                        onChange={(e) => setSelectedResolverVer(e.target.value)}
+                        style={{
+                          background: '#090d16',
+                          color: '#e2e8f0',
+                          border: '1px solid rgba(148,163,184,0.3)',
+                          borderRadius: 5,
+                          padding: '3px 7px',
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <option value="3.0.0">ad_resolver@3.0.0 (3-Tier Adjudicator)</option>
+                        <option value="2.0.0">ad_resolver@2.0.0 (ComSkip-First)</option>
+                        <option value="1.0.0">ad_resolver@1.0.0 (Legacy)</option>
+                      </select>
+                      <button
+                        className="btn btn-ghost"
+                        disabled={reResolveLoading}
+                        onClick={() => reAdjudicateInstant(true)}
+                        title="Re-combine persisted SQLite detector reports with selected detectors & adjudicator in milliseconds (no video rescan)"
+                        style={{ fontSize: 11.5, padding: '3px 9px', borderColor: 'rgba(16,185,129,0.45)', color: '#6ee7b7' }}
+                      >
+                        {reResolveLoading ? <Loader2 size={12} className="spin" /> : <Layers size={12} />} Re-Adjudicate (Instant)
+                      </button>
+                    </div>
+                  </div>
+
                   <div
                     ref={timelineRef}
                     onClick={(ev) => {
@@ -2447,40 +2668,84 @@ export default function App() {
                 {/* Selected Break Editor + Instant GPU VRAM Frame Preview */}
                 {activeBreak && (
                   <div style={{ display: 'grid', gridTemplateColumns: '320px 1fr', gap: 16 }}>
-                    {/* Break Selector List */}
-                    <div className="card" style={{ padding: 12, maxHeight: 460, overflowY: 'auto' }}>
-                      <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Detected Commercial Breaks</div>
-                      {commercials.map((c, idx) => (
-                        <div
-                          key={c.id || idx}
-                          onClick={() => {
-                            setSelectedBreakIdx(idx);
-                            setDraftStart(c.start_sec);
-                            setDraftEnd(c.end_sec);
-                          }}
-                          style={{
-                            padding: '8px 10px',
-                            borderRadius: 6,
-                            marginBottom: 6,
-                            cursor: 'pointer',
-                            background: idx === selectedBreakIdx ? 'rgba(56,189,248,0.16)' : 'rgba(15,23,42,0.5)',
-                            border: idx === selectedBreakIdx ? '1px solid #38bdf8' : '1px solid rgba(148,163,184,0.1)',
-                          }}
-                        >
-                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, fontWeight: 600 }}>
-                            <span>Break #{idx + 1}</span>
-                            <span className="mono">{((c.end_sec - c.start_sec) || 0).toFixed(1)}s</span>
+                    {/* Break Selector List with 3-Tier Adjudication Badges */}
+                    <div className="card" style={{ padding: 12, maxHeight: 520, overflowY: 'auto' }}>
+                      <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>Detected Commercial Breaks ({commercials.length})</div>
+                      {commercials.map((c, idx) => {
+                        const meth = c.adjudication?.method || (c.origin === 'fingerprint' ? 'fingerprint_authority' : '');
+                        const badge =
+                          meth === 'fingerprint_authority'
+                            ? { label: 'FP PINNED', bg: 'rgba(16,185,129,0.2)', color: '#34d399' }
+                            : meth === 'human_adjudicated'
+                              ? { label: 'HUMAN', bg: 'rgba(20,184,166,0.2)', color: '#2dd4bf' }
+                              : meth === 'human_review_required' || c.needs_review
+                                ? { label: 'NEEDS HUMAN', bg: 'rgba(245,158,11,0.22)', color: '#fbbf24' }
+                                : meth === 'auto_ambiguity_resolved'
+                                  ? { label: 'AUTO-ADJ', bg: 'rgba(56,189,248,0.2)', color: '#7dd3fc' }
+                                  : meth === 'consensus_auto'
+                                    ? { label: 'CONSENSUS', bg: 'rgba(34,197,94,0.16)', color: '#86efac' }
+                                    : null;
+                        return (
+                          <div
+                            key={c.id || idx}
+                            onClick={() => {
+                              setSelectedBreakIdx(idx);
+                              setDraftStart(c.start_sec);
+                              setDraftEnd(c.end_sec);
+                            }}
+                            style={{
+                              padding: '8px 10px',
+                              borderRadius: 6,
+                              marginBottom: 6,
+                              cursor: 'pointer',
+                              background: idx === selectedBreakIdx ? 'rgba(56,189,248,0.16)' : 'rgba(15,23,42,0.5)',
+                              border: idx === selectedBreakIdx
+                                ? '1px solid #38bdf8'
+                                : (c.needs_review ? '1px solid rgba(245,158,11,0.4)' : '1px solid rgba(148,163,184,0.1)'),
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5, fontWeight: 600, gap: 6 }}>
+                              <span>Break #{idx + 1}</span>
+                              {badge && (
+                                <span className="mono" style={{ fontSize: 9.5, padding: '1px 5px', borderRadius: 4, background: badge.bg, color: badge.color }}>
+                                  {badge.label}
+                                </span>
+                              )}
+                              <span className="mono">{((c.end_sec - c.start_sec) || 0).toFixed(1)}s</span>
+                            </div>
+                            <div className="mono" style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+                              {fmtTime(c.start_sec)} → {fmtTime(c.end_sec)}
+                            </div>
                           </div>
-                          <div className="mono" style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
-                            {fmtTime(c.start_sec)} → {fmtTime(c.end_sec)}
+                        );
+                      })}
+                      {pendingCandidates.length > 0 && (
+                        <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid rgba(245,158,11,0.3)' }}>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: '#fbbf24', marginBottom: 6 }}>
+                            Ambiguous Candidates Held for Human Review ({pendingCandidates.length})
                           </div>
+                          {pendingCandidates.map((pc, pi) => (
+                            <div key={pi} style={{ padding: 7, borderRadius: 6, background: 'rgba(245,158,11,0.08)', border: '1px solid rgba(245,158,11,0.3)', marginBottom: 6, fontSize: 11 }}>
+                              <div className="mono" style={{ fontWeight: 600 }}>
+                                {fmtTime(pc.start_sec)} → {fmtTime(pc.end_sec)} ({(pc.duration_sec || 0).toFixed(1)}s)
+                              </div>
+                              <div style={{ color: '#94a3b8', marginTop: 2 }}>{pc.rationale}</div>
+                              <button
+                                className="btn btn-ghost"
+                                onClick={() => adjudicateBreak('accept_candidate', { detector: (pc.voted_ad || ['candidate'])[0], start_sec: pc.start_sec, end_sec: pc.end_sec })}
+                                style={{ marginTop: 5, fontSize: 10.5, padding: '2px 7px', color: '#6ee7b7', borderColor: 'rgba(16,185,129,0.45)' }}
+                              >
+                                <Plus size={11} /> Accept Candidate Break
+                              </button>
+                            </div>
+                          ))}
                         </div>
-                      ))}
+                      )}
                     </div>
 
-                    {/* Stacked START & END Multi-Scale Filmstrips */}
+                    {/* Stacked START & END Multi-Scale Filmstrips + Competing Detector Proposals */}
                     <div className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                         <div style={{ fontWeight: 700, fontSize: 14 }}>
                           Break #{selectedBreakIdx + 1} · Duration: <span className="mono">{Math.max(0, draftEnd - draftStart).toFixed(2)}s</span>
                         </div>
@@ -2497,6 +2762,70 @@ export default function App() {
                           </button>
                         </div>
                       </div>
+
+                      {activeBreak.adjudication && (activeBreak.adjudication.proposals?.length || activeBreak.adjudication.resolution_rationale) && (
+                        <div
+                          style={{
+                            padding: '8px 10px',
+                            borderRadius: 7,
+                            background: activeBreak.needs_review ? 'rgba(245,158,11,0.08)' : 'rgba(15,23,42,0.65)',
+                            border: `1px solid ${activeBreak.needs_review ? 'rgba(245,158,11,0.45)' : 'rgba(56,189,248,0.28)'}`,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 6,
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <span style={{ fontWeight: 700, color: activeBreak.needs_review ? '#fbbf24' : '#7dd3fc' }}>
+                              Adjudication: {activeBreak.adjudication.method}
+                            </span>
+                            {activeBreak.adjudication.resolution_rationale && (
+                              <span style={{ color: '#cbd5e1', fontSize: 11 }}>{activeBreak.adjudication.resolution_rationale}</span>
+                            )}
+                          </div>
+                          {activeBreak.adjudication.proposals && activeBreak.adjudication.proposals.length > 0 && (
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                              {activeBreak.adjudication.proposals.map((pr, pi) => (
+                                <div
+                                  key={`${pr.detector}_${pi}`}
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    padding: '4px 8px',
+                                    borderRadius: 5,
+                                    background: 'rgba(2,6,23,0.75)',
+                                    border: '1px solid rgba(148,163,184,0.25)',
+                                  }}
+                                >
+                                  <span className="mono" style={{ color: '#93c5fd', fontWeight: 600 }}>{pr.detector}</span>
+                                  <span className="mono" style={{ color: '#e2e8f0' }}>
+                                    {fmtTime(pr.start_sec)}→{fmtTime(pr.end_sec)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost"
+                                    onClick={() => {
+                                      setDraftStart(pr.start_sec);
+                                      setDraftEnd(pr.end_sec);
+                                      adjudicateBreak('accept_proposal', {
+                                        break_id: activeBreak.id,
+                                        detector: pr.detector,
+                                        start_sec: pr.start_sec,
+                                        end_sec: pr.end_sec,
+                                      });
+                                    }}
+                                    style={{ fontSize: 10.5, padding: '1px 6px', borderColor: 'rgba(52,211,153,0.45)', color: '#6ee7b7' }}
+                                  >
+                                    Use
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       <CutFilmstripRow
                         groupId={group.group_id}
