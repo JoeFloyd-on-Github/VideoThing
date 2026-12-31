@@ -46,20 +46,23 @@ class AdFingerprintV2Detector(BaseDetectorPlugin):
         verified_only = bool(ctx.params.get("verified_only", True))
 
         hits: list[dict[str, Any]] = []
+        is_injected = isinstance(ctx.shared.get("injected_fp_hits"), list)
         # Support deterministic injected matches for offline regression/unit testing
-        if isinstance(ctx.shared.get("injected_fp_hits"), list):
+        if is_injected:
             hits = list(ctx.shared["injected_fp_hits"])
         elif ctx.db is not None and ctx.video_path and ctx.duration_sec >= 60.0:
             try:
                 from vidclean_ai.commercial_fingerprints import scan_video_for_known_commercials
 
                 stats = ctx.db.get_commercial_fp_stats()
-                if int((stats or {}).get("total_spots", 0)) > 0:
+                eligible_spots = int((stats or {}).get("verified_spots" if verified_only else "total_spots", 0))
+                if eligible_spots > 0:
                     hits = scan_video_for_known_commercials(
                         ctx.video_path,
                         ctx.db,
                         duration_sec=ctx.duration_sec,
                         compute_gpu=ctx.gpu_id,
+                        verified_only=verified_only,
                     ) or []
             except Exception as exc:
                 print(f"[ad_fingerprint@2.0.0] scan error: {exc}", flush=True)
@@ -69,7 +72,7 @@ class AdFingerprintV2Detector(BaseDetectorPlugin):
             conf = float(h.get("confidence", 0.95))
             if conf < min_conf:
                 continue
-            is_verified = bool(h.get("reviewed", True))
+            is_verified = bool(h.get("reviewed", True if is_injected else False))
             if verified_only and not is_verified:
                 continue
             s_sec = float(h["start_sec"])

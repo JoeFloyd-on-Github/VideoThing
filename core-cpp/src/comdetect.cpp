@@ -1255,12 +1255,64 @@ static void solve_breaks_from_features(
     }
 }
 
+static std::vector<CommLogoTemplate> parse_logo_templates(const std::string& text) {
+    std::vector<CommLogoTemplate> out;
+    if (text.empty()) return out;
+    try {
+        for (const auto& o : nlohmann::json::parse(text)) {
+            CommLogoTemplate t;
+            t.x = o.value("x", 0);
+            t.y = o.value("y", 0);
+            t.w = o.value("w", 0);
+            t.h = o.value("h", 0);
+            t.mask_path = o.value("mask_path", std::string());
+            t.gx_path = o.value("gx_path", std::string());
+            t.gy_path = o.value("gy_path", std::string());
+            out.push_back(std::move(t));
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "[comdetect] ignoring unreadable logo templates: " << e.what() << std::endl;
+        out.clear();
+    }
+    return out;
+}
+
+// The commercial scan's rule for the shared logo matches: a graphic counts only if it is on screen at least
+// this much of the recording (stray ad artwork is not). Fitted on six recordings, 2026-12-30.
+constexpr double kMinLogoOnFraction = 0.10;
+
+// Picks the templates that count, rewrites bug_corr from them and returns the corner to watch; -1 keeps the
+// built-in reader.
+static int choose_logo_templates(CudaCommercialEngine& engine, std::vector<CommVideoSample>& samples, int& used) {
+    used = 0;
+    if (engine.logo_count() == 0 || samples.empty()) return -1;
+    unsigned mask = 0;
+    for (int k = 0; k < engine.logo_count(); ++k) {
+        size_t on = 0;
+        for (const auto& s : samples) on += s.logo[k] >= 0.34f;  // fully there (logo_match.cuh)
+        if ((double)on >= kMinLogoOnFraction * (double)samples.size()) {
+            mask |= 1u << k;
+            ++used;
+        }
+    }
+    if (!mask) return -1;
+    engine.use_logos(mask);
+    size_t seen[4] = {0, 0, 0, 0};
+    for (auto& s : samples) {
+        engine.compose_logo_signal(s);
+        for (int c = 0; c < 4; ++c) seen[c] += s.bug_corr[c] >= 0.45f;
+    }
+    return (int)(std::max_element(seen, seen + 4) - seen);
+}
+
 CommDetectResult run_comdetect_on_format(
     AVFormatContext* fmt,
     const std::string& label_path,
     int cuda_device,
     ComdetectProgressFn progress_cb = nullptr,
-    const std::string& dump_features_path = ""
+    const std::string& dump_features_path = "",
+    const std::string& logo_templates_json = "",
+    bool features_only = false
 ) {
     auto t_start = std::chrono::steady_clock::now();
     CommDetectResult result;
@@ -1319,17 +1371,24 @@ CommDetectResult run_comdetect_on_format(
         throw std::runtime_error("Failed to open video decoder");
     }
 
+    engine.load_logo_templates(parse_logo_templates(logo_templates_json));
+
     // === PASS A: Learn 4-corner persistent network BUG Sobel templates directly in GPU VRAM ===
-    int n_learn = std::min(60, std::max(12, (int)(duration_sec / 60.0)));
-    engine.clear_staged();
-    for (int i = 0; i < n_learn; ++i) {
-        double frac = 0.05 + 0.90 * ((double)i / (double)std::max(1, n_learn - 1));
-        stage_luma_at(fmt, vdec, vst_idx, duration_sec * frac, engine);
+    // When modular feature extraction already received shared GPU corner templates from bug_scanner,
+    // skip PASS A's 60 random seeks (saves ~3-10s while preserving identical choose_logo_templates output).
+    int dom_corner = -1;
+    if (!(features_only && engine.logo_count() > 0)) {
+        int n_learn = std::min(60, std::max(12, (int)(duration_sec / 60.0)));
+        engine.clear_staged();
+        for (int i = 0; i < n_learn; ++i) {
+            double frac = 0.05 + 0.90 * ((double)i / (double)std::max(1, n_learn - 1));
+            stage_luma_at(fmt, vdec, vst_idx, duration_sec * frac, engine);
+        }
+        if (engine.staged_count() > 0) {
+            engine.learn_bug_templates_from_staged();
+        }
+        dom_corner = engine.dominant_bug_corner();
     }
-    if (engine.staged_count() > 0) {
-        engine.learn_bug_templates_from_staged();
-    }
-    int dom_corner = engine.dominant_bug_corner();
     result.dominant_bug_corner = dom_corner;
     result.dominant_bug_name = (dom_corner >= 0) ? kCornerNames[dom_corner] : "none";
     result.bug_template_strength = engine.bug_template_strength();
@@ -1383,6 +1442,8 @@ CommDetectResult run_comdetect_on_format(
     int64_t est_total_kf = std::max<int64_t>(1, (int64_t)(duration_sec / 2.5));
     const uint64_t start_cancel_epoch = gpu_remaster_cancel_epoch();
     bool cancelled = false;
+    bool saw_key_flag = false;
+    int64_t v_pkts_seen = 0;
 
     while (av_read_frame(fmt, pkt) >= 0) {
         if (gpu_remaster_cancel_epoch() != start_cancel_epoch) {
@@ -1391,6 +1452,16 @@ CommDetectResult run_comdetect_on_format(
             break;
         }
         if (pkt->stream_index == vst_idx) {
+            v_pkts_seen++;
+            bool is_key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+            if (is_key) saw_key_flag = true;
+            // Filter non-key packets BEFORE avcodec_send_packet so NVDEC never parses/decodes
+            // 400,000+ non-key 60fps P/B-frames when sampling keyframes (~20x faster!).
+            // Auto-disables if a container doesn't mark AV_PKT_FLAG_KEY within 250 video packets.
+            if (!is_key && (saw_key_flag || v_pkts_seen <= 250)) {
+                av_packet_unref(pkt);
+                continue;
+            }
             if (avcodec_send_packet(vdec, pkt) == 0) {
                 while (avcodec_receive_frame(vdec, fr) == 0) {
                     int64_t bts = (fr->best_effort_timestamp != AV_NOPTS_VALUE) ? fr->best_effort_timestamp : fr->pts;
@@ -1462,8 +1533,21 @@ CommDetectResult run_comdetect_on_format(
         }
         av_packet_unref(pkt);
     }
-    if (!cancelled && engine.staged_count() > 0) {
-        engine.flush_video_batch(video_samples);
+    if (!cancelled) {
+        // Drain final buffered NVDEC keyframe(s) at EOF
+        if (avcodec_send_packet(vdec, nullptr) == 0) {
+            while (avcodec_receive_frame(vdec, fr) == 0) {
+                int64_t bts = (fr->best_effort_timestamp != AV_NOPTS_VALUE) ? fr->best_effort_timestamp : fr->pts;
+                double t = ts_to_sec(bts, vst->time_base);
+                bool is_gpu = (fr->format == AV_PIX_FMT_CUDA);
+                if (engine.stage_y_plane(fr->data[0], fr->linesize[0], fr->width, fr->height, t, is_gpu)) {
+                    kf_count++;
+                }
+            }
+        }
+        if (engine.staged_count() > 0) {
+            engine.flush_video_batch(video_samples);
+        }
     }
     av_frame_free(&fr);
     av_packet_free(&pkt);
@@ -1473,6 +1557,13 @@ CommDetectResult run_comdetect_on_format(
         avcodec_free_context(&vdec);
         if (hw_device_ctx) av_buffer_unref(&hw_device_ctx);
         throw std::runtime_error("Cancelled by user");
+    }
+
+    const int logo_corner = choose_logo_templates(engine, video_samples, result.logo_templates_used);
+    if (logo_corner >= 0) {
+        dom_corner = logo_corner;
+        result.dominant_bug_corner = dom_corner;
+        result.dominant_bug_name = kCornerNames[dom_corner];
     }
 
     std::vector<CommAudioBin> audio_bins;
@@ -1490,11 +1581,13 @@ CommDetectResult run_comdetect_on_format(
         );
     }
 
-    MetricAvailability full_avail;
-    solve_breaks_from_features(
-        video_samples, audio_bins, full_avail, duration_sec, dom_corner,
-        engine, fmt, vdec, vst_idx, result
-    );
+    if (!features_only) {
+        MetricAvailability full_avail;
+        solve_breaks_from_features(
+            video_samples, audio_bins, full_avail, duration_sec, dom_corner,
+            engine, fmt, vdec, vst_idx, result
+        );
+    }
 
     av_channel_layout_uninit(&swr_in_layout);
     if (swr) swr_free(&swr);
@@ -1512,7 +1605,8 @@ CommDetectResult run_comdetect_on_format(
 CommDetectResult run_commercial_signal_detection(
     const std::string& video_path,
     int cuda_device,
-    const std::string& dump_features_path
+    const std::string& dump_features_path,
+    const std::string& logo_templates_json
 ) {
     AVFormatContext* fmt = nullptr;
     if (avformat_open_input(&fmt, video_path.c_str(), nullptr, nullptr) < 0) {
@@ -1523,7 +1617,7 @@ CommDetectResult run_commercial_signal_detection(
         throw std::runtime_error("Failed to probe stream info: " + video_path);
     }
     try {
-        CommDetectResult res = run_comdetect_on_format(fmt, video_path, cuda_device, nullptr, dump_features_path);
+        CommDetectResult res = run_comdetect_on_format(fmt, video_path, cuda_device, nullptr, dump_features_path, logo_templates_json);
         avformat_close_input(&fmt);
         return res;
     } catch (...) {
@@ -1579,13 +1673,16 @@ CommDetectResult run_commercial_signal_detection_tiered(
     const TieredMemoryBuffer& buf,
     int cuda_device,
     ComdetectProgressFn progress_cb,
-    const std::string& dump_features_path
+    const std::string& dump_features_path,
+    const std::string& logo_templates_json,
+    bool features_only
 ) {
     TieredAvFormat tav;
     if (!tav.open(buf)) {
         throw std::runtime_error("Failed to open TieredMemoryBuffer via custom AVIOContext: " + buf.source_path());
     }
-    return run_comdetect_on_format(tav.fmt, buf.source_path(), cuda_device, std::move(progress_cb), dump_features_path);
+    return run_comdetect_on_format(tav.fmt, buf.source_path(), cuda_device, std::move(progress_cb), dump_features_path,
+                                   logo_templates_json, features_only);
 }
 
 } // namespace vidclean

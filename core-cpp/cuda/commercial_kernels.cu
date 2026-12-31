@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include "vidclean/logo_match.cuh"
 
 namespace vidclean {
 
@@ -520,6 +522,60 @@ CudaCommercialEngine::~CudaCommercialEngine() {
     if (d_prev_hist_) cudaFree(d_prev_hist_);
     if (d_audio_pcm_) cudaFree(d_audio_pcm_);
     if (d_audio_bins_) cudaFree(d_audio_bins_);
+    for (auto& l : logos_) {
+        cudaFree(l.d_mask);
+        cudaFree(l.d_gx);
+        cudaFree(l.d_gy);
+    }
+    if (d_logo_acc_) cudaFree(d_logo_acc_);
+}
+
+int CudaCommercialEngine::load_logo_templates(const std::vector<CommLogoTemplate>& list) {
+    if (!ready_) return 0;
+    cudaSetDevice(device_id_);
+    for (const auto& t : list) {
+        if ((int)logos_.size() >= kMaxLogoTemplates) break;
+        if (t.w < 12 || t.h < 8) continue;
+        const size_t n = (size_t)t.w * (size_t)t.h;
+        std::vector<uint8_t> mask(n);
+        std::vector<float> gx(n), gy(n);
+        auto read = [](const std::string& path, void* dst, size_t bytes) {
+            std::ifstream in(path, std::ios::binary);
+            return in && in.read(static_cast<char*>(dst), (std::streamsize)bytes);
+        };
+        if (!read(t.mask_path, mask.data(), n) || !read(t.gx_path, gx.data(), n * sizeof(float)) ||
+            !read(t.gy_path, gy.data(), n * sizeof(float))) {
+            continue;
+        }
+        Logo l;
+        l.x = t.x;
+        l.y = t.y;
+        l.w = t.w;
+        l.h = t.h;
+        if (cudaMalloc(&l.d_mask, n) != cudaSuccess || cudaMalloc(&l.d_gx, n * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&l.d_gy, n * sizeof(float)) != cudaSuccess) {
+            break;
+        }
+        cudaMemcpy(l.d_mask, mask.data(), n, cudaMemcpyHostToDevice);
+        cudaMemcpy(l.d_gx, gx.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(l.d_gy, gy.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+        logos_.push_back(l);
+    }
+    if (!logos_.empty() && !d_logo_acc_) cudaMalloc(&d_logo_acc_, 4 * sizeof(float));
+    return (int)logos_.size();
+}
+
+// The commercial scan's use of the matches: per corner, the best of the chosen templates in it
+// (a channel may alternate logos in one place).
+void CudaCommercialEngine::compose_logo_signal(CommVideoSample& s) const {
+    float best[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k = 0; k < (int)logos_.size(); ++k) {
+        if (!(logo_mask_ & (1u << k))) continue;
+        const Logo& l = logos_[k];
+        const int corner = (2 * l.x + l.w > staged_w_ ? 1 : 0) + (2 * l.y + l.h > staged_h_ ? 2 : 0);
+        best[corner] = std::max(best[corner], std::clamp(s.logo[k], 0.0f, 1.0f));
+    }
+    for (int c = 0; c < 4; ++c) s.bug_corr[c] = best[c];
 }
 
 void CudaCommercialEngine::reset_temporal_state() {
@@ -634,6 +690,13 @@ bool CudaCommercialEngine::flush_video_batch(std::vector<CommVideoSample>& out_s
         s.scene_diff = h_metrics[i * kMetricStride + 8];
         s.hist_diff = h_metrics[i * kMetricStride + 9];
         s.top_left_static = h_metrics[i * kMetricStride + 10];
+        const uint8_t* d_frame = d_batch_y_ + (size_t)i * (size_t)staged_w_ * (size_t)staged_h_;
+        for (int k = 0; k < (int)logos_.size(); ++k) {
+            const Logo& l = logos_[k];
+            const logo::Template tpl{l.d_mask, l.d_gx, l.d_gy, l.x, l.y, l.w, l.h};
+            s.logo[k] = logo::locate(d_frame, staged_w_, staged_w_, staged_h_, tpl, d_logo_acc_, 0).corr;
+        }
+        if (logo_mask_) compose_logo_signal(s);
         out_samples.push_back(s);
     }
     staged_pts_.clear();

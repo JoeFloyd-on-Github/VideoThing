@@ -1407,6 +1407,7 @@ class VidCleanDB:
         chromaprint: str = "",
         seen_count: int = 1,
         video_hashes: list[str] | None = None,
+        reviewed: bool = False,
     ) -> None:
         """Persist a known commercial spot, its audio landmarks, and optional 2 fps video dHashes."""
         now = _now_iso()
@@ -1418,8 +1419,8 @@ class VidCleanDB:
                     ad_fp_id, source_group_id, source_break_idx, duration_sec,
                     start_in_source_sec, end_in_source_sec, boundary_kind,
                     landmark_count, seen_count, match_count, label, chromaprint,
-                    video_hashes_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                    video_hashes_json, reviewed, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ad_fp_id,
@@ -1434,6 +1435,7 @@ class VidCleanDB:
                     str(label),
                     str(chromaprint or ""),
                     vh_json,
+                    1 if reviewed else 0,
                     now,
                     now,
                 ),
@@ -1496,6 +1498,7 @@ class VidCleanDB:
                 """
                 SELECT
                     COUNT(*) AS total_spots,
+                    COALESCE(SUM(CASE WHEN reviewed = 1 THEN 1 ELSE 0 END), 0) AS verified_spots,
                     COALESCE(SUM(landmark_count), 0) AS total_hashes,
                     COALESCE(SUM(seen_count), 0) AS total_seen,
                     COALESCE(SUM(match_count), 0) AS total_matches,
@@ -1504,7 +1507,7 @@ class VidCleanDB:
                 """
             ).fetchone()
             return dict(row) if row else {
-                "total_spots": 0, "total_hashes": 0, "total_seen": 0, "total_matches": 0, "source_groups": 0,
+                "total_spots": 0, "verified_spots": 0, "total_hashes": 0, "total_seen": 0, "total_matches": 0, "source_groups": 0,
             }
 
     def list_commercial_fingerprints(self, limit: int = 100) -> list[dict[str, Any]]:
@@ -1612,6 +1615,7 @@ class VidCleanDB:
         match_mode: str = "indexed",
         confidence: float = 1.0,
         video_hamming: float | None = None,
+        reviewed: bool = False,
     ) -> int:
         """Record an individual broadcast airing of `ad_fp_id` (idempotent per group+start_sec ±3s)."""
         now = _now_iso()
@@ -1625,14 +1629,18 @@ class VidCleanDB:
                 (ad_fp_id, str(group_id), float(start_sec)),
             ).fetchone()
             if existing:
+                if reviewed:
+                    conn.execute("UPDATE commercial_airings SET reviewed = 1 WHERE airing_id = ?", (int(existing["airing_id"]),))
+                    conn.execute("UPDATE commercial_fingerprints SET reviewed = 1 WHERE ad_fp_id = ?", (ad_fp_id,))
+                    conn.commit()
                 return int(existing["airing_id"])
             cur = conn.execute(
                 """
                 INSERT INTO commercial_airings (
                     ad_fp_id, group_id, show_title, network, broadcast_date, stream_uid,
                     break_idx, start_sec, end_sec, duration_sec, match_mode, confidence,
-                    video_hamming, detected_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    video_hamming, reviewed, detected_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ad_fp_id, str(group_id), str(show_title), str(network), str(broadcast_date),
@@ -1640,9 +1648,12 @@ class VidCleanDB:
                     round(float(duration_sec or max(0.0, end_sec - start_sec)), 3),
                     str(match_mode), float(confidence),
                     float(video_hamming) if video_hamming is not None else None,
+                    1 if reviewed else 0,
                     now,
                 ),
             )
+            if reviewed:
+                conn.execute("UPDATE commercial_fingerprints SET reviewed = 1 WHERE ad_fp_id = ?", (ad_fp_id,))
             # Update first_aired_date / last_aired_date / network on parent commercial spot
             if broadcast_date:
                 row = conn.execute(

@@ -214,6 +214,7 @@ int main(int argc, char** argv) {
             std::string out_path;
             std::string dump_features_path;
             std::string eval_features_path;
+            std::string logo_templates_path;
             int gpu_id = 0;
             for (int i = 2; i < argc; ++i) {
                 std::string a = argv[i];
@@ -221,14 +222,22 @@ int main(int argc, char** argv) {
                 else if (a == "--gpu" && i + 1 < argc) gpu_id = std::stoi(argv[++i]);
                 else if (a == "--dump-features" && i + 1 < argc) dump_features_path = argv[++i];
                 else if (a == "--eval-features" && i + 1 < argc) eval_features_path = argv[++i];
+                else if (a == "--logo-templates" && i + 1 < argc) logo_templates_path = argv[++i];
                 else if (input_path.empty() && a.rfind("--", 0) != 0) input_path = a;
             }
             if (eval_features_path.empty() && input_path.empty()) {
                 throw std::runtime_error("Missing input path or --eval-features <path>");
             }
+            std::string logo_templates_json;
+            if (!logo_templates_path.empty()) {
+                std::ifstream in(logo_templates_path);
+                std::stringstream ss;
+                ss << in.rdbuf();
+                logo_templates_json = ss.str();
+            }
             auto res = !eval_features_path.empty()
                 ? vidclean::eval_commercial_features(eval_features_path, gpu_id)
-                : vidclean::run_commercial_signal_detection(input_path, gpu_id, dump_features_path);
+                : vidclean::run_commercial_signal_detection(input_path, gpu_id, dump_features_path, logo_templates_json);
             json j;
             j["compute_backend"] = res.compute_backend;
             j["video_path"] = res.video_path;
@@ -237,6 +246,7 @@ int main(int argc, char** argv) {
             j["dominant_bug_corner"] = res.dominant_bug_corner;
             j["dominant_bug_name"] = res.dominant_bug_name;
             j["bug_template_strength"] = res.bug_template_strength;
+            j["logo_templates_used"] = res.logo_templates_used;
             j["elapsed_sec"] = res.elapsed_sec;
             j["video_samples_processed"] = res.video_samples_processed;
             j["audio_bins_processed"] = res.audio_bins_processed;

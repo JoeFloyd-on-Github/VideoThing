@@ -48,12 +48,13 @@ _POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8
 BAND_EDGES = [(10, 26), (26, 64), (64, 140), (140, 244)]
 
 # Standard broadcast commercial spot durations (seconds) and prior weights
+# Includes 90s and 120s long-form spots (e.g. ASPCA, direct-response, pharma)
 STANDARD_SPOT_DURS: list[tuple[float, float]] = [
     (30.0, 2.2),
     (15.0, 1.9),
-    (60.0, 1.5),
-    (90.0, 1.15),
-    (120.0, 1.05),
+    (60.0, 1.55),
+    (90.0, 1.45),
+    (120.0, 1.42),
     (20.0, 1.0),
     (45.0, 0.9),
     (10.0, 0.8),
@@ -170,10 +171,13 @@ def segment_break_into_spots(
 
     # Build discrete candidate boundary grid: 0.5s grid + exact silence valley timestamps + exact end
     grid_pts: list[tuple[float, float]] = [(0.0, 0.0)]  # (t_rel, dip_bonus)
-    # Add silence valleys that are at least 7s from start and 7s from end
+    # Add silence valleys that are at least 7s from start and 7s from end.
+    # Only strong broadcast-splice silence valleys (vstr >= 16 dB) receive full split bonus so
+    # gentle dramatic pauses inside 90s/120s single spots (e.g., ASPCA) do not chop the spot in half.
     for vt, vstr in valleys:
         if 7.0 <= vt <= dur - 7.0:
-            grid_pts.append((vt, min(2.4, 0.8 + vstr * 0.06)))
+            bonus = min(2.4, 0.65 + vstr * 0.06) if vstr >= 16.0 else min(0.55, 0.25 + vstr * 0.02)
+            grid_pts.append((vt, bonus))
     # Also add coarse 1.0s grid points so DP always finds a valid path even without silence dips
     for sec in range(8, int(dur) - 6):
         t_c = float(sec)
@@ -206,19 +210,20 @@ def segment_break_into_spots(
             if dp[i] <= neg_inf * 0.5:
                 continue
             seg_d = tj - merged_pts[i][0]
-            if seg_d < 7.5 or seg_d > 124.0:
+            if seg_d < 7.5 or seg_d > 126.0:
                 continue
             # Score closeness to standard broadcast spot durations (10, 15, 20, 30, 45, 60, 90, 120s),
-            # scaled by segment duration so splitting 30s into 3x10s does not earn 3x the prior bonus.
+            # scaled by segment duration so splitting 30s into 3x10s or 120s into 2x60s/4x30s does not
+            # earn extra prior bonus without genuine broadcast silence boundaries.
             best_dur_score = -2.5 * (seg_d / 30.0)
             for std_d, prior_w in STANDARD_SPOT_DURS:
                 err = abs(seg_d - std_d)
-                tol = 3.0 if std_d >= 90.0 else 2.2
+                tol = 3.5 if std_d >= 90.0 else 2.2
                 if err <= tol:
-                    sc = (prior_w - (err * 0.95)) * (seg_d / 30.0)
+                    sc = (prior_w - (err * 0.85)) * (seg_d / 30.0)
                     if sc > best_dur_score:
                         best_dur_score = sc
-            # Per-split cost (-2.4) ensures DP only splits at strong silence valleys into standard 15/30/60s spots
+            # Per-split cost (-2.4) ensures DP only splits at strong silence valleys into standard 15/30/60/90/120s spots
             split_cost = 2.4 if j < n - 1 else 0.0
             cand = dp[i] + best_dur_score + (dip_bonus if j < n - 1 else 0.0) - split_cost
             if cand > dp[j]:
@@ -593,16 +598,26 @@ def index_verified_commercials(
     broadcast_date: str = "",
     stream_uid: str = "",
     enqueue_ai: bool = False,
+    cuts_reviewed: bool = False,
+    require_human_verified: bool = True,
 ) -> dict[str, Any]:
     """
-    Segment all human-verified commercial breaks for `group_id` into individual commercial
-    spots (10/15/20/30/45/60s + silence-dip snapping), extract start/mid/end spectral-peak
+    Segment human-verified commercial breaks for `group_id` into individual commercial
+    spots (10/15/20/30/45/60/90/120s + silence-dip snapping), extract start/mid/end spectral-peak
     audio fingerprints + 2 fps video dHashes, deduplicate against existing spots, record
     each airing in `commercial_airings`, and optionally enqueue new spots for idle AI summary.
+
+    POLICY: When `require_human_verified=True` (default), ONLY breaks explicitly verified by a
+    human (`cuts_reviewed=True` or `br.get("human_verified") is True`) are indexed.
     """
     t0 = time.perf_counter()
     eff_date = str(broadcast_date or "").strip() or _infer_broadcast_date(show_title) or _infer_broadcast_date(video_path)
-    if not commercials:
+    if require_human_verified and not cuts_reviewed:
+        eligible_comms = [br for br in (commercials or []) if isinstance(br, dict) and bool(br.get("human_verified"))]
+    else:
+        eligible_comms = list(commercials or [])
+
+    if not eligible_comms:
         return {
             "group_id": group_id,
             "breaks_indexed": 0,
@@ -611,10 +626,12 @@ def index_verified_commercials(
             "deduplicated_spots": 0,
             "total_hashes_added": 0,
             "queued_for_ai": 0,
+            "skipped_unverified": bool(commercials) and require_human_verified and not cuts_reviewed,
             "elapsed_sec": 0.0,
             "spots": [],
         }
 
+    is_verified_batch = bool(cuts_reviewed or require_human_verified)
     meta_map = db.get_commercial_fp_metadata_map()
     breaks_indexed = 0
     spots_segmented = 0
@@ -624,7 +641,7 @@ def index_verified_commercials(
     total_hashes = 0
     indexed_spots_out: list[dict[str, Any]] = []
 
-    for b_idx, br in enumerate(commercials):
+    for b_idx, br in enumerate(eligible_comms):
         b_start = float(br.get("start_sec") or 0.0)
         b_end = float(br.get("end_sec") or 0.0)
         b_dur = b_end - b_start
@@ -669,6 +686,7 @@ def index_verified_commercials(
                     duration_sec=round(sp_dur, 3),
                     match_mode="indexed_dedup",
                     confidence=1.0,
+                    reviewed=is_verified_batch,
                 )
                 dedup_spots += 1
                 indexed_spots_out.append({
@@ -702,6 +720,7 @@ def index_verified_commercials(
                 label=label,
                 chromaprint=cprint,
                 video_hashes=sp_vhashes_hex,
+                reviewed=is_verified_batch,
             )
             db.record_commercial_airing(
                 ad_fp_id,
@@ -716,6 +735,7 @@ def index_verified_commercials(
                 duration_sec=round(sp_dur, 3),
                 match_mode="indexed",
                 confidence=1.0,
+                reviewed=is_verified_batch,
             )
             if enqueue_ai:
                 try:
@@ -742,6 +762,10 @@ def index_verified_commercials(
                 "landmark_count": len(landmarks),
             })
 
+    sync_review = getattr(db, "sync_reviewed_flags", None)
+    if sync_review:
+        sync_review(group_id)
+
     return {
         "group_id": group_id,
         "breaks_indexed": breaks_indexed,
@@ -762,13 +786,19 @@ def match_known_commercials_in_video(
     *,
     duration_sec: float = 10800.0,
     record_stats: bool = True,
+    verified_only: bool = True,
 ) -> dict[str, Any]:
     """
     Scan a video's 8 kHz audio track against the SQLite Known Commercial Audio Fingerprint DB.
+    When `verified_only=True` (default), restricts matching strictly to human-verified spots (`reviewed=1`).
     Returns exact `[start_sec, end_sec]` matches for every recognized commercial spot (~100 ms precision).
     """
     t0 = time.perf_counter()
-    meta_map = db.get_commercial_fp_metadata_map()
+    all_meta = db.get_commercial_fp_metadata_map()
+    if verified_only:
+        meta_map = {k: v for k, v in all_meta.items() if bool(v.get("reviewed", 0))}
+    else:
+        meta_map = all_meta
     if not meta_map:
         return {"matched_spots": [], "elapsed_sec": 0.0, "db_spots_checked": 0}
 
@@ -860,6 +890,10 @@ def match_known_commercials_in_video(
             "confidence": conf,
             "boundary_kind": str(meta.get("boundary_kind") or "middle"),
             "label": str(meta.get("label") or ""),
+            "reviewed": bool(meta.get("reviewed", 0)),
+            "is_promo": bool(meta.get("is_promo", 0)),
+            "brand": str(meta.get("brand") or ""),
+            "product": str(meta.get("product") or ""),
             "_lm_cnt": lm_cnt,
         })
 
@@ -937,6 +971,26 @@ def match_known_commercials_in_video(
         "elapsed_sec": round(time.perf_counter() - t0, 3),
         "db_spots_checked": len(meta_map),
     }
+
+
+def scan_video_for_known_commercials(
+    video_path: str,
+    db: VidCleanDB,
+    *,
+    duration_sec: float = 10800.0,
+    compute_gpu: int = 0,
+    verified_only: bool = True,
+) -> list[dict[str, Any]]:
+    """Plugin-facing helper used by `ad_fingerprint@2.0.0`: returns verified matched spots."""
+    _ = compute_gpu
+    res = match_known_commercials_in_video(
+        video_path,
+        db,
+        duration_sec=duration_sec,
+        record_stats=True,
+        verified_only=verified_only,
+    )
+    return list(res.get("matched_spots") or [])
 
 
 def apply_commercial_fingerprint_matches(

@@ -755,6 +755,12 @@ export default function App() {
   });
   const [chainEvalLoading, setChainEvalLoading] = useState(false);
   const [chainEvalRes, setChainEvalRes] = useState<any>(null);
+  const [labTapA, setLabTapA] = useState<number>(0);
+  const [labTapB, setLabTapB] = useState<number>(-1);
+  const [labViewMode, setLabViewMode] = useState<'slider' | 'side_by_side' | 'diagnostic'>('slider');
+  const [labDiagId, setLabDiagId] = useState<string>('diag_diff_heatmap');
+  const [labDiagGain, setLabDiagGain] = useState<number>(6);
+  const [labFrameIdx, setLabFrameIdx] = useState<number>(0);
   const hydratedChainForGroupRef = useRef<string>('');
   const autoStreamedRef = useRef<Set<string>>(new Set());
   const remoteOutputDirHandlesRef = useRef<Map<string, any>>(new Map());
@@ -767,9 +773,21 @@ export default function App() {
   const [masterTapB, setMasterTapB] = useState<number>(-1);
   const [masterDiagId, setMasterDiagId] = useState<string>('diag_diff_heatmap');
   const [liveTaps, setLiveTaps] = useState<Array<{ index: number; label: string }>>([]);
-  const [liveDiagPlugins, setLiveDiagPlugins] = useState<Array<{ id: string; display_name: string; requires_two_taps: boolean }>>([]);
+  const [liveDiagPlugins, setLiveDiagPlugins] = useState<Array<{ id: string; name?: string; display_name?: string; requires_pair?: boolean; requires_two_taps?: boolean }>>([]);
   const [fullscreenLive, setFullscreenLive] = useState<boolean>(false);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
+
+  // Fetch available Diagnostic Tap plugins once on mount for Processing Lab (Tab 3) and Mastering Monitor (Tab 4)
+  useEffect(() => {
+    fetch('/api/diagnostics/taps')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (Array.isArray(d?.plugins) && d.plugins.length > 0) {
+          setLiveDiagPlugins(d.plugins);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (!fullscreenLive) return;
@@ -1470,8 +1488,15 @@ export default function App() {
     }
   };
 
-  const runPluginChainEval = async () => {
+  const runPluginChainEval = async (overrideSampleSec?: number) => {
     if (!group || !chainValidation.valid) return;
+    const sampleSecNum =
+      typeof overrideSampleSec === 'number' && Number.isFinite(overrideSampleSec)
+        ? Math.max(0, Math.round(overrideSampleSec * 10) / 10)
+        : Number(labSampleSec) || 120;
+    if (typeof overrideSampleSec === 'number' && Number.isFinite(overrideSampleSec)) {
+      setLabSampleSec(String(sampleSecNum));
+    }
     setChainEvalLoading(true);
     setBusyMsg(null);
     try {
@@ -1480,7 +1505,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           group_id: group.group_id,
-          sample_sec: Number(labSampleSec) || 120,
+          sample_sec: sampleSecNum,
           clip_duration_sec: 3.0,
           plugin_chain: pluginChain,
           passthrough: pluginChain.length === 0,
@@ -1494,6 +1519,9 @@ export default function App() {
       } else {
         const res = await r.json();
         setChainEvalRes(res);
+        setLabTapA(0);
+        setLabTapB(-1);
+        setLabFrameIdx(0);
         // Also persist the tested chain as the group's processing choice
         await fetch(`/api/groups/${group.group_id}/select-method`, {
           method: 'POST',
@@ -1506,6 +1534,15 @@ export default function App() {
       setBusyMsg(`Plugin chain evaluation failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setChainEvalLoading(false);
+    }
+  };
+
+  const jumpToBugOrBannerInLab = (targetSec: number) => {
+    const clamped = Math.max(0, Math.min(durationSec > 5 ? durationSec - 3.5 : targetSec, Math.round(targetSec * 10) / 10));
+    setLabSampleSec(String(clamped));
+    setTab('processing');
+    if (sourceAvailable && chainValidation.valid) {
+      void runPluginChainEval(clamped);
     }
   };
 
@@ -2853,9 +2890,130 @@ export default function App() {
               )
             )}
 
-            {/* === TAB 2: VERSIONED GPU PROCESSOR PLUGIN CHAIN & SAME-FRAME A/B LAB === */}
+            {/* === TAB 3: VERSIONED GPU PROCESSOR PLUGIN CHAIN & MULTI-TAP SAME-FRAME A/B LAB === */}
             {tab === 'processing' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                {/* Detected BUG & Banner Quick-Jump Strip for rapid plugin performance inspection */}
+                {(() => {
+                  const allBugs: any[] = diagData?.reports?.bug_blueprint?.report?.bugs || [];
+                  const activeBugs = allBugs.filter((b: any) => b.review_status !== 'rejected');
+                  const cornerBugs = activeBugs.filter((b: any) => b.classification !== 'promo_banner');
+                  const banners = activeBugs.filter((b: any) => b.classification === 'promo_banner');
+                  return (
+                    <div
+                      className="card"
+                      style={{
+                        padding: '10px 14px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                        borderColor: activeBugs.length > 0 ? 'rgba(56,189,248,0.32)' : 'rgba(148,163,184,0.18)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span style={{ fontWeight: 700, fontSize: 12.5, color: '#e2e8f0' }}>
+                            Jump to Detected BUG / Banner Offsets
+                          </span>
+                          <span className="mono" style={{ fontSize: 11, color: '#94a3b8' }}>
+                            {activeBugs.length > 0
+                              ? `${cornerBugs.length} Corner BUG(s) · ${banners.length} Banner(s) — click any timestamp to test chain at that spot`
+                              : 'No BUG/Banner blueprint scanned yet'}
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            onClick={() => setTab('diagnostics')}
+                            style={{ fontSize: 11, padding: '3px 8px' }}
+                          >
+                            View Full Blueprint (Tab 2)
+                          </button>
+                          {activeBugs.length === 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              disabled={diagLoading || !sourceAvailable}
+                              onClick={runDiagnostics}
+                              style={{ fontSize: 11, padding: '3px 9px' }}
+                            >
+                              {diagLoading ? <Loader2 size={12} className="spin" /> : <Activity size={12} />}
+                              {diagLoading ? 'Scanning...' : 'Scan BUGs & Banners'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {activeBugs.length > 0 && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          {activeBugs.map((b: any) => {
+                            const isBanner = b.classification === 'promo_banner';
+                            const ivs: any[] = Array.isArray(b.intervals) ? b.intervals : [];
+                            const accent = isBanner ? '#f59e0b' : '#38bdf8';
+                            const bg = isBanner ? 'rgba(245,158,11,0.12)' : 'rgba(56,189,248,0.12)';
+                            const bd = isBanner ? 'rgba(245,158,11,0.42)' : 'rgba(56,189,248,0.38)';
+                            return (
+                              <div
+                                key={b.bug_id}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  flexWrap: 'wrap',
+                                  fontSize: 11,
+                                }}
+                              >
+                                <span
+                                  className="mono"
+                                  style={{
+                                    padding: '2px 7px',
+                                    borderRadius: 5,
+                                    fontWeight: 700,
+                                    background: bg,
+                                    border: `1px solid ${bd}`,
+                                    color: accent,
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {isBanner ? 'BANNER' : 'BUG'} {b.bug_id} · {b.region} ({b.presence_pct}%)
+                                </span>
+                                {ivs.map((iv: any, idxIv: number) => {
+                                  const s = Number(iv.start_sec ?? 0);
+                                  const e = Number(iv.end_sec ?? s + 4);
+                                  const jumpT = Number.isFinite(Number(iv.peak_sec))
+                                    ? Number(iv.peak_sec)
+                                    : Math.round(((s + e) * 0.5) * 10) / 10;
+                                  const isCur = Math.abs((Number(labSampleSec) || 0) - jumpT) <= 2.5;
+                                  return (
+                                    <button
+                                      key={`${b.bug_id}_${idxIv}`}
+                                      type="button"
+                                      className="btn btn-ghost mono"
+                                      disabled={chainEvalLoading || !sourceAvailable || !chainValidation.valid}
+                                      onClick={() => jumpToBugOrBannerInLab(jumpT)}
+                                      title={`Jump Processing Lab to ${fmtTime(jumpT)} (${fmtTime(s)} → ${fmtTime(e)}) and test chain`}
+                                      style={{
+                                        fontSize: 10.5,
+                                        padding: '2px 7px',
+                                        borderColor: isCur ? accent : bd,
+                                        background: isCur ? bg : 'rgba(15,23,42,0.75)',
+                                        color: isCur ? '#f8fafc' : '#cbd5e1',
+                                      }}
+                                    >
+                                      @ {fmtTime(jumpT)} ({fmtTime(s)}→{fmtTime(e)})
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Versioned Multi-Processor Plugin Chain Builder (shared with Engineering Lab) */}
                 <div className="card" style={{ padding: 16, display: 'grid', gridTemplateColumns: '380px 1fr', gap: 16, alignItems: 'start' }}>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
@@ -2880,8 +3038,8 @@ export default function App() {
                           }}
                         >
                           {approvedBugs > 0
-                            ? `BUG Removal Ready: ${approvedBugs} approved BUG blueprint hint(s) attached — add "bug_removal" in the GPU Processor Chain above.`
-                            : 'BUG Removal Available (Auto-Discovery): Add "bug_removal" above, or run the optional Multi-BUG Blueprint scan in Tab 2 to supply guided hints.'}
+                            ? `BUG/Banner Removal Ready: ${approvedBugs} approved blueprint hint(s) attached — add "bug_removal" or "banner_removal" above.`
+                            : 'BUG Removal Available (Auto-Discovery): Add "bug_removal" above, or run the Multi-BUG Blueprint scan in Tab 2 to supply guided hints.'}
                         </div>
                       );
                     })()}
@@ -2895,7 +3053,7 @@ export default function App() {
                       />
                       <button
                         className="btn btn-primary"
-                        onClick={runPluginChainEval}
+                        onClick={() => runPluginChainEval()}
                         disabled={chainEvalLoading || !chainValidation.valid || !sourceAvailable}
                         title={!sourceAvailable ? 'Source video is no longer available' : undefined}
                         style={{ flex: 1, justifyContent: 'center' }}
@@ -2927,74 +3085,340 @@ export default function App() {
                         fontWeight: 700,
                       }}
                     >
-                      <Play size={13} /> Save Chain &amp; Proceed to 3. Remaster &amp; Output →
+                      <Play size={13} /> Save Chain &amp; Proceed to 4. Remaster &amp; Output →
                     </button>
                   </div>
 
-                  {/* Live Plugin Chain Evaluation Preview */}
+                  {/* Live Multi-Tap Plugin Chain Evaluation Preview (Req #13, #14) */}
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
-                    {chainEvalRes ? (
-                      <>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                          <span style={{ fontWeight: 700, fontSize: 13.5, color: '#f8fafc' }}>
-                            Chain Preview: <span className="mono" style={{ color: '#38bdf8' }}>{chainEvalRes.mode}</span>
-                          </span>
-                          <span className="mono" style={{ fontSize: 11.5, color: '#cbd5e1' }}>
-                            Sharp: <strong>{chainEvalRes.metrics?.sharpness_retention_pct}%</strong> · Bad Edges:{' '}
-                            <strong>
-                              {chainEvalRes.metrics?.bad_edge_before_pct}% → {chainEvalRes.metrics?.bad_edge_after_pct}%
-                            </strong>{' '}
-                            · SSIM: <strong>{chainEvalRes.metrics?.ssim}</strong> · {chainEvalRes.test_fps} fps
-                          </span>
-                        </div>
-                        {chainEvalRes.plugin_telemetry && chainEvalRes.plugin_telemetry.length > 0 && (
-                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                            {chainEvalRes.plugin_telemetry.map((pt: any, i: number) => (
-                              <span
-                                key={i}
-                                className="mono"
-                                style={{
-                                  fontSize: 11,
-                                  padding: '2px 8px',
-                                  borderRadius: 6,
-                                  background: 'rgba(56,189,248,0.12)',
-                                  border: '1px solid rgba(56,189,248,0.28)',
-                                  color: '#bae6fd',
-                                }}
-                              >
-                                {pt.id}@{pt.version}: {Number(pt.total_pixels_modified || 0).toLocaleString()} px ({pt.notes})
-                              </span>
-                            ))}
+                    {chainEvalRes ? (() => {
+                      const evalTaps: Array<{ index: number; label: string }> = Array.isArray(chainEvalRes.taps)
+                        ? chainEvalRes.taps
+                        : [];
+                      const hasTapBus = Boolean(chainEvalRes.tap_base_url && evalTaps.length > 0);
+                      const maxFrames = Math.max(1, Number(chainEvalRes.loop_frames || chainEvalRes.frames_stored || 1));
+                      const clampedFrame = Math.max(0, Math.min(maxFrames - 1, labFrameIdx));
+                      const effTapB =
+                        labTapB < 0 && evalTaps.length > 0 ? evalTaps[evalTaps.length - 1].index : labTapB;
+                      const labelOfEvalTap = (idx: number) =>
+                        evalTaps.find((t) => t.index === idx)?.label || (idx === 0 ? 'Tap 0: Source' : `Tap ${idx}`);
+                      const tapAUrl = hasTapBus
+                        ? `${chainEvalRes.tap_base_url}/${labTapA}/${clampedFrame}.jpg?w=1280`
+                        : chainEvalRes.metrics?.before_b64;
+                      const tapBUrl = hasTapBus
+                        ? `${chainEvalRes.tap_base_url}/${effTapB}/${clampedFrame}.jpg?w=1280`
+                        : chainEvalRes.metrics?.after_b64;
+                      const diagUrl =
+                        hasTapBus && chainEvalRes.diagnostic_base_url
+                          ? `${chainEvalRes.diagnostic_base_url}/${encodeURIComponent(labDiagId)}/${clampedFrame}.jpg?tap_a=${labTapA}&tap_b=${effTapB}&gain=${labDiagGain}&w=960`
+                          : null;
+                      const diagChoices =
+                        liveDiagPlugins.length > 0
+                          ? liveDiagPlugins
+                          : [
+                              { id: 'diag_diff_heatmap', name: 'Amplified Pixel-Diff Heatmap (|Tap B - Tap A|)', requires_pair: true },
+                              { id: 'diag_bad_edge_comb', name: 'Interlace Bad-Edge & Sawtooth Comb Overlay', requires_pair: false },
+                              { id: 'diag_color_occupancy', name: 'Color Space Occupancy (Waveform + UV Vectorscope)', requires_pair: false },
+                              { id: 'diag_block_grid', name: '8x8 Macroblock Compression Seam Map', requires_pair: false },
+                              { id: 'diag_seam_artifact', name: 'ROI Boundary Seam & Halo Artifact Inspector', requires_pair: true },
+                            ];
+                      const fpsLoop = Number(chainEvalRes.loop_fps || 12);
+                      return (
+                        <>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                            <span style={{ fontWeight: 700, fontSize: 13.5, color: '#f8fafc' }}>
+                              Chain Preview @ <span className="mono" style={{ color: '#34d399' }}>{fmtTime(Number(chainEvalRes.sample_sec ?? labSampleSec ?? 0))}</span> ·{' '}
+                              <span className="mono" style={{ color: '#38bdf8' }}>{chainEvalRes.mode}</span>
+                            </span>
+                            <span className="mono" style={{ fontSize: 11.5, color: '#cbd5e1' }}>
+                              Sharp: <strong>{chainEvalRes.metrics?.sharpness_retention_pct}%</strong> · Bad Edges:{' '}
+                              <strong>
+                                {chainEvalRes.metrics?.bad_edge_before_pct}% → {chainEvalRes.metrics?.bad_edge_after_pct}%
+                              </strong>{' '}
+                              · SSIM: <strong>{chainEvalRes.metrics?.ssim}</strong> · {chainEvalRes.test_fps} fps
+                            </span>
                           </div>
-                        )}
-                        {chainEvalRes.metrics?.before_b64 && chainEvalRes.metrics?.after_b64 && (
-                          <div style={{ position: 'relative', width: '100%', borderRadius: 8, overflow: 'hidden', border: '1px solid rgba(148,163,184,0.2)' }}>
-                            <img src={chainEvalRes.metrics.after_b64} alt="Processed" style={{ width: '100%', display: 'block' }} />
+
+                          {chainEvalRes.plugin_telemetry && chainEvalRes.plugin_telemetry.length > 0 && (
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                              {chainEvalRes.plugin_telemetry.map((pt: any, i: number) => (
+                                <span
+                                  key={i}
+                                  className="mono"
+                                  style={{
+                                    fontSize: 11,
+                                    padding: '2px 8px',
+                                    borderRadius: 6,
+                                    background: 'rgba(56,189,248,0.12)',
+                                    border: '1px solid rgba(56,189,248,0.28)',
+                                    color: '#bae6fd',
+                                  }}
+                                >
+                                  {pt.id}@{pt.version}: {Number(pt.total_pixels_modified || 0).toLocaleString()} px ({pt.notes})
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* DirectShow-Style Multi-Tap Point Selector + Diagnostic Tap Selector (zero re-run in VRAM!) */}
+                          {hasTapBus && (
                             <div
                               style={{
-                                position: 'absolute',
-                                inset: 0,
-                                clipPath: `inset(0 ${100 - sliderPct}% 0 0)`,
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 8,
+                                padding: '8px 10px',
+                                borderRadius: 8,
+                                background: 'rgba(15,23,42,0.75)',
+                                border: '1px solid rgba(56,189,248,0.28)',
                               }}
                             >
-                              <img src={chainEvalRes.metrics.before_b64} alt="Original" style={{ width: '100%', display: 'block' }} />
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5 }}>
+                                <label className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#94a3b8' }}>
+                                  Tap A (Left):
+                                  <select
+                                    value={labTapA}
+                                    onChange={(e) => setLabTapA(Number(e.target.value))}
+                                    style={{
+                                      padding: '3px 7px',
+                                      borderRadius: 5,
+                                      background: '#020617',
+                                      border: '1px solid rgba(56,189,248,0.4)',
+                                      color: '#7dd3fc',
+                                      fontSize: 11,
+                                    }}
+                                  >
+                                    {evalTaps.map((t) => (
+                                      <option key={`ta_${t.index}`} value={t.index}>
+                                        {t.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                                <label className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#94a3b8' }}>
+                                  Tap B (Right):
+                                  <select
+                                    value={effTapB}
+                                    onChange={(e) => setLabTapB(Number(e.target.value))}
+                                    style={{
+                                      padding: '3px 7px',
+                                      borderRadius: 5,
+                                      background: '#020617',
+                                      border: '1px solid rgba(52,211,153,0.45)',
+                                      color: '#6ee7b7',
+                                      fontSize: 11,
+                                    }}
+                                  >
+                                    {evalTaps.map((t) => (
+                                      <option key={`tb_${t.index}`} value={t.index}>
+                                        {t.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                                <div style={{ display: 'inline-flex', gap: 4, marginLeft: 'auto' }}>
+                                  {(
+                                    [
+                                      ['slider', 'A/B Split'],
+                                      ['side_by_side', 'A/B + Diagnostic'],
+                                      ['diagnostic', 'Diagnostic Only'],
+                                    ] as const
+                                  ).map(([mId, mLbl]) => (
+                                    <button
+                                      key={mId}
+                                      type="button"
+                                      className="btn btn-ghost"
+                                      onClick={() => setLabViewMode(mId)}
+                                      style={{
+                                        fontSize: 11,
+                                        padding: '3px 8px',
+                                        borderColor: labViewMode === mId ? '#38bdf8' : undefined,
+                                        background: labViewMode === mId ? 'rgba(56,189,248,0.18)' : undefined,
+                                        color: labViewMode === mId ? '#e0f2fe' : '#94a3b8',
+                                      }}
+                                    >
+                                      {mLbl}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              {(labViewMode === 'side_by_side' || labViewMode === 'diagnostic') && (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5 }}>
+                                  <label className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#fbbf24' }}>
+                                    Diagnostic Tap:
+                                    <select
+                                      value={labDiagId}
+                                      onChange={(e) => setLabDiagId(e.target.value)}
+                                      style={{
+                                        padding: '3px 7px',
+                                        borderRadius: 5,
+                                        background: '#020617',
+                                        border: '1px solid rgba(251,191,36,0.45)',
+                                        color: '#fde68a',
+                                        fontSize: 11,
+                                      }}
+                                    >
+                                      {diagChoices.map((dp) => (
+                                        <option key={dp.id} value={dp.id}>
+                                          {dp.name || dp.display_name || dp.id}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                  {labDiagId === 'diag_diff_heatmap' && (
+                                    <label className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#94a3b8' }}>
+                                      Gain:
+                                      <select
+                                        value={labDiagGain}
+                                        onChange={(e) => setLabDiagGain(Number(e.target.value))}
+                                        style={{
+                                          padding: '2px 6px',
+                                          borderRadius: 5,
+                                          background: '#020617',
+                                          border: '1px solid rgba(148,163,184,0.3)',
+                                          color: '#e2e8f0',
+                                          fontSize: 11,
+                                        }}
+                                      >
+                                        {[2, 4, 6, 10, 16].map((g) => (
+                                          <option key={g} value={g}>
+                                            {g}x
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+                                  )}
+                                </div>
+                              )}
+
+                              {maxFrames > 1 && (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost mono"
+                                    onClick={() => setLabFrameIdx((f) => (f - 1 + maxFrames) % maxFrames)}
+                                    style={{ fontSize: 10.5, padding: '2px 7px' }}
+                                  >
+                                    -1f
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost mono"
+                                    onClick={() => setLabFrameIdx((f) => (f + 1) % maxFrames)}
+                                    style={{ fontSize: 10.5, padding: '2px 7px' }}
+                                  >
+                                    +1f
+                                  </button>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={maxFrames - 1}
+                                    value={clampedFrame}
+                                    onChange={(e) => setLabFrameIdx(Number(e.target.value))}
+                                    style={{ flex: 1, accentColor: '#38bdf8' }}
+                                  />
+                                  <span className="mono" style={{ color: '#94a3b8', whiteSpace: 'nowrap' }}>
+                                    Frame {clampedFrame + 1}/{maxFrames} (+{(clampedFrame / Math.max(1, fpsLoop)).toFixed(2)}s)
+                                  </span>
+                                </div>
+                              )}
                             </div>
-                            <div style={{ position: 'absolute', top: 0, bottom: 0, left: `${sliderPct}%`, width: 2, background: '#38bdf8' }} />
-                            <input
-                              type="range"
-                              min={0}
-                              max={100}
-                              value={sliderPct}
-                              onChange={(e) => setSliderPct(Number(e.target.value))}
-                              style={{ position: 'absolute', inset: 0, opacity: 0, cursor: 'ew-resize', width: '100%', height: '100%' }}
-                            />
+                          )}
+
+                          {/* Rendered Frame View(s) */}
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: labViewMode === 'side_by_side' && diagUrl ? '1fr 1fr' : '1fr',
+                              gap: 10,
+                              alignItems: 'start',
+                            }}
+                          >
+                            {labViewMode !== 'diagnostic' && tapAUrl && tapBUrl && (
+                              <div style={{ position: 'relative', width: '100%', borderRadius: 8, overflow: 'hidden', border: '1px solid rgba(148,163,184,0.25)' }}>
+                                <img src={tapBUrl} alt={labelOfEvalTap(effTapB)} style={{ width: '100%', display: 'block' }} />
+                                <div
+                                  style={{
+                                    position: 'absolute',
+                                    inset: 0,
+                                    clipPath: `inset(0 ${100 - sliderPct}% 0 0)`,
+                                  }}
+                                >
+                                  <img src={tapAUrl} alt={labelOfEvalTap(labTapA)} style={{ width: '100%', display: 'block' }} />
+                                </div>
+                                <div style={{ position: 'absolute', top: 0, bottom: 0, left: `${sliderPct}%`, width: 2, background: '#38bdf8' }} />
+                                <div
+                                  className="mono"
+                                  style={{
+                                    position: 'absolute',
+                                    top: 8,
+                                    left: 8,
+                                    fontSize: 10.5,
+                                    padding: '2px 7px',
+                                    borderRadius: 5,
+                                    background: 'rgba(2,6,23,0.82)',
+                                    border: '1px solid rgba(56,189,248,0.45)',
+                                    color: '#7dd3fc',
+                                  }}
+                                >
+                                  A: {labelOfEvalTap(labTapA)}
+                                </div>
+                                <div
+                                  className="mono"
+                                  style={{
+                                    position: 'absolute',
+                                    top: 8,
+                                    right: 8,
+                                    fontSize: 10.5,
+                                    padding: '2px 7px',
+                                    borderRadius: 5,
+                                    background: 'rgba(2,6,23,0.82)',
+                                    border: '1px solid rgba(52,211,153,0.45)',
+                                    color: '#6ee7b7',
+                                  }}
+                                >
+                                  B: {labelOfEvalTap(effTapB)}
+                                </div>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={100}
+                                  value={sliderPct}
+                                  onChange={(e) => setSliderPct(Number(e.target.value))}
+                                  style={{ position: 'absolute', inset: 0, opacity: 0, cursor: 'ew-resize', width: '100%', height: '100%' }}
+                                />
+                              </div>
+                            )}
+
+                            {(labViewMode === 'side_by_side' || labViewMode === 'diagnostic') && diagUrl && (
+                              <div style={{ position: 'relative', width: '100%', borderRadius: 8, overflow: 'hidden', border: '1px solid rgba(251,191,36,0.35)' }}>
+                                <img src={diagUrl} alt="Diagnostic Tap" style={{ width: '100%', display: 'block' }} />
+                                <div
+                                  className="mono"
+                                  style={{
+                                    position: 'absolute',
+                                    top: 8,
+                                    left: 8,
+                                    fontSize: 10.5,
+                                    padding: '2px 7px',
+                                    borderRadius: 5,
+                                    background: 'rgba(2,6,23,0.84)',
+                                    border: '1px solid rgba(251,191,36,0.45)',
+                                    color: '#fde68a',
+                                  }}
+                                >
+                                  {diagChoices.find((d) => d.id === labDiagId)?.name || diagChoices.find((d) => d.id === labDiagId)?.display_name || labDiagId}
+                                </div>
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </>
-                    ) : (
+                        </>
+                      );
+                    })() : (
                       <div style={{ padding: 28, textAlign: 'center', color: '#94a3b8', fontSize: 13 }}>
                         Build your versioned GPU processor chain on the left (add multiple processors, reorder, or pick versions) and click{' '}
-                        <strong style={{ color: '#e2e8f0' }}>Test Plugin Chain (A/B)</strong> to inspect the exact same-frame result in VRAM.
+                        <strong style={{ color: '#e2e8f0' }}>Test Plugin Chain (A/B)</strong> — or click any detected BUG/Banner timestamp above — to inspect ANY two pipeline taps &amp; diagnostic overlays live in GPU VRAM.
                       </div>
                     )}
                   </div>
@@ -3326,7 +3750,7 @@ export default function App() {
                                       ]
                                   ).map((dp) => (
                                     <option key={dp.id} value={dp.id}>
-                                      {dp.display_name}
+                                      {dp.name || dp.display_name || dp.id}
                                     </option>
                                   ))}
                                 </select>
@@ -3800,53 +4224,168 @@ export default function App() {
                         Download BUG Blueprint JSON
                       </a>
                     </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 10 }}>
-                      {(diagData.reports.bug_blueprint.report?.bugs || []).map((b: any) => (
-                        <div key={b.bug_id} style={{ padding: 10, borderRadius: 8, background: 'rgba(15,23,42,0.7)', border: '1px solid rgba(56,189,248,0.32)', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <span className="mono" style={{ fontWeight: 700, fontSize: 12.5, color: '#38bdf8' }}>
-                              {b.bug_id} · {b.region}
-                            </span>
-                            <span className="mono" style={{ fontSize: 10.5, padding: '2px 6px', borderRadius: 4, background: 'rgba(168,85,247,0.2)', color: '#d8b4fe' }}>
-                              {b.classification}
-                            </span>
-                          </div>
-                          {b.mask_png_b64 && (
-                            <div style={{ background: '#020617', padding: 6, borderRadius: 6, textAlign: 'center', border: '1px solid rgba(148,163,184,0.2)' }}>
-                              <img src={b.mask_png_b64} alt={b.bug_id} style={{ maxHeight: 72, maxWidth: '100%', objectFit: 'contain' }} />
-                            </div>
-                          )}
-                          <div className="mono" style={{ fontSize: 11, color: '#cbd5e1' }}>
-                            BBox: [{(b.bbox_px || []).join(', ')}] · Alpha: ~{b.estimated_alpha} · On-screen: {b.presence_pct}%
-                          </div>
-                          <div className="mono" style={{ fontSize: 10.5, color: '#94a3b8' }}>
-                            Intervals ({(b.intervals || []).length}):{' '}
-                            {(b.intervals || []).slice(0, 4).map((iv: any) => `${fmtTime(iv.start_sec)}→${fmtTime(iv.end_sec)}`).join(', ')}
-                            {(b.intervals || []).length > 4 ? ' ...' : ''}
-                          </div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4, paddingTop: 6, borderTop: '1px solid rgba(148,163,184,0.14)' }}>
-                            <span className="mono" style={{ fontSize: 10.5, color: b.review_status === 'rejected' ? '#f87171' : '#34d399' }}>
-                              {b.review_status === 'rejected' ? 'REJECTED (skip removal)' : 'APPROVED (ready for BUG removal)'}
-                            </span>
-                            <div style={{ display: 'flex', gap: 5 }}>
-                              <button
-                                className="btn btn-ghost"
-                                onClick={() => reviewBug(b.bug_id, 'approved')}
-                                style={{ fontSize: 10.5, padding: '2px 7px', borderColor: b.review_status !== 'rejected' ? '#10b981' : undefined, color: '#6ee7b7' }}
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))', gap: 12 }}>
+                      {(diagData.reports.bug_blueprint.report?.bugs || []).map((b: any) => {
+                        const isBanner = b.classification === 'promo_banner';
+                        const ivs: any[] = Array.isArray(b.intervals) ? b.intervals : [];
+                        const accent = isBanner ? '#f59e0b' : '#38bdf8';
+                        const firstJump = (() => {
+                          if (Number.isFinite(Number(b.peak_sec))) return Number(b.peak_sec);
+                          if (ivs.length > 0) {
+                            const iv0 = ivs[0];
+                            return Number.isFinite(Number(iv0.peak_sec))
+                              ? Number(iv0.peak_sec)
+                              : Math.round(((Number(iv0.start_sec || 0) + Number(iv0.end_sec || 0)) * 0.5) * 10) / 10;
+                          }
+                          return 120;
+                        })();
+                        return (
+                          <div
+                            key={b.bug_id}
+                            style={{
+                              padding: 12,
+                              borderRadius: 8,
+                              background: 'rgba(15,23,42,0.75)',
+                              border: `1px solid ${isBanner ? 'rgba(245,158,11,0.42)' : 'rgba(56,189,248,0.34)'}`,
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 8,
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                              <span className="mono" style={{ fontWeight: 700, fontSize: 13, color: accent }}>
+                                {b.bug_id} · {b.region}
+                              </span>
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: 10.5,
+                                  padding: '2px 7px',
+                                  borderRadius: 4,
+                                  background: isBanner ? 'rgba(245,158,11,0.2)' : 'rgba(168,85,247,0.2)',
+                                  color: isBanner ? '#fde68a' : '#d8b4fe',
+                                }}
                               >
-                                Approve
-                              </button>
-                              <button
-                                className="btn btn-ghost"
-                                onClick={() => reviewBug(b.bug_id, 'rejected')}
-                                style={{ fontSize: 10.5, padding: '2px 7px', borderColor: b.review_status === 'rejected' ? '#ef4444' : undefined, color: '#fca5a5' }}
-                              >
-                                Reject
-                              </button>
+                                {b.classification}
+                              </span>
+                            </div>
+                            {b.mask_png_b64 && (
+                              <div style={{ background: '#020617', padding: 6, borderRadius: 6, textAlign: 'center', border: '1px solid rgba(148,163,184,0.2)' }}>
+                                <img src={b.mask_png_b64} alt={b.bug_id} style={{ maxHeight: 72, maxWidth: '100%', objectFit: 'contain' }} />
+                              </div>
+                            )}
+                            <div className="mono" style={{ fontSize: 11, color: '#cbd5e1' }}>
+                              BBox: [{(b.bbox_px || []).join(', ')}] · Alpha: ~{b.estimated_alpha} · On-screen: <strong>{b.presence_pct}%</strong>
+                            </div>
+
+                            {/* Visual Timeline Presence Bar across full movie duration */}
+                            {durationSec > 1 && ivs.length > 0 && (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: '#64748b' }} className="mono">
+                                  <span>0:00</span>
+                                  <span>Active Timeline ({ivs.length} span{ivs.length === 1 ? '' : 's'})</span>
+                                  <span>{fmtTime(durationSec)}</span>
+                                </div>
+                                <div
+                                  style={{
+                                    position: 'relative',
+                                    height: 10,
+                                    borderRadius: 4,
+                                    background: '#020617',
+                                    border: '1px solid rgba(148,163,184,0.22)',
+                                    overflow: 'hidden',
+                                  }}
+                                >
+                                  {ivs.map((iv: any, idxIv: number) => {
+                                    const leftPct = Math.max(0, Math.min(100, (100 * Number(iv.start_sec || 0)) / durationSec));
+                                    const widthPct = Math.max(1.2, Math.min(100 - leftPct, (100 * Math.max(1, Number(iv.end_sec || 0) - Number(iv.start_sec || 0))) / durationSec));
+                                    return (
+                                      <div
+                                        key={idxIv}
+                                        title={`${fmtTime(iv.start_sec)} → ${fmtTime(iv.end_sec)}`}
+                                        style={{
+                                          position: 'absolute',
+                                          top: 0,
+                                          bottom: 0,
+                                          left: `${leftPct}%`,
+                                          width: `${widthPct}%`,
+                                          background: accent,
+                                          opacity: 0.9,
+                                        }}
+                                      />
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* All Active Time Offsets (untruncated, clickable to jump directly into Processing Lab!) */}
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                              <div style={{ fontSize: 11, fontWeight: 600, color: '#94a3b8' }}>
+                                Active Time Offsets (click any span to inspect in Processing Lab):
+                              </div>
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, maxHeight: 110, overflowY: 'auto' }}>
+                                {ivs.map((iv: any, idxIv: number) => {
+                                  const s = Number(iv.start_sec || 0);
+                                  const e = Number(iv.end_sec || s + 4);
+                                  const durIv = Number(iv.duration_sec ?? Math.max(0.1, e - s));
+                                  const jumpT = Number.isFinite(Number(iv.peak_sec))
+                                    ? Number(iv.peak_sec)
+                                    : Math.round(((s + e) * 0.5) * 10) / 10;
+                                  return (
+                                    <button
+                                      key={idxIv}
+                                      type="button"
+                                      className="btn btn-ghost mono"
+                                      onClick={() => jumpToBugOrBannerInLab(jumpT)}
+                                      title={`Open Processing Lab @ ${fmtTime(jumpT)} and test current chain`}
+                                      style={{
+                                        fontSize: 11,
+                                        padding: '3px 7px',
+                                        borderColor: isBanner ? 'rgba(245,158,11,0.45)' : 'rgba(56,189,248,0.4)',
+                                        background: isBanner ? 'rgba(245,158,11,0.1)' : 'rgba(56,189,248,0.08)',
+                                        color: '#f1f5f9',
+                                      }}
+                                    >
+                                      {fmtTime(s)} → {fmtTime(e)} <span style={{ color: '#94a3b8' }}>({durIv.toFixed(0)}s)</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2, paddingTop: 6, borderTop: '1px solid rgba(148,163,184,0.14)', gap: 6, flexWrap: 'wrap' }}>
+                              <span className="mono" style={{ fontSize: 10.5, color: b.review_status === 'rejected' ? '#f87171' : '#34d399' }}>
+                                {b.review_status === 'rejected' ? 'REJECTED (skip)' : 'APPROVED'}
+                              </span>
+                              <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost"
+                                  onClick={() => jumpToBugOrBannerInLab(firstJump)}
+                                  style={{ fontSize: 10.5, padding: '2px 8px', borderColor: accent, color: accent }}
+                                >
+                                  Inspect in Lab @ {fmtTime(firstJump)}
+                                </button>
+                                <button
+                                  className="btn btn-ghost"
+                                  onClick={() => reviewBug(b.bug_id, 'approved')}
+                                  style={{ fontSize: 10.5, padding: '2px 7px', borderColor: b.review_status !== 'rejected' ? '#10b981' : undefined, color: '#6ee7b7' }}
+                                >
+                                  Approve
+                                </button>
+                                <button
+                                  className="btn btn-ghost"
+                                  onClick={() => reviewBug(b.bug_id, 'rejected')}
+                                  style={{ fontSize: 10.5, padding: '2px 7px', borderColor: b.review_status === 'rejected' ? '#ef4444' : undefined, color: '#fca5a5' }}
+                                >
+                                  Reject
+                                </button>
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}

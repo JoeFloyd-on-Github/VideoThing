@@ -699,9 +699,12 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
                 resume=True,
                 pause_before_stage4=False,
             )
-            # Post-master background indexing of human-verified commercial cuts into Known Commercial DB
-            v0_c = (g.get("versions") or [{}])[0]
-            verified_ads = list(v0_c.get("commercials") or [])
+            # Post-master background indexing of ONLY human-verified commercial cuts into Known Commercial DB
+            fresh_g = db.load_full_group_state(group_id) or g
+            v0_c = (fresh_g.get("versions") or [{}])[0]
+            cuts_rev = bool(v0_c.get("cuts_reviewed_at"))
+            raw_ads = list(v0_c.get("commercials") or [])
+            verified_ads = raw_ads if cuts_rev else [c for c in raw_ads if bool(c.get("human_verified"))]
             if verified_ads and rec_paths and _is_source_path_available(rec_paths[0]):
                 def _index_ads_bg() -> None:
                     try:
@@ -711,8 +714,10 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
                             rec_paths[0],
                             verified_ads,
                             db,
-                            show_title=str(g.get("title") or ""),
+                            show_title=str(fresh_g.get("title") or ""),
                             enqueue_ai=True,
+                            cuts_reviewed=cuts_rev,
+                            require_human_verified=True,
                         )
                     except Exception as idx_exc:
                         print(f"[stage4-post] background commercial indexing warning for {group_id}: {idx_exc}", flush=True)
@@ -961,18 +966,19 @@ def review_commercial_cuts(group_id: str, body: ReviewCutsRequest) -> dict[str, 
         except Exception as exc:
             res["answer_file_warning"] = str(exc)
 
-        # Req #8: Automatically index human-verified commercial A/V fingerprints in background!
+        # Req #8: Automatically index ONLY human-verified commercial A/V fingerprints in background!
         def _auto_index_verified_fps() -> None:
             try:
                 from vidclean_ai.commercial_fingerprints import index_verified_commercials
                 index_verified_commercials(
-                    video_path=v["path"],
-                    commercials=v.get("commercials") or [],
-                    db=db,
-                    group_id=group_id,
+                    group_id,
+                    v["path"],
+                    v.get("commercials") or [],
+                    db,
                     show_title=str(state.get("title") or ""),
-                    duration_sec=float((v.get("stream") or {}).get("duration_sec") or 0.0),
-                    reviewed=True,
+                    enqueue_ai=True,
+                    cuts_reviewed=True,
+                    require_human_verified=True,
                 )
             except Exception as _exc:
                 print(f"[auto-fp-index] background error for {group_id}: {_exc}", flush=True)
@@ -2757,8 +2763,8 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
     if plugin_chain is not None and not isinstance(plugin_chain, list):
         raise HTTPException(status_code=400, detail="plugin_chain must be a list")
 
-    # Enrich bug_removal step with this group's approved bug_blueprint (if available) so
-    # cosine-cluster peeling uses the exact approved corner boxes to separate swapped promos!
+    # Enrich bug_removal / banner_removal steps with this group's approved bug_blueprint (if available) so
+    # corner BUGs AND detected banner hints flow straight into Processing Lab A/B testing!
     if isinstance(plugin_chain, list) and group_id:
         bp_rep = db.get_diagnostic_report(group_id, "bug_blueprint")
         if bp_rep:
@@ -2766,13 +2772,42 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
             enriched_chain = []
             for st in plugin_chain:
                 st_c = dict(st)
-                if st_c.get("id") == "bug_removal":
+                if st_c.get("id") in ("bug_removal", "banner_removal"):
                     p_c = dict(st_c.get("params") or {})
                     if not p_c.get("bug_hints"):
                         hints = prepare_bug_hints_for_video(
-                            video_path, bug_blueprint=bp_rep, compute_gpu=int(body.get("gpu_id", 0))
+                            video_path, bug_blueprint=bp_rep, compute_gpu=int(body.get("gpu_id", 0)), db=db
                         )
-                        if hints:
+                        # Also attach approved promo_banner hints from bug_blueprint so banner_removal works in Lab!
+                        if st_c.get("id") == "banner_removal" or float(p_c.get("detect_banners", 1.0)) > 0.5:
+                            bp_data = bp_rep.get("report") if isinstance(bp_rep.get("report"), dict) else bp_rep
+                            banner_hints: list[dict[str, Any]] = []
+                            for b_item in (bp_data.get("bugs") or []):
+                                if b_item.get("review_status") == "rejected":
+                                    continue
+                                if b_item.get("classification") != "promo_banner":
+                                    continue
+                                hp = b_item.get("hint_paths") or {}
+                                bb = b_item.get("bbox_px") or []
+                                if len(bb) == 4 and hp.get("mask_path") and Path(str(hp["mask_path"])).exists():
+                                    bh_item = {
+                                        "x": int(bb[0]),
+                                        "y": int(bb[1]),
+                                        "w": int(bb[2]),
+                                        "h": int(bb[3]),
+                                        "alpha": float(b_item.get("estimated_alpha", 0.92)),
+                                        "deblendable": 0,
+                                        "mask_path": str(hp["mask_path"]),
+                                        "gx_path": str(hp.get("gx_path") or ""),
+                                        "gy_path": str(hp.get("gy_path") or ""),
+                                        "s_path": "",
+                                        "cy_path": "",
+                                    }
+                                    banner_hints.append(bh_item)
+                                    hints.append(bh_item)
+                            if st_c.get("id") == "banner_removal" and banner_hints and not p_c.get("banner_hints"):
+                                p_c["banner_hints"] = banner_hints
+                        if hints and st_c.get("id") == "bug_removal":
                             p_c["bug_hints"] = hints
                     st_c["params"] = p_c
                 enriched_chain.append(st_c)
@@ -2907,7 +2942,7 @@ async def import_commercial_fingerprints_endpoint(request: Request, source_tag: 
 
 @app.post("/api/groups/{group_id}/index-commercial-fingerprints")
 def index_group_commercial_fingerprints(group_id: str) -> dict[str, Any]:
-    """Segment this group's human-verified commercial breaks into 10/15/30/60s spots and index their audio fingerprints."""
+    """Segment this group's human-verified commercial breaks into 10/15/20/30/45/60/90/120s spots and index their A/V fingerprints."""
     from vidclean_ai.commercial_fingerprints import index_verified_commercials
 
     g = db.load_full_group_state(group_id)
@@ -2923,13 +2958,22 @@ def index_group_commercial_fingerprints(group_id: str) -> dict[str, Any]:
     commercials = list(v0.get("commercials") or [])
     if not commercials:
         raise HTTPException(status_code=400, detail="No commercial breaks saved for this group yet")
+    cuts_reviewed = bool(v0.get("cuts_reviewed_at"))
+    verified_breaks = commercials if cuts_reviewed else [c for c in commercials if bool(c.get("human_verified"))]
+    if not verified_breaks:
+        raise HTTPException(
+            status_code=400,
+            detail="Only human-verified commercial cuts can generate new commercial fingerprints. Review and verify the cuts first.",
+        )
     return index_verified_commercials(
         group_id,
         src_path,
-        commercials,
+        verified_breaks,
         db,
         show_title=str(g.get("title") or ""),
         enqueue_ai=True,
+        cuts_reviewed=cuts_reviewed,
+        require_human_verified=True,
     )
 
 
@@ -3357,23 +3401,9 @@ def adjudicate_group_break(group_id: str, body: dict[str, Any]) -> dict[str, Any
     except Exception:
         pass
 
-    # Auto-index verified commercial A/V fingerprints in the background
-    src_path = str(v0.get("path") or "")
-    if comms and _is_source_path_available(src_path):
-        def _bg_index():
-            try:
-                from vidclean_ai.commercial_fingerprints import index_commercials_from_confirmed_cuts
-                index_commercials_from_confirmed_cuts(
-                    video_path=src_path,
-                    commercials=comms,
-                    db=db,
-                    group_id=group_id,
-                    title=str(g.get("title") or group_id),
-                )
-            except Exception:
-                pass
-        threading.Thread(target=_bg_index, daemon=True, name="vc_adjudicate_fp_index").start()
-
+    # Policy: NEVER auto-index unreviewed commercial breaks when adjudicating a single break!
+    # New commercial fingerprints are generated ONLY from explicitly human-verified cuts
+    # (when the user clicks "Mark Cuts Reviewed" or "Index Commercial Fingerprints" on verified cuts).
     return {
         "ok": True,
         "group_id": group_id,

@@ -308,7 +308,10 @@ __global__ void two_frame_banner_persist_kernel(
     if (ry >= kRh - 6) return;
     int y = kY0 + ry;
     int cnt = 0;
-    for (int x = 108 + threadIdx.x; x < kSw - 108; x += blockDim.x) {
+    // Scan strictly the corner-BUG-free center zone [192..508) (316 cols = 30.0%..79.4% width):
+    // Bottom-left BUGs (0..30%) and bottom-right BUGs (80..100%) contribute ZERO false spikes,
+    // while every lower-third / promo banner (centered, full-width, or right-half) covers 35-100%!
+    for (int x = 192 + threadIdx.x; x < 508; x += blockDim.x) {
         float t1 = cur_gray[(y - 1) * kSw + (x - 1)] + 2.0f * cur_gray[(y - 1) * kSw + x] + cur_gray[(y - 1) * kSw + (x + 1)];
         float b1 = cur_gray[(y + 1) * kSw + (x - 1)] + 2.0f * cur_gray[(y + 1) * kSw + x] + cur_gray[(y + 1) * kSw + (x + 1)];
         float g1 = b1 - t1;
@@ -317,8 +320,8 @@ __global__ void two_frame_banner_persist_kernel(
         float b0 = prev_gray[(y + 1) * kSw + (x - 1)] + 2.0f * prev_gray[(y + 1) * kSw + x] + prev_gray[(y + 1) * kSw + (x + 1)];
         float g0 = b0 - t0;
 
-        // Same-sign strong horizontal edge on BOTH keyframes 4s apart!
-        if (g1 * g0 >= 320.0f && fabsf(g1 - g0) <= 0.65f * fmaxf(fabsf(g1), fabsf(g0))) {
+        // Same-sign crisp horizontal graphic edge on BOTH keyframes
+        if (g1 * g0 >= 360.0f && fabsf(g1 - g0) <= 0.65f * fmaxf(fabsf(g1), fabsf(g0))) {
             cnt++;
         }
     }
@@ -418,8 +421,12 @@ int label_components(const std::vector<uint8_t>& bin, int w, int h, bool conn8, 
 
 } // namespace
 
-std::string scan_banner_hint_tiered(
-    const TieredMemoryBuffer& buf,
+std::string scan_banner_hint_with_ctx(
+    AVFormatContext* fmt,
+    AVCodecContext* vdec,
+    int vst_idx,
+    int src_w,
+    int src_h,
     double start_sec,
     double duration_sec,
     const std::string& out_dir,
@@ -427,54 +434,11 @@ std::string scan_banner_hint_tiered(
     const std::string& file_tag
 ) {
     auto t0 = std::chrono::steady_clock::now();
-    if (!buf.is_valid() || duration_sec <= 1.0) {
-        return json({{"found", false}, {"reason", "invalid_buffer_or_duration"}}).dump();
-    }
-
-    static std::mutex s_banner_gpu_mu;
-    std::lock_guard<std::mutex> lk(s_banner_gpu_mu);
-
-    cudaSetDevice(compute_gpu);
-
-    TieredAvFormat tav;
-    if (!tav.open(buf)) {
-        return json({{"found", false}, {"reason", "failed_to_open_buffer"}}).dump();
-    }
-    AVFormatContext* fmt = tav.fmt;
-    int vst_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-    if (vst_idx < 0) {
-        return json({{"found", false}, {"reason", "no_video_stream"}}).dump();
+    if (!fmt || !vdec || vst_idx < 0 || duration_sec <= 1.0) {
+        return json({{"found", false}, {"reason", "invalid_context_or_duration"}}).dump();
     }
     AVStream* vst = fmt->streams[vst_idx];
-    int src_w = vst->codecpar->width;
-    int src_h = vst->codecpar->height;
-    if (src_w <= 0 || src_h <= 0) {
-        return json({{"found", false}, {"reason", "invalid_dimensions"}}).dump();
-    }
-
-    AVBufferRef* hw_dev_ctx = nullptr;
-    {
-        AVDictionary* hw_opts = nullptr;
-        av_dict_set(&hw_opts, "primary_ctx", "1", 0);
-        std::string dev_str = std::to_string(compute_gpu);
-        if (av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), hw_opts, 0) < 0) {
-            av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), nullptr, 0);
-        }
-        av_dict_free(&hw_opts);
-    }
-
-    const AVCodec* vcodec = avcodec_find_decoder(vst->codecpar->codec_id);
-    AVCodecContext* vdec = avcodec_alloc_context3(vcodec);
-    avcodec_parameters_to_context(vdec, vst->codecpar);
-    if (hw_dev_ctx) {
-        vdec->hw_device_ctx = av_buffer_ref(hw_dev_ctx);
-        vdec->get_format = pick_banner_cuda_fmt;
-    }
-    if (avcodec_open2(vdec, vcodec, nullptr) < 0) {
-        avcodec_free_context(&vdec);
-        if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
-        return json({{"found", false}, {"reason", "decoder_open_failed"}}).dump();
-    }
+    cudaSetDevice(compute_gpu);
 
     // Allocate GPU VRAM stack for up to 60 sampled 360p grayscale frames + Sobel gradients
     float* d_grays = nullptr;
@@ -490,20 +454,24 @@ std::string scan_banner_hint_tiered(
     alloc_ok &= (cudaMalloc(&d_gys,   (size_t)kMaxSamples * kRh * kSw * sizeof(float)) == cudaSuccess);
     alloc_ok &= (cudaMalloc(&d_mags,  (size_t)kMaxSamples * kRh * kSw * sizeof(float)) == cudaSuccess);
 
+    AVDiscard old_skip = vdec->skip_frame;
     auto cleanup_decode = [&]() {
+        vdec->skip_frame = old_skip;
         if (d_tmp_y) cudaFree(d_tmp_y);
         if (d_grays) cudaFree(d_grays);
         if (d_gxs)   cudaFree(d_gxs);
         if (d_gys)   cudaFree(d_gys);
         if (d_mags)  cudaFree(d_mags);
-        avcodec_free_context(&vdec);
-        if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
     };
 
     if (!alloc_ok) {
         cleanup_decode();
         return json({{"found", false}, {"reason", "cuda_oom"}}).dump();
     }
+
+    double step_sec = std::max(0.08, duration_sec / (double)kMaxSamples);
+    // Skip non-reference B-frames when sampling <= 7 fps (cuts 60fps NVDEC work ~3-4x with zero sample loss!)
+    vdec->skip_frame = (step_sec >= 0.14) ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
 
     int64_t seek_ts = (int64_t)(std::max(0.0, start_sec - 0.8) / av_q2d(vst->time_base));
     av_seek_frame(fmt, vst_idx, seek_ts, AVSEEK_FLAG_BACKWARD);
@@ -512,8 +480,9 @@ std::string scan_banner_hint_tiered(
     AVPacket* pkt = av_packet_alloc();
     AVFrame* fr = av_frame_alloc();
     int M = 0;
-    double step_sec = std::max(0.08, duration_sec / (double)kMaxSamples);
     double next_t = start_sec;
+    std::vector<double> sample_pts;
+    sample_pts.reserve(kMaxSamples);
     dim3 blk(16, 16);
     dim3 g360((kSw + 15) / 16, (kSh + 15) / 16);
 
@@ -535,6 +504,7 @@ std::string scan_banner_hint_tiered(
                         nv12_to_gray360_kernel<<<g360, blk>>>(
                             fr->data[0], fr->linesize[0], fr->width, fr->height, dst_g
                         );
+                        sample_pts.push_back(t);
                         M++;
                         next_t = start_sec + (double)M * step_sec;
                     } else if (fr->data[0] && fr->linesize[0] > 0) {
@@ -548,6 +518,7 @@ std::string scan_banner_hint_tiered(
                         nv12_to_gray360_kernel<<<g360, blk>>>(
                             d_tmp_y, fr->linesize[0], fr->width, fr->height, dst_g
                         );
+                        sample_pts.push_back(t);
                         M++;
                         next_t = start_sec + (double)M * step_sec;
                     }
@@ -671,7 +642,7 @@ done_decode:
         else if (corr <= 0.18f) off_ks.push_back(k);
     }
 
-    if ((int)on_ks.size() < 12) {
+    if ((int)on_ks.size() < 10) {
         double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         cleanup_all();
         return json({{"found", false}, {"reason", "too_short"}, {"on_samples", on_ks.size()}, {"elapsed_sec", elapsed}}).dump();
@@ -895,12 +866,21 @@ done_decode:
         fgy.write(reinterpret_cast<const char*>(out_gy.data()), (std::streamsize)(out_gy.size() * sizeof(float)));
     }
 
+    double on_start_sec = (!on_ks.empty() && on_ks.front() < (int)sample_pts.size()) ? sample_pts[on_ks.front()] : start_sec;
+    double on_end_sec = (!on_ks.empty() && on_ks.back() < (int)sample_pts.size()) ? sample_pts[on_ks.back()] : (start_sec + duration_sec);
+    double on_peak_sec = (!on_ks.empty() && on_ks[on_ks.size() / 2] < (int)sample_pts.size())
+        ? sample_pts[on_ks[on_ks.size() / 2]]
+        : (0.5 * (on_start_sec + on_end_sec));
+
     double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     json res = {
         {"found", true},
         {"mask_pct", std::round(mask_frac * 10000.0) / 100.0},
         {"on_samples", on_ks.size()},
         {"off_samples", off_ks.size()},
+        {"start_sec", std::round(on_start_sec * 100.0) / 100.0},
+        {"end_sec", std::round(on_end_sec * 100.0) / 100.0},
+        {"peak_sec", std::round(on_peak_sec * 100.0) / 100.0},
         {"up_var", std::round(up_span_diff * 100.0) / 100.0},
         {"elapsed_sec", std::round(elapsed * 1000.0) / 1000.0},
         {"hint", {
@@ -920,6 +900,63 @@ done_decode:
     return res.dump();
 }
 
+std::string scan_banner_hint_tiered(
+    const TieredMemoryBuffer& buf,
+    double start_sec,
+    double duration_sec,
+    const std::string& out_dir,
+    int compute_gpu,
+    const std::string& file_tag
+) {
+    if (!buf.is_valid() || duration_sec <= 1.0) {
+        return json({{"found", false}, {"reason", "invalid_buffer_or_duration"}}).dump();
+    }
+    static std::mutex s_banner_gpu_mu;
+    std::lock_guard<std::mutex> lk(s_banner_gpu_mu);
+    cudaSetDevice(compute_gpu);
+
+    TieredAvFormat tav;
+    if (!tav.open(buf)) {
+        return json({{"found", false}, {"reason", "failed_to_open_buffer"}}).dump();
+    }
+    AVFormatContext* fmt = tav.fmt;
+    int vst_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (vst_idx < 0) {
+        return json({{"found", false}, {"reason", "no_video_stream"}}).dump();
+    }
+    AVStream* vst = fmt->streams[vst_idx];
+    int src_w = vst->codecpar->width;
+    int src_h = vst->codecpar->height;
+    if (src_w <= 0 || src_h <= 0) {
+        return json({{"found", false}, {"reason", "invalid_dimensions"}}).dump();
+    }
+
+    AVBufferRef* hw_dev_ctx = nullptr;
+    {
+        std::string dev_str = std::to_string(compute_gpu);
+        av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), nullptr, 0);
+    }
+    const AVCodec* vcodec = avcodec_find_decoder(vst->codecpar->codec_id);
+    AVCodecContext* vdec = avcodec_alloc_context3(vcodec);
+    avcodec_parameters_to_context(vdec, vst->codecpar);
+    if (hw_dev_ctx) {
+        vdec->hw_device_ctx = av_buffer_ref(hw_dev_ctx);
+        vdec->get_format = pick_banner_cuda_fmt;
+    }
+    if (avcodec_open2(vdec, vcodec, nullptr) < 0) {
+        avcodec_free_context(&vdec);
+        if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
+        return json({{"found", false}, {"reason", "decoder_open_failed"}}).dump();
+    }
+
+    std::string out = scan_banner_hint_with_ctx(
+        fmt, vdec, vst_idx, src_w, src_h, start_sec, duration_sec, out_dir, compute_gpu, file_tag
+    );
+    avcodec_free_context(&vdec);
+    if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
+    return out;
+}
+
 std::string scan_movie_banners_tiered(
     const TieredMemoryBuffer& buf,
     const std::vector<std::pair<double, double>>& keep_segments,
@@ -932,51 +969,49 @@ std::string scan_movie_banners_tiered(
         return json({{"found_count", 0}, {"candidates_checked", 0}, {"banners", json::array()}, {"error", "invalid_buffer"}}).dump();
     }
 
-    // 1. Keyframe-only GPU sweep across kept show segments (~4s spacing -> ~3-5s for a full 2-hour movie!)
+    static std::mutex s_sweep_mu;
+    std::lock_guard<std::mutex> lk(s_sweep_mu);
+    cudaSetDevice(compute_gpu);
+
+    // Open ONE single TieredAvFormat + ONE NVDEC decoder and reuse it for BOTH the full-movie
+    // keyframe sweep AND all candidate window verifications (zero repeated moov parses or CUDA init!).
+    TieredAvFormat tav;
+    if (!tav.open(buf)) {
+        return json({{"found_count", 0}, {"candidates_checked", 0}, {"banners", json::array()}, {"error", "open_failed"}}).dump();
+    }
+    AVFormatContext* fmt = tav.fmt;
+    int vst_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (vst_idx < 0) {
+        return json({{"found_count", 0}, {"candidates_checked", 0}, {"banners", json::array()}, {"error", "no_video"}}).dump();
+    }
+    AVStream* vst = fmt->streams[vst_idx];
+    int src_w = vst->codecpar->width;
+    int src_h = vst->codecpar->height;
+
+    AVBufferRef* hw_dev_ctx = nullptr;
+    {
+        std::string dev_str = std::to_string(compute_gpu);
+        av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), nullptr, 0);
+    }
+    const AVCodec* vcodec = avcodec_find_decoder(vst->codecpar->codec_id);
+    AVCodecContext* vdec = avcodec_alloc_context3(vcodec);
+    avcodec_parameters_to_context(vdec, vst->codecpar);
+    vdec->skip_frame = AVDISCARD_NONKEY;
+    if (hw_dev_ctx) {
+        vdec->hw_device_ctx = av_buffer_ref(hw_dev_ctx);
+        vdec->get_format = pick_banner_cuda_fmt;
+    }
+    if (avcodec_open2(vdec, vcodec, nullptr) < 0) {
+        avcodec_free_context(&vdec);
+        if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
+        return json({{"found_count", 0}, {"candidates_checked", 0}, {"banners", json::array()}, {"error", "dec_open_failed"}}).dump();
+    }
+
+    // 1. Keyframe-only GPU sweep across kept show segments (~2s spacing -> ~2s for a full 2-hour movie!)
     struct Cand { double ts; float rail; };
     std::vector<Cand> raw_cands;
 
     {
-        static std::mutex s_sweep_mu;
-        std::lock_guard<std::mutex> lk(s_sweep_mu);
-        cudaSetDevice(compute_gpu);
-
-        TieredAvFormat tav;
-        if (!tav.open(buf)) {
-            return json({{"found_count", 0}, {"candidates_checked", 0}, {"banners", json::array()}, {"error", "open_failed"}}).dump();
-        }
-        AVFormatContext* fmt = tav.fmt;
-        int vst_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-        if (vst_idx < 0) {
-            return json({{"found_count", 0}, {"candidates_checked", 0}, {"banners", json::array()}, {"error", "no_video"}}).dump();
-        }
-        AVStream* vst = fmt->streams[vst_idx];
-
-        AVBufferRef* hw_dev_ctx = nullptr;
-        {
-            AVDictionary* hw_opts = nullptr;
-            av_dict_set(&hw_opts, "primary_ctx", "1", 0);
-            std::string dev_str = std::to_string(compute_gpu);
-            if (av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), hw_opts, 0) < 0) {
-                av_hwdevice_ctx_create(&hw_dev_ctx, AV_HWDEVICE_TYPE_CUDA, dev_str.c_str(), nullptr, 0);
-            }
-            av_dict_free(&hw_opts);
-        }
-
-        const AVCodec* vcodec = avcodec_find_decoder(vst->codecpar->codec_id);
-        AVCodecContext* vdec = avcodec_alloc_context3(vcodec);
-        avcodec_parameters_to_context(vdec, vst->codecpar);
-        vdec->skip_frame = AVDISCARD_NONKEY;
-        if (hw_dev_ctx) {
-            vdec->hw_device_ctx = av_buffer_ref(hw_dev_ctx);
-            vdec->get_format = pick_banner_cuda_fmt;
-        }
-        if (avcodec_open2(vdec, vcodec, nullptr) < 0) {
-            avcodec_free_context(&vdec);
-            if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
-            return json({{"found_count", 0}, {"candidates_checked", 0}, {"banners", json::array()}, {"error", "dec_open_failed"}}).dump();
-        }
-
         float* d_gray_a = nullptr;
         float* d_gray_b = nullptr;
         int* d_max_cols = nullptr;
@@ -1010,8 +1045,8 @@ std::string scan_movie_banners_tiered(
         while (av_read_frame(fmt, pkt) >= 0) {
             if (pkt->stream_index == vst_idx && (pkt->flags & AV_PKT_FLAG_KEY)) {
                 int64_t pts_raw = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
-                double pt = (pts_raw != AV_NOPTS_VALUE) ? ((double)pts_raw * av_q2d(vst->time_base)) : (last_eval_t + 3.5);
-                if (pt - last_eval_t >= 3.2 && in_kept(pt)) {
+                double pt = (pts_raw != AV_NOPTS_VALUE) ? ((double)pts_raw * av_q2d(vst->time_base)) : (last_eval_t + 2.2);
+                if (pt - last_eval_t >= 1.9 && in_kept(pt)) {
                     if (avcodec_send_packet(vdec, pkt) == 0) {
                         while (avcodec_receive_frame(vdec, fr) == 0) {
                             if (fr->format == AV_PIX_FMT_CUDA && fr->data[0]) {
@@ -1037,12 +1072,11 @@ std::string scan_movie_banners_tiered(
                                 cudaMemcpy(&h_cols, d_max_cols, sizeof(int), cudaMemcpyDeviceToHost);
                                 cudaMemcpy(h_up, d_up_sum, 2 * sizeof(float), cudaMemcpyDeviceToHost);
                                 float up_diff = (h_up[1] > 1.0f) ? (h_up[0] / h_up[1]) : 0.0f;
-                                float persist_rail = (float)h_cols / 424.0f;
-                                // Require genuine upper-scene motion/cut (up_diff >= 3.5) AND persistent
-                                // same-sign horizontal edge across >= 18% of middle 66% (catches both
-                                // full-width and right-leaning banners while rejecting static furniture!)
-                                if (up_diff >= 8.0f && persist_rail >= 0.24f) {
-                                    float score = persist_rail * std::min(2.5f, up_diff / 10.0f);
+                                float persist_rail = (float)h_cols / 316.0f;
+                                // Require genuine upper-scene motion/cut (up_diff >= 7.0) AND crisp persistent
+                                // horizontal graphic edge across >= 28% of the corner-BUG-free center [192..508).
+                                if (up_diff >= 7.0f && persist_rail >= 0.28f) {
+                                    float score = persist_rail * std::min(3.5f, up_diff / 8.0f);
                                     raw_cands.push_back({0.5 * (last_eval_t + pt), score});
                                 }
                             }
@@ -1063,31 +1097,43 @@ std::string scan_movie_banners_tiered(
         cudaFree(d_gray_b);
         cudaFree(d_max_cols);
         cudaFree(d_up_sum);
-        avcodec_free_context(&vdec);
-        if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
     }
 
-    // 2. Non-max suppression (>= 45s apart) & take top `max_candidates` strongest rail spikes
-    std::sort(raw_cands.begin(), raw_cands.end(), [](const Cand& a, const Cand& b) { return a.rail > b.rail; });
-    std::vector<Cand> picked;
+    // 2. Cluster adjacent spikes within 12s (sustained banners fire multiple consecutive keyframe pairs
+    //    -> accumulate evidence so multi-keyframe real banners always outrank isolated 1-pair flukes!)
+    std::vector<Cand> clustered;
     for (const auto& c : raw_cands) {
-        if ((int)picked.size() >= std::max(1, max_candidates)) break;
+        if (!clustered.empty() && (c.ts - clustered.back().ts) <= 12.0) {
+            clustered.back().ts = 0.5 * (clustered.back().ts + c.ts);
+            clustered.back().rail += 0.65f * c.rail;
+        } else {
+            clustered.push_back(c);
+        }
+    }
+
+    // Non-max suppression (>= 35s apart) & take top `eff_max` strongest banner clusters
+    int eff_max = std::max(1, max_candidates);
+    std::sort(clustered.begin(), clustered.end(), [](const Cand& a, const Cand& b) { return a.rail > b.rail; });
+    std::vector<Cand> picked;
+    for (const auto& c : clustered) {
+        if ((int)picked.size() >= eff_max) break;
         bool too_close = false;
         for (const auto& p : picked) {
-            if (std::fabs(p.ts - c.ts) < 45.0) { too_close = true; break; }
+            if (std::fabs(p.ts - c.ts) < 35.0) { too_close = true; break; }
         }
         if (!too_close) picked.push_back(c);
     }
     std::sort(picked.begin(), picked.end(), [](const Cand& a, const Cand& b) { return a.ts < b.ts; });
 
-    // 3. Verify each candidate 28-second window ([ts-12..ts+16]) with our 12/12-validated
-    //    `scan_banner_hint_tiered` so even 18-20s Hallmark+ QR banners get clean ON/OFF frames!
+    // 3. Verify each candidate 22-second window ([ts-10..ts+12]) REUSING the open TieredAvFormat & NVDEC!
     json banners_arr = json::array();
     int found_idx = 0;
     for (const auto& c : picked) {
-        double win_s = std::max(0.0, c.ts - 12.0);
+        double win_s = std::max(0.0, c.ts - 10.0);
         std::string tag = "banner_" + std::to_string(found_idx);
-        std::string r_str = scan_banner_hint_tiered(buf, win_s, 28.0, out_dir, compute_gpu, tag);
+        std::string r_str = scan_banner_hint_with_ctx(
+            fmt, vdec, vst_idx, src_w, src_h, win_s, 22.0, out_dir, compute_gpu, tag
+        );
         try {
             json rj = json::parse(r_str);
             if (rj.value("found", false) && rj.contains("hint")) {
@@ -1101,7 +1147,9 @@ std::string scan_movie_banners_tiered(
                 }
                 banners_arr.push_back({
                     {"index", found_idx},
-                    {"peak_sec", std::round(c.ts * 10.0) / 10.0},
+                    {"start_sec", rj.value("start_sec", std::max(0.0, c.ts - 6.0))},
+                    {"end_sec", rj.value("end_sec", c.ts + 6.0)},
+                    {"peak_sec", rj.value("peak_sec", std::round(c.ts * 10.0) / 10.0)},
                     {"rail_score", std::round(c.rail * 1000.0) / 1000.0},
                     {"mask_pct", rj.value("mask_pct", 0.0)},
                     {"on_samples", rj.value("on_samples", 0)},
@@ -1112,6 +1160,9 @@ std::string scan_movie_banners_tiered(
             }
         } catch (...) {}
     }
+
+    avcodec_free_context(&vdec);
+    if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
 
     double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     json out = {

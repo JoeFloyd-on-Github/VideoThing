@@ -161,25 +161,27 @@ def run_diagnostics_suite(
 
     sampled_frames: list[tuple[float, np.ndarray]] = []
     if need_frames and duration_sec > 1.0:
-        from concurrent.futures import ThreadPoolExecutor
-
-        # 64 show-segment landmarks decoded in 4-way parallel via NVDEC in GPU VRAM (~10-15s total!)
+        # 64 show-segment landmarks decoded in a SINGLE C++ container/decoder session (~1-2s vs ~75s!)
         sample_ts = _sample_show_timestamps(duration_sec, comm_list, n_samples=64)
         sw, sh = 640, 360
+        if hasattr(store, "sample_frames_bgr24"):
+            sampled_frames = store.sample_frames_bgr24(handle, sample_ts, width=sw, height=sh)
+        if not sampled_frames:
+            from concurrent.futures import ThreadPoolExecutor
 
-        def _grab_one(ts: float) -> tuple[float, np.ndarray | None]:
-            try:
-                arr = store.extract_video_bgr24(handle, max(0.0, ts - 0.02), 0.14, target_fps=10.0, width=sw, height=sh, compute_gpu=0)
-                if arr is not None and len(arr) > 0:
-                    return (ts, arr[0])
-            except Exception:
-                pass
-            return (ts, None)
+            def _grab_one(ts: float) -> tuple[float, np.ndarray | None]:
+                try:
+                    arr = store.extract_video_bgr24(handle, max(0.0, ts - 0.02), 0.14, target_fps=10.0, width=sw, height=sh, compute_gpu=0)
+                    if arr is not None and len(arr) > 0:
+                        return (ts, arr[0])
+                except Exception:
+                    pass
+                return (ts, None)
 
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            for ts, fr in ex.map(_grab_one, sample_ts):
-                if fr is not None:
-                    sampled_frames.append((ts, fr))
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                for ts, fr in ex.map(_grab_one, sample_ts):
+                    if fr is not None:
+                        sampled_frames.append((ts, fr))
 
         # Compute perceptual video pHashes (skipping near-black frames)
         if sampled_frames and not video_phashes:
@@ -492,29 +494,38 @@ def run_diagnostics_suite(
                 ok_png, enc_png = cv2.imencode(".png", norm_m)
                 mask_b64 = ("data:image/png;base64," + base64.b64encode(bytes(enc_png)).decode("ascii")) if ok_png else ""
 
-                # Track exact active intervals across all sampled frames via template edge correlation
+                # Track exact active intervals & best-correlation peak timestamps across sampled frames
                 tpl = roi_score
                 tpl_norm = float(np.linalg.norm(tpl)) + 1e-6
                 active_flags: list[bool] = []
+                frame_corrs: list[float] = []
                 for fi, (ts, fmag) in enumerate(frame_grads):
                     f_roi = fmag[y0:y1, x0:x1]
                     f_norm = float(np.linalg.norm(f_roi)) + 1e-6
                     corr = float(np.sum(f_roi * tpl) / (f_norm * tpl_norm))
                     is_on = corr >= 0.42
                     active_flags.append(is_on)
+                    frame_corrs.append(corr)
                     if is_on:
                         per_frame_active[fi] += 1
 
-                # Convert boolean presence flags into clean active time intervals
+                # Convert boolean presence flags into clean active time intervals with true peak_sec
                 intervals: list[dict[str, Any]] = []
                 step_sec = (duration_sec / max(1, len(frame_grads)))
                 cur_s: float | None = None
                 last_on_t = 0.0
+                best_iv_corr = -1.0
+                best_iv_t = 0.0
                 for fi, is_on in enumerate(active_flags):
                     t_cur = frame_grads[fi][0]
                     if is_on:
                         if cur_s is None:
                             cur_s = max(0.0, t_cur - step_sec * 0.5)
+                            best_iv_corr = frame_corrs[fi]
+                            best_iv_t = t_cur
+                        elif frame_corrs[fi] > best_iv_corr:
+                            best_iv_corr = frame_corrs[fi]
+                            best_iv_t = t_cur
                         last_on_t = t_cur
                     else:
                         if cur_s is not None and (t_cur - last_on_t) > max(20.0, step_sec * 2.0):
@@ -522,6 +533,7 @@ def run_diagnostics_suite(
                             intervals.append({
                                 "start_sec": round(cur_s, 2),
                                 "end_sec": round(end_t, 2),
+                                "peak_sec": round(best_iv_t, 2),
                                 "duration_sec": round(max(0.1, end_t - cur_s), 2),
                             })
                             cur_s = None
@@ -530,6 +542,7 @@ def run_diagnostics_suite(
                     intervals.append({
                         "start_sec": round(cur_s, 2),
                         "end_sec": round(end_t, 2),
+                        "peak_sec": round(best_iv_t, 2),
                         "duration_sec": round(max(0.1, end_t - cur_s), 2),
                     })
 
@@ -595,16 +608,19 @@ def run_diagnostics_suite(
 
                 b_key = hashlib.sha256(f"diag_ban|{BUG_DETECT_LIB_VERSION}|{video_path}|{stream_uid}".encode("utf-8")).hexdigest()[:16]
                 b_dir = Path("/tmp/vidclean_bug_priors") / f"diag_ban_{b_key}"
-                b_res = store.scan_movie_banners_vram(handle, keep_segs, str(b_dir), compute_gpu=0, max_candidates=12)
+                b_res = store.scan_movie_banners_vram(handle, keep_segs, str(b_dir), compute_gpu=0, max_candidates=28)
                 for b_item in (b_res.get("banners") or []):
                     h = b_item.get("hint") or {}
                     bx, by, bw, bh = int(h.get("x", 0)), int(h.get("y", 0)), int(h.get("w", 0)), int(h.get("h", 0))
                     if bw < 64 or bh < 24:
                         continue
                     peak_s = float(b_item.get("peak_sec", 0.0))
-                    iv_s = round(max(0.0, peak_s - 8.0), 2)
-                    iv_e = round(min(duration_sec, peak_s + 10.0), 2)
+                    iv_s = round(max(0.0, float(b_item.get("start_sec", max(0.0, peak_s - 6.0)))), 2)
+                    iv_e = round(min(duration_sec, float(b_item.get("end_sec", min(duration_sec, peak_s + 6.0)))), 2)
+                    if iv_e <= iv_s + 0.5:
+                        iv_e = round(min(duration_sec, iv_s + 4.0), 2)
                     iv_dur = round(max(1.0, iv_e - iv_s), 2)
+                    peak_s = round(peak_s if iv_s <= peak_s <= iv_e else 0.5 * (iv_s + iv_e), 2)
 
                     b_mask_b64 = ""
                     mp = str(h.get("mask_path") or "")
@@ -635,7 +651,8 @@ def run_diagnostics_suite(
                         "presence_pct": round(min(100.0, 100.0 * iv_dur / max(1.0, duration_sec)), 2),
                         "strength_score": round(float(b_item.get("rail_score", 0.9)) * 100.0, 1),
                         "mask_png_b64": b_mask_b64,
-                        "intervals": [{"start_sec": iv_s, "end_sec": iv_e, "duration_sec": iv_dur}],
+                        "peak_sec": peak_s,
+                        "intervals": [{"start_sec": iv_s, "end_sec": iv_e, "peak_sec": peak_s, "duration_sec": iv_dur}],
                         "lib_version": BUG_DETECT_LIB_VERSION,
                         "banner_mask_pct": b_item.get("mask_pct"),
                         "hint_paths": {

@@ -139,6 +139,24 @@ class GpuVideoStore:
                 ]
                 lib.vidclean_comdetect_handle_logo.restype = ctypes.c_void_p
 
+            if hasattr(lib, "vidclean_comdetect_handle_v2"):
+                lib.vidclean_comdetect_handle_v2.argtypes = [
+                    ctypes.c_int64, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, VIDCLEAN_PROGRESS_CB, ctypes.c_void_p,
+                ]
+                lib.vidclean_comdetect_handle_v2.restype = ctypes.c_void_p
+
+            if hasattr(lib, "vidclean_sample_frames_bgr24"):
+                lib.vidclean_sample_frames_bgr24.argtypes = [
+                    ctypes.c_int64,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.POINTER(ctypes.c_uint8),
+                ]
+                lib.vidclean_sample_frames_bgr24.restype = ctypes.c_int
+
             lib.vidclean_remaster_handle.argtypes = [
                 ctypes.c_int64,
                 ctypes.c_char_p,
@@ -390,11 +408,13 @@ class GpuVideoStore:
         progress_cb: Callable[[int, int, float, float, float, str], None] | None = None,
         dump_features_path: str | None = None,
         logo_templates: str | None = None,
+        features_only: bool = False,
     ) -> dict[str, Any]:
         """Ingest `video_path` once into GPU VRAM (if not already resident) and run zero-copy NVDEC comdetect."""
         info = self.ingest_file(video_path, prefer_storage_gpu=prefer_storage_gpu)
         handle = int(info["handle"])
         dump_b = dump_features_path.encode("utf-8") if dump_features_path else None
+        logo_b = logo_templates.encode("utf-8") if logo_templates else None
         if progress_cb is not None:
             def _cb(f: int, tot: int, fps: float, pts: float, dur: float, lbl: bytes, _ud: Any) -> None:
                 try:
@@ -404,9 +424,13 @@ class GpuVideoStore:
             c_cb = VIDCLEAN_PROGRESS_CB(_cb)
         else:
             c_cb = VIDCLEAN_PROGRESS_CB()
-        if logo_templates and hasattr(self._lib, "vidclean_comdetect_handle_logo"):
+        if hasattr(self._lib, "vidclean_comdetect_handle_v2"):
+            ptr = self._lib.vidclean_comdetect_handle_v2(
+                handle, int(compute_gpu), dump_b, logo_b, 1 if features_only else 0, c_cb, None
+            )
+        elif logo_b and hasattr(self._lib, "vidclean_comdetect_handle_logo"):
             ptr = self._lib.vidclean_comdetect_handle_logo(
-                handle, int(compute_gpu), dump_b, logo_templates.encode("utf-8"), c_cb, None)
+                handle, int(compute_gpu), dump_b, logo_b, c_cb, None)
         else:
             ptr = self._lib.vidclean_comdetect_handle_dump(handle, int(compute_gpu), dump_b, c_cb, None)
         res = self._take_json_ptr(ptr)
@@ -414,6 +438,33 @@ class GpuVideoStore:
             raise RuntimeError(f"GPU comdetect failed: {res['error']}")
         res["ingest_info"] = info
         return res
+
+    def sample_frames_bgr24(
+        self,
+        handle: int,
+        timestamps_sec: list[float],
+        width: int = 640,
+        height: int = 360,
+    ) -> list[tuple[float, Any]]:
+        """Single-session batch keyframe sampler from GPU VRAM (~1-2s for 64 timestamps vs ~75s!)."""
+        if not self._lib or not hasattr(self._lib, "vidclean_sample_frames_bgr24") or not timestamps_sec:
+            return []
+        import numpy as np
+
+        cnt = len(timestamps_sec)
+        ts_arr = np.asarray(timestamps_sec, dtype=np.float64)
+        out_bgr = np.empty((cnt, int(height), int(width), 3), dtype=np.uint8)
+        out_valid = np.zeros(cnt, dtype=np.uint8)
+        self._lib.vidclean_sample_frames_bgr24(
+            ctypes.c_int64(int(handle)),
+            ts_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int(cnt),
+            ctypes.c_int(int(width)),
+            ctypes.c_int(int(height)),
+            out_bgr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            out_valid.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        )
+        return [(float(ts_arr[i]), out_bgr[i].copy()) for i in range(cnt) if out_valid[i] > 0]
 
     def remaster_in_vram(
         self,

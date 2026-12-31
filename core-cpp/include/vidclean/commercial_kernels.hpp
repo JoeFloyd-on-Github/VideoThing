@@ -7,6 +7,14 @@
 
 namespace vidclean {
 
+constexpr int kMaxLogoTemplates = 8;
+
+// A logo template as written by vidclean_ai/logo_detect.py (the same files the removal plugin reads).
+struct CommLogoTemplate {
+    int x = 0, y = 0, w = 0, h = 0;
+    std::string mask_path, gx_path, gy_path;
+};
+
 struct CommVideoSample {
     double pts_sec = 0.0;
     float black_score = 0.0f;
@@ -17,6 +25,7 @@ struct CommVideoSample {
     float hist_diff = 0.0f;                       // 16-bin luma histogram L1 diff vs previous sample
     float top_left_edge_density = 0.0f;           // crisp Sobel edge fraction in top_left (TV-G/TV-PG rating box)
     float top_left_static = 0.0f;                 // temporal stillness of top_left vs moving main frame
+    float logo[kMaxLogoTemplates] = {};           // match of each shared logo template (logo_match.cuh)
 };
 
 struct CommAudioBin {
@@ -63,6 +72,7 @@ struct CommDetectResult {
     double elapsed_sec = 0.0;
     int video_samples_processed = 0;
     int audio_bins_processed = 0;
+    int logo_templates_used = 0; // 0 = built-in corner reader
     std::vector<DetectedBreak> breaks;
 };
 
@@ -99,6 +109,13 @@ public:
     // Pass B/D/E (Video): Run global metrics + 4-corner BUG NCC + GPU temporal diffs (scene_diff, hist_diff,
     // top_left_static) entirely in VRAM; copies only 11 scalar floats/frame back to host!
     bool flush_video_batch(std::vector<CommVideoSample>& out_samples);
+
+    // Shared logo templates. Once loaded, every flushed frame records each template's match; after
+    // use_logos() the chosen matches also replace bug_corr, so the break solver reads them.
+    int load_logo_templates(const std::vector<CommLogoTemplate>& list);
+    int logo_count() const { return (int)logos_.size(); }
+    void use_logos(unsigned mask) { logo_mask_ = mask; }
+    void compose_logo_signal(CommVideoSample& s) const;
 
     // Pass B (Audio): Extract 10 Hz loudness, crest compression, high-band ratio, silence & deep-silence on GPU
     bool process_audio_bins(
@@ -153,6 +170,16 @@ private:
     size_t d_audio_pcm_cap_ = 0;
     float* d_audio_bins_ = nullptr;
     size_t d_audio_bins_cap_ = 0;
+
+    struct Logo {
+        uint8_t* d_mask = nullptr;
+        float* d_gx = nullptr;
+        float* d_gy = nullptr;
+        int x = 0, y = 0, w = 0, h = 0;
+    };
+    std::vector<Logo> logos_;
+    unsigned logo_mask_ = 0;
+    float* d_logo_acc_ = nullptr;
 };
 
 class TieredMemoryBuffer;
@@ -161,7 +188,8 @@ class TieredMemoryBuffer;
 CommDetectResult run_commercial_signal_detection(
     const std::string& video_path,
     int cuda_device = 0,
-    const std::string& dump_features_path = ""
+    const std::string& dump_features_path = "",
+    const std::string& logo_templates_json = ""
 );
 
 CommDetectResult eval_commercial_features(
@@ -182,7 +210,9 @@ CommDetectResult run_commercial_signal_detection_tiered(
     const TieredMemoryBuffer& buf,
     int cuda_device = 0,
     ComdetectProgressFn progress_cb = nullptr,
-    const std::string& dump_features_path = ""
+    const std::string& dump_features_path = "",
+    const std::string& logo_templates_json = "",
+    bool features_only = false
 );
 
 } // namespace vidclean

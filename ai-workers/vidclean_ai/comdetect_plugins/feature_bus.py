@@ -182,6 +182,7 @@ def ensure_stream_features(ctx: Any) -> StreamFeatures | None:
             progress_cb=ctx.stream_progress_cb,
             dump_features_path=str(dump_path),
             logo_templates=logo_templates,
+            features_only=not bool(ctx.shared.get("need_legacy_comdetect_breaks", False)),
         )
         ctx.shared["comdetect_raw"] = cd
         if Path(str(dump_path)).exists() and Path(str(dump_path)).stat().st_size > 10:

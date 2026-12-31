@@ -22,7 +22,9 @@ namespace {
 constexpr size_t kGpuHeadroomBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;  // 4 GiB reserved for compute/NVDEC
 constexpr size_t kHostHeadroomBytes = 3ULL * 1024ULL * 1024ULL * 1024ULL; // 3 GiB reserved for OS/Python
 constexpr size_t kIngestChunkBytes = 16ULL * 1024ULL * 1024ULL;           // 16 MiB pinned staging chunk
-constexpr int kAvioBufBytes = 1 * 1024 * 1024;                            // 1 MiB FFmpeg AVIO read window
+constexpr int kAvioBufBytes = 64 * 1024;                                  // 64 KiB FFmpeg AVIO window
+constexpr int64_t kVramCacheBlockBytes = 512 * 1024;                      // 512 KiB aligned PCIe read page
+constexpr int kVramCacheSlots = 32;                                       // 16 MiB per-stream lazy LRU cache
 
 size_t get_host_mem_available_bytes() {
     std::ifstream f("/proc/meminfo");
@@ -75,9 +77,54 @@ int pick_storage_gpu(size_t needed_bytes, int prefer_gpu) {
     return chosen;
 }
 
+struct AvioCacheSlot {
+    int64_t block_idx = -1;
+    int64_t valid_len = 0;
+    uint64_t last_used = 0;
+    std::vector<uint8_t> data;
+};
+
 struct AvioReadState {
     const TieredMemoryBuffer* buf = nullptr;
     int64_t pos = 0;
+    uint64_t clock = 0;
+    AvioCacheSlot cache[kVramCacheSlots];
+
+    const AvioCacheSlot* fetch_block(int64_t bidx) {
+        // Fast hit check
+        for (int i = 0; i < kVramCacheSlots; ++i) {
+            if (cache[i].block_idx == bidx && cache[i].valid_len > 0) {
+                cache[i].last_used = ++clock;
+                return &cache[i];
+            }
+        }
+        // Evict LRU slot (prefer unused slot first)
+        int victim = 0;
+        uint64_t best_ts = UINT64_MAX;
+        for (int i = 0; i < kVramCacheSlots; ++i) {
+            if (cache[i].block_idx < 0) {
+                victim = i;
+                break;
+            }
+            if (cache[i].last_used < best_ts) {
+                best_ts = cache[i].last_used;
+                victim = i;
+            }
+        }
+        auto& slot = cache[victim];
+        if ((int64_t)slot.data.size() < kVramCacheBlockBytes) {
+            slot.data.resize((size_t)kVramCacheBlockBytes);
+        }
+        int64_t blk_off = bidx * kVramCacheBlockBytes;
+        int64_t want = std::min<int64_t>(kVramCacheBlockBytes, buf->size_bytes() - blk_off);
+        if (want <= 0) return nullptr;
+        int64_t got = buf->read_at(blk_off, slot.data.data(), want);
+        if (got <= 0) return nullptr;
+        slot.block_idx = bidx;
+        slot.valid_len = got;
+        slot.last_used = ++clock;
+        return &slot;
+    }
 };
 
 int avio_read_cb(void* opaque, uint8_t* dst, int buf_size) {
@@ -86,6 +133,27 @@ int avio_read_cb(void* opaque, uint8_t* dst, int buf_size) {
     int64_t rem = st->buf->size_bytes() - st->pos;
     if (rem <= 0) return AVERROR_EOF;
     int64_t to_read = std::min<int64_t>(rem, buf_size);
+
+    // For GPU_VRAM buffers, serve through the 32-slot x 512 KiB LRU host page cache so
+    // interleaved MP4 audio/video packet seeks hit RAM instead of thrashing PCIe cudaMemcpy!
+    if (st->buf->tier() == MemoryTier::GPU_VRAM) {
+        int64_t copied = 0;
+        while (copied < to_read) {
+            int64_t cur = st->pos + copied;
+            int64_t bidx = cur / kVramCacheBlockBytes;
+            int64_t boff = cur % kVramCacheBlockBytes;
+            const AvioCacheSlot* slot = st->fetch_block(bidx);
+            if (!slot || boff >= slot->valid_len) break;
+            int64_t avail = slot->valid_len - boff;
+            int64_t chunk = std::min(to_read - copied, avail);
+            std::memcpy(dst + copied, slot->data.data() + boff, (size_t)chunk);
+            copied += chunk;
+        }
+        if (copied <= 0) return AVERROR_EOF;
+        st->pos += copied;
+        return (int)copied;
+    }
+
     int64_t got = st->buf->read_at(st->pos, dst, to_read);
     if (got <= 0) return AVERROR_EOF;
     st->pos += got;

@@ -319,6 +319,10 @@ class ComdetectPluginRegistry:
             else:
                 stage2_brk.append((idx, spec, det))
 
+        # Record whether legacy ad_gpu_scan breaks are needed; otherwise feature_bus runs
+        # fast features_only GPU extraction (skipping redundant legacy C++ DP + 20fps boundary seeks!)
+        ctx.shared["need_legacy_comdetect_breaks"] = bool(has_legacy_gpu_scan)
+
         # Legacy compatibility: if caller explicitly runs `ad_gpu_scan` alongside `ad_logo`/`ad_fade_audio`
         # without `stream_features`, run `ad_gpu_scan` first so `comdetect_raw` is populated for `ad_fade_audio`.
         if has_legacy_gpu_scan and "comdetect_raw" not in ctx.shared and not ctx.shared.get("features_path") and not ctx.shared.get("stream_features"):

@@ -187,6 +187,20 @@ char* vidclean_comdetect_handle_logo(
     VidcleanProgressCb progress_cb,
     void* user_data
 ) {
+    return vidclean_comdetect_handle_v2(
+        handle, compute_gpu, dump_features_path, logo_templates_json, 0, progress_cb, user_data
+    );
+}
+
+char* vidclean_comdetect_handle_v2(
+    int64_t handle,
+    int compute_gpu,
+    const char* dump_features_path,
+    const char* logo_templates_json,
+    int features_only,
+    VidcleanProgressCb progress_cb,
+    void* user_data
+) {
     auto buf = vidclean::TieredVideoStore::instance().get(handle);
     if (!buf) {
         return dup_cstr(json({{"error", "invalid_handle"}}).dump());
@@ -200,7 +214,9 @@ char* vidclean_comdetect_handle_logo(
         }
         std::string dump_str = dump_features_path ? std::string(dump_features_path) : std::string();
         std::string logo_str = logo_templates_json ? std::string(logo_templates_json) : std::string();
-        auto res = vidclean::run_commercial_signal_detection_tiered(*buf, compute_gpu, std::move(cb), dump_str, logo_str);
+        auto res = vidclean::run_commercial_signal_detection_tiered(
+            *buf, compute_gpu, std::move(cb), dump_str, logo_str, features_only != 0
+        );
         json j;
         j["compute_backend"] = res.compute_backend;
         j["storage_tier"] = vidclean::memory_tier_name(buf->tier());
@@ -473,6 +489,24 @@ char* vidclean_scan_syntax_handle(int64_t handle) {
         return dup_cstr(vidclean::scan_bitstream_syntax_tiered(*buf));
     } catch (const std::exception& e) {
         return dup_cstr(json({{"error", e.what()}}).dump());
+    }
+}
+
+int vidclean_sample_frames_bgr24(
+    int64_t handle,
+    const double* timestamps_sec,
+    int count,
+    int dst_w,
+    int dst_h,
+    uint8_t* out_bgr,
+    uint8_t* out_valid
+) {
+    auto buf = vidclean::TieredVideoStore::instance().get(handle);
+    if (!buf) return 0;
+    try {
+        return vidclean::sample_frames_bgr24_tiered(*buf, timestamps_sec, count, dst_w, dst_h, out_bgr, out_valid);
+    } catch (...) {
+        return 0;
     }
 }
 

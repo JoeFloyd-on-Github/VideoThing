@@ -59,6 +59,17 @@ char* vidclean_comdetect_handle_logo(
     VidcleanProgressCb progress_cb,
     void* user_data
 );
+// Fast feature-extraction mode (`features_only != 0` skips legacy C++ DP/20fps boundary passes
+// when modular parallel plugins consume `StreamFeatures` directly).
+char* vidclean_comdetect_handle_v2(
+    int64_t handle,
+    int compute_gpu,
+    const char* dump_features_path,
+    const char* logo_templates_json,
+    int features_only,
+    VidcleanProgressCb progress_cb,
+    void* user_data
+);
 char* vidclean_comdetect_handle_dump(
     int64_t handle,
     int compute_gpu,
@@ -128,6 +139,17 @@ char* vidclean_remaster_handle_chain_meta(
 
 // Fast zero-disk bitstream syntax + container integrity + PTS gap scanner + deterministic `stream_uid`.
 char* vidclean_scan_syntax_handle(int64_t handle);
+
+// Fast single-session multi-timestamp BGR24 keyframe batch sampler for Diagnostics (~1-2s for 64 frames).
+int vidclean_sample_frames_bgr24(
+    int64_t handle,
+    const double* timestamps_sec,
+    int count,
+    int dst_w,
+    int dst_h,
+    uint8_t* out_bgr,
+    uint8_t* out_valid
+);
 
 // GPU-VRAM Edge-Rail Transient Banner Scanner: detects lower-third / 1/3-screen banners directly
 // in GPU VRAM via NVDEC + CUDA Sobel persistence + ON-vs-OFF differential gating.

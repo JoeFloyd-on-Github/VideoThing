@@ -1251,10 +1251,15 @@ def run_group_pipeline(
                         db=db,
                     )
 
-                    # Match against Known Commercial Audio+Video Fingerprint DB (snaps exact boundaries & rescues missed breaks!)
+                    # Match against Known Commercial Audio+Video Fingerprint DB ONLY if `ad_fingerprint`
+                    # did not already execute inside `detect_commercials()` (eliminates redundant full-movie audio scan!).
                     try:
+                        already_ran_fp = any(
+                            r.get("detector") == "ad_fingerprint" and r.get("status") == "ok"
+                            for r in (comm.get("detector_runs") or [])
+                        )
                         fp_stats = db.get_commercial_fp_stats()
-                        if int(fp_stats.get("total_spots") or 0) > 0:
+                        if (not already_ran_fp) and int(fp_stats.get("verified_spots") or 0) > 0:
                             from .commercial_fingerprints import (
                                 apply_commercial_fingerprint_matches,
                                 match_known_commercials_in_video,
@@ -1263,13 +1268,13 @@ def run_group_pipeline(
                             update_live_telemetry(
                                 group_id,
                                 stage="stage2_commercials",
-                                stage_label=f"Stage 2: Matching Known Commercial DB ({fp_stats.get('total_spots')} spots)",
-                                message=f"Scanning {p.name} against {fp_stats.get('total_spots')} known commercial fingerprints...",
+                                stage_label=f"Stage 2: Matching Verified Commercial DB ({fp_stats.get('verified_spots')} spots)",
+                                message=f"Scanning {p.name} against {fp_stats.get('verified_spots')} human-verified commercial fingerprints...",
                                 stage_progress_pct=88.0,
                                 overall_progress_pct=14.0 + idx * 12.0 + 8.8,
                             )
                             m_res = match_known_commercials_in_video(
-                                str(p), db, duration_sec=dur_s if dur_s > 0.0 else 10800.0
+                                str(p), db, duration_sec=dur_s if dur_s > 0.0 else 10800.0, verified_only=True
                             )
                             if m_res.get("matched_spots"):
                                 refined_ads, fp_summary = apply_commercial_fingerprint_matches(

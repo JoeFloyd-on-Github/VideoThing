@@ -40,7 +40,7 @@ from vidclean_ai.comdetect_plugins.api import (
 )
 from vidclean_ai.comdetect_plugins.feature_bus import StreamFeatures, ensure_stream_features
 
-STANDARD_SPOT_LENS = (10.0, 15.0, 20.0, 30.0, 45.0, 60.0)
+STANDARD_SPOT_LENS = (10.0, 15.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0)
 
 
 @dataclass
@@ -418,16 +418,17 @@ class ComSkipBlocksDetector(BaseDetectorPlugin):
                 sc_val *= f_logo
                 fac["logo"] = f_logo
 
-            # 2. Duration prior (standard commercial spots 10/15/20/30/45/60s vs long show acts)
+            # 2. Duration prior (standard commercial spots 10/15/20/30/45/60/90/120s vs long show acts)
             min_spot_err = min(abs(bdur - d) for d in STANDARD_SPOT_LENS)
+            spot_tol = 3.0 if bdur >= 85.0 else 2.2
             if bdur > 195.0:
                 f_dur = 0.14
-            elif bdur > 130.0:
+            elif bdur > 135.0:
                 f_dur = 0.42
-            elif min_spot_err <= 2.2 and lc.is_media_splice and rc.is_media_splice:
-                f_dur = 1.48
-            elif 12.0 <= bdur <= 65.0 and lc.is_hard_splice and rc.is_hard_splice:
-                f_dur = 1.25
+            elif min_spot_err <= spot_tol and lc.is_media_splice and rc.is_media_splice:
+                f_dur = 1.48 if bdur <= 65.0 else 1.32
+            elif 12.0 <= bdur <= 125.0 and lc.is_hard_splice and rc.is_hard_splice:
+                f_dur = 1.25 if bdur <= 65.0 else 1.15
             else:
                 f_dur = 1.0
             sc_val *= f_dur

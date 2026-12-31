@@ -5,7 +5,9 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/sha.h>
+#include <libswscale/swscale.h>
 }
 
 #include <nlohmann/json.hpp>
@@ -299,6 +301,116 @@ std::string scan_bitstream_syntax_tiered(const TieredMemoryBuffer& buf) {
         {"events", ev_arr},
     };
     return out.dump();
+}
+
+int sample_frames_bgr24_tiered(
+    const TieredMemoryBuffer& buf,
+    const double* timestamps_sec,
+    int count,
+    int dst_w,
+    int dst_h,
+    uint8_t* out_bgr,
+    uint8_t* out_valid
+) {
+    if (!buf.is_valid() || !timestamps_sec || count <= 0 || dst_w <= 0 || dst_h <= 0 || !out_bgr || !out_valid) {
+        return 0;
+    }
+    std::fill(out_valid, out_valid + count, static_cast<uint8_t>(0));
+
+    TieredAvFormat tf;
+    if (!tf.open(buf)) return 0;
+
+    AVFormatContext* fmt = tf.fmt;
+    int vst_idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (vst_idx < 0) return 0;
+    AVStream* vst = fmt->streams[vst_idx];
+
+    const AVCodec* vcodec = avcodec_find_decoder(vst->codecpar->codec_id);
+    if (!vcodec) return 0;
+    AVCodecContext* vdec = avcodec_alloc_context3(vcodec);
+    if (!vdec) return 0;
+    avcodec_parameters_to_context(vdec, vst->codecpar);
+    // Single-frame low-latency decode: avoids multi-thread frame buffering delay when decoding 1 keyframe per seek!
+    vdec->thread_count = 1;
+    vdec->skip_frame = AVDISCARD_NONKEY;
+    if (avcodec_open2(vdec, vcodec, nullptr) < 0) {
+        avcodec_free_context(&vdec);
+        return 0;
+    }
+
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* fr = av_frame_alloc();
+    SwsContext* sws = nullptr;
+    int sws_w = 0, sws_h = 0, sws_fmt = -1;
+    const size_t frame_bytes = (size_t)dst_w * (size_t)dst_h * 3;
+    int ok_count = 0;
+
+    auto convert_frame = [&](int slot_idx) -> bool {
+        if (fr->width <= 0 || fr->height <= 0 || !fr->data[0]) return false;
+        if (!sws || sws_w != fr->width || sws_h != fr->height || sws_fmt != fr->format) {
+            if (sws) sws_freeContext(sws);
+            sws = sws_getContext(
+                fr->width, fr->height, (AVPixelFormat)fr->format,
+                dst_w, dst_h, AV_PIX_FMT_BGR24,
+                SWS_AREA, nullptr, nullptr, nullptr
+            );
+            sws_w = fr->width;
+            sws_h = fr->height;
+            sws_fmt = fr->format;
+        }
+        if (!sws) return false;
+        uint8_t* dst_data[4] = { out_bgr + (size_t)slot_idx * frame_bytes, nullptr, nullptr, nullptr };
+        int dst_linesize[4] = { dst_w * 3, 0, 0, 0 };
+        sws_scale(sws, fr->data, fr->linesize, 0, fr->height, dst_data, dst_linesize);
+        out_valid[slot_idx] = 1;
+        ok_count++;
+        return true;
+    };
+
+    const uint64_t start_cancel_epoch = gpu_remaster_cancel_epoch();
+    for (int i = 0; i < count; ++i) {
+        if (gpu_remaster_cancel_epoch() != start_cancel_epoch) break;
+        double ts = std::max(0.0, timestamps_sec[i]);
+        int64_t seek_ts = (int64_t)(ts / av_q2d(vst->time_base));
+        if (av_seek_frame(fmt, vst_idx, seek_ts, AVSEEK_FLAG_BACKWARD) < 0) continue;
+        avcodec_flush_buffers(vdec);
+
+        bool got = false;
+        bool sent_key = false;
+        int tries = 0;
+        while (!got && tries < 240 && av_read_frame(fmt, pkt) >= 0) {
+            if (pkt->stream_index == vst_idx) {
+                tries++;
+                if ((pkt->flags & AV_PKT_FLAG_KEY) || tries > 60) {
+                    if (avcodec_send_packet(vdec, pkt) == 0) {
+                        sent_key = true;
+                        while (avcodec_receive_frame(vdec, fr) == 0) {
+                            got = convert_frame(i);
+                            av_frame_unref(fr);
+                            if (got) break;
+                        }
+                        // If B-frame reordering held the keyframe inside vdec, flush immediately!
+                        if (!got && sent_key && (pkt->flags & AV_PKT_FLAG_KEY)) {
+                            avcodec_send_packet(vdec, nullptr);
+                            while (avcodec_receive_frame(vdec, fr) == 0) {
+                                got = convert_frame(i);
+                                av_frame_unref(fr);
+                                if (got) break;
+                            }
+                            avcodec_flush_buffers(vdec);
+                        }
+                    }
+                }
+            }
+            av_packet_unref(pkt);
+        }
+    }
+
+    if (sws) sws_freeContext(sws);
+    av_frame_free(&fr);
+    av_packet_free(&pkt);
+    avcodec_free_context(&vdec);
+    return ok_count;
 }
 
 } // namespace vidclean
