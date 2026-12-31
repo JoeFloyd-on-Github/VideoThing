@@ -41,6 +41,46 @@ def fast_file_fingerprint(path: str | Path) -> tuple[int, str]:
     return size, h.hexdigest()[:24]
 
 
+REVIEW_KEYS = ("human_verified", "reviewed_by", "reviewed_at", "reviewed_start_sec", "reviewed_end_sec")
+
+
+def _same_span(cut: dict[str, Any], start: Any, end: Any) -> bool:
+    if start is None or end is None:
+        return False
+    return (abs(float(cut.get("start_sec") or 0.0) - float(start)) <= 0.05
+            and abs(float(cut.get("end_sec") or 0.0) - float(end)) <= 0.05)
+
+
+def mark_break_reviewed(cut: dict[str, Any], by: str = "human", at: str | None = None) -> None:
+    """Record that a person has checked this cut's marks as they stand now."""
+    cut["human_verified"] = True
+    cut["reviewed_by"] = by
+    cut["reviewed_at"] = at or _now_iso()
+    cut["reviewed_start_sec"] = float(cut.get("start_sec") or 0.0)
+    cut["reviewed_end_sec"] = float(cut.get("end_sec") or 0.0)
+
+
+def reviewed_breaks(new: list[dict[str, Any]], old: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A cut counts as reviewed only while its marks are the ones a person looked at."""
+    checked = [c for c in old if isinstance(c, dict) and c.get("human_verified")]
+    out = []
+    for cut in new or []:
+        cut = dict(cut)
+        if cut.get("human_verified") and not _same_span(cut, cut.get("reviewed_start_sec"), cut.get("reviewed_end_sec")):
+            for key in REVIEW_KEYS:
+                cut.pop(key, None)
+        if not cut.get("human_verified"):
+            prior = next((o for o in checked if _same_span(cut, o.get("reviewed_start_sec"), o.get("reviewed_end_sec"))), None)
+            if prior:
+                cut.update({k: prior[k] for k in REVIEW_KEYS if k in prior})
+        out.append(cut)
+    return out
+
+
+def _marks(cuts: list[dict[str, Any]]) -> list[tuple[float, float]]:
+    return sorted((round(float(c.get("start_sec") or 0.0), 1), round(float(c.get("end_sec") or 0.0), 1)) for c in cuts)
+
+
 class VidCleanDB:
     def __init__(self, db_path: str | Path = DEFAULT_DB_PATH):
         self.db_path = Path(db_path)
@@ -74,6 +114,23 @@ class VidCleanDB:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS comdetect_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    group_id TEXT NOT NULL,
+                    detector TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    start_sec REAL NOT NULL,
+                    end_sec REAL NOT NULL,
+                    says TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    edge_error_sec REAL NOT NULL DEFAULT 4.0,
+                    evidence_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (group_id) REFERENCES media_groups(group_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_comdetect_reports_group ON comdetect_reports(group_id, detector);
 
                 CREATE TABLE IF NOT EXISTS versions (
                     group_id TEXT NOT NULL,
@@ -309,6 +366,15 @@ class VidCleanDB:
                     conn.execute(f"ALTER TABLE commercial_fingerprints ADD COLUMN {col_name} {col_def}")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_comm_fp_brand ON commercial_fingerprints(brand)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_comm_fp_category ON commercial_fingerprints(category)")
+            # Human review marks for ad cuts. Everything starts unreviewed.
+            for table, col_name, col_def in (
+                ("versions", "cuts_reviewed_at", "TEXT NOT NULL DEFAULT ''"),
+                ("versions", "cuts_reviewed_by", "TEXT NOT NULL DEFAULT ''"),
+                ("commercial_airings", "reviewed", "INTEGER NOT NULL DEFAULT 0"),
+                ("commercial_fingerprints", "reviewed", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
     # === Crash / Interruption Recovery Helpers ===
     def mark_interrupted_runs(self, group_id: str | None = None) -> int:
@@ -583,6 +649,7 @@ class VidCleanDB:
         tl_thin = tl[:: max(1, len(tl) // 120)] if tl else []
 
         with self._connect() as conn:
+            cut_list = self._apply_review(conn, group_id, version_id, commercials.get("commercials", []))
             conn.execute(
                 """
                 INSERT INTO versions (
@@ -617,7 +684,7 @@ class VidCleanDB:
                     json.dumps(analysis["quality"]),
                     json.dumps(analysis.get("static_bugs", [])),
                     json.dumps(commercials.get("program_boundaries", {})),
-                    json.dumps(commercials.get("commercials", [])),
+                    json.dumps(cut_list),
                     json.dumps(commercials.get("show_segments", [])),
                     json.dumps(tl_thin),
                     now,
@@ -693,9 +760,11 @@ class VidCleanDB:
         version_id: str,
         commercials: list[dict[str, Any]],
         show_segments: list[dict[str, Any]],
+        by_person: bool = False,
     ) -> None:
         now = _now_iso()
         with self._connect() as conn:
+            commercials = self._apply_review(conn, group_id, version_id, commercials, by_person)
             conn.execute(
                 """
                 UPDATE versions
@@ -756,6 +825,74 @@ class VidCleanDB:
                     "error_text": r["error_text"],
                 })
             return out
+
+    # === Human review of ad cuts ===
+    def _apply_review(self, conn: sqlite3.Connection, group_id: str, version_id: str, breaks: Any, by_person: bool = False) -> Any:
+        """Keep review marks honest when a cut list is rewritten; returns the list to store."""
+        if not isinstance(breaks, list):
+            return breaks
+        row = conn.execute(
+            "SELECT commercials_json FROM versions WHERE group_id = ? AND version_id = ?",
+            (group_id, version_id),
+        ).fetchone()
+        old = json.loads(row["commercials_json"] or "[]") if row else []
+        new = reviewed_breaks(breaks, old)
+        # A person may add or remove cuts in a reviewed file; a program changing the list undoes the review.
+        kept = by_person and new and all(c.get("human_verified") for c in new)
+        if row and _marks(new) != _marks(old) and not kept:
+            conn.execute(
+                "UPDATE versions SET cuts_reviewed_at = '', cuts_reviewed_by = '' WHERE group_id = ? AND version_id = ?",
+                (group_id, version_id),
+            )
+        return new
+
+    def set_cuts_reviewed(self, group_id: str, version_id: str, reviewed: bool, reviewed_by: str = "human") -> dict[str, Any] | None:
+        """Mark (or unmark) every ad cut of one version as checked by a person."""
+        now = _now_iso()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT commercials_json FROM versions WHERE group_id = ? AND version_id = ?",
+                (group_id, version_id),
+            ).fetchone()
+            if row is None:
+                return None
+            breaks = json.loads(row["commercials_json"] or "[]")
+            for cut in breaks:
+                if reviewed:
+                    mark_break_reviewed(cut, reviewed_by, now)
+                else:
+                    for key in REVIEW_KEYS:
+                        cut.pop(key, None)
+            conn.execute(
+                "UPDATE versions SET commercials_json = ?, cuts_reviewed_at = ?, cuts_reviewed_by = ?, updated_at = ? "
+                "WHERE group_id = ? AND version_id = ?",
+                (json.dumps(breaks), now if reviewed else "", reviewed_by if reviewed else "", now, group_id, version_id),
+            )
+        self.sync_reviewed_flags(group_id)
+        return {"group_id": group_id, "reviewed": reviewed, "breaks": len(breaks), "reviewed_at": now if reviewed else ""}
+
+    def sync_reviewed_flags(self, group_id: str) -> None:
+        """Copy the review marks of one group onto the ad-database rows that were cut from it."""
+        with self._connect() as conn:
+            spans = []
+            for row in conn.execute("SELECT commercials_json FROM versions WHERE group_id = ?", (group_id,)):
+                spans += [
+                    (float(c["start_sec"]), float(c["end_sec"]))
+                    for c in json.loads(row["commercials_json"] or "[]")
+                    if isinstance(c, dict) and c.get("human_verified")
+                ]
+            airings = conn.execute(
+                "SELECT airing_id, ad_fp_id, start_sec, end_sec FROM commercial_airings WHERE group_id = ?", (group_id,)
+            ).fetchall()
+            for a in airings:
+                inside = any(s - 2.0 <= a["start_sec"] and a["end_sec"] <= e + 2.0 for s, e in spans)
+                conn.execute("UPDATE commercial_airings SET reviewed = ? WHERE airing_id = ?", (int(inside), a["airing_id"]))
+            for ad_fp_id in {a["ad_fp_id"] for a in airings}:
+                conn.execute(
+                    "UPDATE commercial_fingerprints SET reviewed = "
+                    "EXISTS(SELECT 1 FROM commercial_airings WHERE ad_fp_id = ? AND reviewed = 1) WHERE ad_fp_id = ?",
+                    (ad_fp_id, ad_fp_id),
+                )
 
     @staticmethod
     def _decision_row_to_dict(r: sqlite3.Row) -> dict[str, Any]:
@@ -855,6 +992,8 @@ class VidCleanDB:
                     "commercials": json.loads(vr["commercials_json"]) if vr["commercials_json"] else [],
                     "show_segments": json.loads(vr["show_segments_json"]) if vr["show_segments_json"] else [],
                     "timeline_preview": json.loads(vr["timeline_preview_json"]) if vr["timeline_preview_json"] else [],
+                    "cuts_reviewed_at": vr["cuts_reviewed_at"],
+                    "cuts_reviewed_by": vr["cuts_reviewed_by"],
                 })
 
             dj_rows = conn.execute("SELECT * FROM decisions WHERE group_id = ? ORDER BY timestamp_sec", (group_id,)).fetchall()
@@ -1479,3 +1618,132 @@ class VidCleanDB:
                 """
             ).fetchone()
             return bool(row and int(row[0]) > 0)
+
+    # ------------------------------------------------------------------
+    # Plugin-Based Commercial Detector Reports & Reviewed Accuracy Weights
+    # ------------------------------------------------------------------
+    def save_comdetect_reports(self, group_id: str, reports: list[dict[str, Any]]) -> int:
+        """Atomically persist all raw detector reports for `group_id` so resolvers can re-run without rescanning."""
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM comdetect_reports WHERE group_id = ?", (group_id,))
+            rows = []
+            for r in reports:
+                rows.append((
+                    group_id,
+                    str(r.get("detector", "")),
+                    str(r.get("version", "1.0.0")),
+                    str(r.get("kind", "interval")),
+                    float(r.get("start_sec", 0.0)),
+                    float(r.get("end_sec", 0.0)),
+                    str(r.get("says", "ad")),
+                    float(r.get("confidence", 0.5)),
+                    float(r.get("edge_error_sec", 4.0)),
+                    json.dumps(r.get("evidence") or {}),
+                    now,
+                ))
+            if rows:
+                conn.executemany(
+                    """
+                    INSERT INTO comdetect_reports (
+                        group_id, detector, version, kind, start_sec, end_sec,
+                        says, confidence, edge_error_sec, evidence_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+            conn.commit()
+            return len(rows)
+
+    def load_comdetect_reports(self, group_id: str, detector: str | None = None) -> list[dict[str, Any]]:
+        """Load persisted raw detector reports for `group_id` (optionally filtered by detector id)."""
+        with self._connect() as conn:
+            if detector:
+                rows = conn.execute(
+                    """
+                    SELECT detector, version, kind, start_sec, end_sec, says,
+                           confidence, edge_error_sec, evidence_json, created_at
+                    FROM comdetect_reports
+                    WHERE group_id = ? AND detector = ?
+                    ORDER BY start_sec ASC, end_sec ASC
+                    """,
+                    (group_id, detector),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT detector, version, kind, start_sec, end_sec, says,
+                           confidence, edge_error_sec, evidence_json, created_at
+                    FROM comdetect_reports
+                    WHERE group_id = ?
+                    ORDER BY detector ASC, start_sec ASC, end_sec ASC
+                    """,
+                    (group_id,),
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                try:
+                    ev = json.loads(r["evidence_json"] or "{}")
+                except Exception:
+                    ev = {}
+                out.append({
+                    "detector": str(r["detector"]),
+                    "version": str(r["version"]),
+                    "kind": str(r["kind"]),
+                    "start_sec": float(r["start_sec"]),
+                    "end_sec": float(r["end_sec"]),
+                    "says": str(r["says"]),
+                    "confidence": float(r["confidence"]),
+                    "edge_error_sec": float(r["edge_error_sec"]),
+                    "evidence": ev,
+                    "created_at": str(r["created_at"]),
+                })
+            return out
+
+    def compute_detector_weights_from_reviewed(self) -> dict[str, float]:
+        """
+        Score each detector's saved interval reports against human-reviewed cuts in SQLite
+        and return accuracy-derived resolver weights in [0.40, 1.35].
+        Returns {} if fewer than 2 reviewed recordings have saved reports.
+        """
+        with self._connect() as conn:
+            rev_groups = conn.execute(
+                """
+                SELECT DISTINCT v.group_id, v.commercials_json
+                FROM versions v
+                JOIN comdetect_reports cr ON cr.group_id = v.group_id
+                WHERE v.commercials_json IS NOT NULL
+                """
+            ).fetchall()
+            if len(rev_groups) < 2:
+                return {}
+            hits: dict[str, int] = {}
+            totals: dict[str, int] = {}
+            for g in rev_groups:
+                gid = str(g["group_id"])
+                try:
+                    truth_ads = json.loads(g["commercials_json"] or "[]")
+                except Exception:
+                    continue
+                if not any(bool(a.get("reviewed") or a.get("human_verified") or a.get("origin") == "human") for a in truth_ads):
+                    continue
+                reps = conn.execute(
+                    "SELECT detector, start_sec, end_sec FROM comdetect_reports WHERE group_id = ? AND kind = 'interval' AND says = 'ad'",
+                    (gid,),
+                ).fetchall()
+                for r in reps:
+                    det = str(r["detector"])
+                    rs, re_ = float(r["start_sec"]), float(r["end_sec"])
+                    totals[det] = totals.get(det, 0) + 1
+                    matched = any(
+                        abs(rs - float(a.get("start_sec", -999))) <= 8.0 and abs(re_ - float(a.get("end_sec", -999))) <= 8.0
+                        for a in truth_ads
+                    )
+                    if matched:
+                        hits[det] = hits.get(det, 0) + 1
+            weights: dict[str, float] = {}
+            for det, tot in totals.items():
+                if tot >= 3:
+                    prec = hits.get(det, 0) / float(tot)
+                    weights[det] = round(max(0.40, min(1.35, 0.40 + 0.95 * prec)), 3)
+            return weights

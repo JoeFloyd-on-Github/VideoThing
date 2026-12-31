@@ -1247,6 +1247,8 @@ def run_group_pipeline(
                         cancel_check=lambda: _check_cancelled(group_id),
                         stream_progress_cb=_on_stage2_stream_progress,
                         dump_features_path=str(work_dir / "comdetect_features.json"),
+                        group_id=group_id,
+                        db=db,
                     )
 
                     # Match against Known Commercial Audio+Video Fingerprint DB (snaps exact boundaries & rescues missed breaks!)
@@ -1902,14 +1904,16 @@ def run_group_pipeline(
                         lipsync_report=lipsync_report,
                     )
                     try:
-                        from .regression_capture import capture_verified_regression_fixture
-                        capture_verified_regression_fixture(
-                            source_path=colocated_info["preserved_original_path"],
-                            commercials=verified_ads,
-                            duration_sec=float(versions[0]["analysis"]["stream"]["duration_sec"]),
-                            work_dir=work_dir,
-                            verified_by="manual_review_master",
-                        )
+                        # Only a file a person has checked may become an answer file for the detector test.
+                        if verified_ads and all(c.get("human_verified") for c in verified_ads):
+                            from .regression_capture import capture_verified_regression_fixture
+                            capture_verified_regression_fixture(
+                                source_path=colocated_info["preserved_original_path"],
+                                commercials=verified_ads,
+                                duration_sec=float(versions[0]["analysis"]["stream"]["duration_sec"]),
+                                work_dir=work_dir,
+                                verified_by="human_review",
+                            )
                     except Exception:
                         pass
             else:

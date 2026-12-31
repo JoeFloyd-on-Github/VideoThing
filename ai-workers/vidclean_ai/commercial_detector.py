@@ -88,10 +88,17 @@ def detect_commercials(
     conservative_mode: bool = False,
     stream_progress_cb: Any = None,
     dump_features_path: str | None = None,
+    *,
+    group_id: str | None = None,
+    db: Any = None,
+    detector_specs: list[dict[str, Any]] | None = None,
+    resolver_id: str = "ad_resolver",
+    resolver_version: str = "latest",
 ) -> dict[str, Any]:
     """
-    Detect commercial breaks using black-frame/silence gates, loudness shifts,
-    static BUG drop-outs, brightness/cut density, and Ollama VLM boundary adjudication.
+    Detect commercial breaks via the dynamic Plugin-Based Commercial Detection & Resolution
+    pipeline (`ad_gpu_scan`, `ad_logo`, `ad_fade_audio`, `ad_fingerprint` -> `ad_resolver`),
+    persisting raw detector reports in SQLite when `db` and `group_id` are supplied.
     """
     judge = judge or OllamaJudge()
     timeline = analysis["timeline"]
@@ -99,155 +106,111 @@ def detect_commercials(
     duration = analysis["stream"]["duration_sec"]
     video_path = analysis["stream"]["path"]
 
-    # Primary Engine for real broadcasts (>= 3 min):
-    # Custom C++20 + CUDA sm_61 Audio+Video Signal Processing & Logically Consistent DP Break Solver
-    # (`vidclean-core comdetect`): auto-learns corner BUG watermark templates on GPU, extracts 10 Hz
-    # audio loudness/compression/silence + keyframe video signals on GPU, solves globally optimal
-    # asymmetric Start/End breaks with soft sub-30s alignment, and snaps to exact black/silence frames!
+    # Primary Plugin-Driven Engine for real broadcasts (>= 3 min):
+    # Executes registered detector plugins -> persists raw DetectorReports -> runs `ad_resolver`.
     if duration >= 180.0:
-        import json as _json
-        import os as _os
-        import subprocess as _sub
-        from pathlib import Path as _Path
-        from .gpu_store import GpuVideoStore
+        from .comdetect_plugins import DetectorContext, get_comdetect_registry
 
-        cd: dict[str, Any] | None = None
-        store = GpuVideoStore.instance()
-        if store.available:
+        ctx = DetectorContext(
+            video_path=video_path,
+            duration_sec=duration,
+            analysis=analysis,
+            group_id=group_id,
+            db=db,
+            gpu_id=0,
+            conservative_mode=conservative_mode,
+            dump_features_path=dump_features_path,
+            progress_cb=progress_cb,
+            stream_progress_cb=stream_progress_cb,
+            cancel_check=cancel_check,
+        )
+        reg = get_comdetect_registry()
+        plugin_res = reg.run_pipeline(
+            ctx,
+            detector_specs=detector_specs,
+            resolver_id=resolver_id,
+            resolver_version=resolver_version,
+            persist_reports=bool(db is not None and group_id),
+        )
+        cd = ctx.shared.get("comdetect_raw")
+        if cd is not None or plugin_res.get("commercials"):
+            tier_tag = (cd or {}).get("storage_tier", "disk")
+            dom_bug = (cd or {}).get("dominant_bug_name", "none")
+            res_comms = plugin_res.get("commercials") or []
             if progress_cb:
-                progress_cb(1, 3, "Ingesting source into 3-Tier GPU VRAM Store & running zero-copy NVDEC CUDA comdetect...")
-            if cancel_check:
-                cancel_check()
-            try:
-                cd = store.comdetect_from_vram(
-                    video_path,
-                    compute_gpu=0,
-                    prefer_storage_gpu=-1,
-                    progress_cb=stream_progress_cb,
-                    dump_features_path=dump_features_path,
+                progress_cb(
+                    3, 3,
+                    f"Plugin Pipeline ({tier_tag}, {plugin_res.get('detector_report_count', 0)} reports) "
+                    f"resolved {len(res_comms)} commercial breaks"
                 )
-            except Exception:
-                cd = None
-
-        if cd is None:
-            repo_root = _Path(_os.environ.get("VIDCLEAN_ROOT", _Path(__file__).resolve().parents[2]))
-            core_bin = repo_root / "core-cpp" / "build" / "vidclean-core"
-            if core_bin.exists():
-                if progress_cb:
-                    progress_cb(1, 3, "Running CUDA sm_61 Audio+Video Signal Processing & DP Break Solver...")
-                if cancel_check:
-                    cancel_check()
-                cmd = [str(core_bin), "comdetect", video_path, "--gpu", "0"]
-                if dump_features_path:
-                    cmd.extend(["--dump-features", str(dump_features_path)])
-                res_p = _sub.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    check=False,
+            commercials_out: list[dict[str, Any]] = []
+            djs_out: list[dict[str, Any]] = []
+            for idx_b, item in enumerate(res_comms, start=1):
+                s_t = float(item["start_sec"])
+                e_t = float(item["end_sec"])
+                conf = float(item.get("confidence", 0.8))
+                needs_rev = bool(item.get("needs_review", True))
+                reason = str(item.get("reasoning", ""))
+                sig = dict(item.get("signals") or {})
+                eng = f"comdetect_plugins ({dom_bug} BUG, {tier_tag})"
+                commercials_out.append({
+                    "id": f"ad_{idx_b}",
+                    "start_sec": s_t,
+                    "end_sec": e_t,
+                    "duration_sec": round(e_t - s_t, 3),
+                    "confidence": conf,
+                    "is_difficult_judgment": needs_rev,
+                    "requires_smart_cut_boundary": False,
+                    "nearest_kf_dist_end_sec": 0.0,
+                    "detectors_agreed": item.get("detectors_agreed") or [],
+                    "pinned_by": item.get("pinned_by") or {},
+                    "disagreements": item.get("disagreements") or [],
+                    "signals": sig,
+                    "vlm_start": {"classification": "commercial_start", "confidence": conf, "reasoning": reason, "engine": eng, "is_difficult_judgment": needs_rev},
+                    "vlm_end": {"classification": "commercial_end", "confidence": conf, "reasoning": reason, "engine": eng, "is_difficult_judgment": needs_rev},
+                })
+                djs_out.append({
+                    "id": f"dj_ad_{idx_b}_start",
+                    "category": "commercial_boundary",
+                    "timestamp_sec": s_t,
+                    "end_sec": e_t,
+                    "severity": "medium" if not sig.get("snapped_start_black_silence") else "low",
+                    "title": f"Break #{idx_b} — START ({'Needs Review' if needs_rev else 'Snapped Black/Sil'})",
+                    "reasoning": reason,
+                    "engine": eng,
+                    "confidence": conf,
+                    "status": "pending" if needs_rev else "approved",
+                    "recommended_action": "cut_commercial",
+                })
+                no_end_fade = float(sig.get("end_fade_score", 0.0)) < 0.20
+                end_title = (
+                    f"Break #{idx_b} — END (No Fade-In — Deep Inspected)"
+                    if (sig.get("deep_inspected_end") and no_end_fade)
+                    else f"Break #{idx_b} — END ({'Needs Review' if needs_rev else 'Snapped Fade-In'})"
                 )
-                if res_p.returncode == 0 and res_p.stdout.strip():
-                    try:
-                        cd = _json.loads(res_p.stdout)
-                    except Exception:
-                        cd = None
-
-        if cd is not None:
-            if True:
-                try:
-                    breaks = cd.get("breaks") or []
-                    tier_tag = cd.get("storage_tier", "disk")
-                    if progress_cb:
-                        progress_cb(3, 3, f"CUDA Signal DP ({tier_tag}) found {len(breaks)} commercial breaks in {cd.get('elapsed_sec', 0.0):.1f}s")
-                    commercials_out: list[dict[str, Any]] = []
-                    djs_out: list[dict[str, Any]] = []
-                    for idx_b, b in enumerate(breaks, start=1):
-                        s_t = float(b["start_sec"])
-                        e_t = float(b["end_sec"])
-                        conf = float(b.get("confidence", 0.8))
-                        needs_rev = bool(b.get("needs_review", True))
-                        reason = str(b.get("reasoning", ""))
-                        eng = f"cuda_signal_dp ({cd.get('dominant_bug_name', 'none')} BUG, {tier_tag})"
-                        commercials_out.append({
-                            "id": f"ad_{idx_b}",
-                            "start_sec": s_t,
-                            "end_sec": e_t,
-                            "duration_sec": round(e_t - s_t, 3),
-                            "confidence": conf,
-                            "is_difficult_judgment": needs_rev,
-                            "requires_smart_cut_boundary": False,
-                            "nearest_kf_dist_end_sec": 0.0,
-                            "signals": b,
-                            "vlm_start": {"classification": "commercial_start", "confidence": conf, "reasoning": reason, "engine": eng, "is_difficult_judgment": needs_rev},
-                            "vlm_end": {"classification": "commercial_end", "confidence": conf, "reasoning": reason, "engine": eng, "is_difficult_judgment": needs_rev},
-                        })
-                        # Surface BOTH Start and End cuts for every break in the Cut Inspector UI
-                        djs_out.append({
-                            "id": f"dj_ad_{idx_b}_start",
-                            "category": "commercial_boundary",
-                            "timestamp_sec": s_t,
-                            "end_sec": e_t,
-                            "severity": "medium" if not b.get("snapped_start_black_silence") else "low",
-                            "title": f"Break #{idx_b} — START ({'Needs Review' if needs_rev else 'Snapped Black/Sil'})",
-                            "reasoning": reason,
-                            "engine": eng,
-                            "confidence": conf,
-                            "status": "pending" if needs_rev else "approved",
-                            "recommended_action": "cut_commercial",
-                        })
-                        no_end_fade = float(b.get("end_fade_score", 0.0)) < 0.20
-                        end_title = (
-                            f"Break #{idx_b} — END (No Fade-In — Deep Inspected)"
-                            if (b.get("deep_inspected_end") and no_end_fade)
-                            else f"Break #{idx_b} — END ({'Needs Review' if needs_rev else 'Snapped Fade-In'})"
-                        )
-                        djs_out.append({
-                            "id": f"dj_ad_{idx_b}_end",
-                            "category": "commercial_boundary",
-                            "timestamp_sec": e_t,
-                            "end_sec": e_t,
-                            "severity": "high" if no_end_fade else ("medium" if not b.get("snapped_end_black_silence") else "low"),
-                            "title": end_title,
-                            "reasoning": reason,
-                            "engine": eng,
-                            "confidence": conf,
-                            "status": "pending" if (needs_rev or no_end_fade) else "approved",
-                            "recommended_action": "cut_commercial",
-                        })
-                    if conservative_mode:
-                        commercials_out = apply_conservative_commercial_shrink(commercials_out, duration)
-                    show_segs_out: list[dict[str, Any]] = []
-                    cur_t = 0.0
-                    for idx_c, ad in enumerate(commercials_out):
-                        if ad["start_sec"] - cur_t > 0.5:
-                            show_segs_out.append({
-                                "act": len(show_segs_out) + 1,
-                                "start_sec": round(cur_t, 3),
-                                "end_sec": ad["start_sec"],
-                                "duration_sec": round(ad["start_sec"] - cur_t, 3),
-                            })
-                        cur_t = max(cur_t, ad["end_sec"])
-                    if duration - cur_t > 0.5:
-                        show_segs_out.append({
-                            "act": len(show_segs_out) + 1,
-                            "start_sec": round(cur_t, 3),
-                            "end_sec": round(duration, 3),
-                            "duration_sec": round(duration - cur_t, 3),
-                        })
-                    return {
-                        "program_boundaries": {
-                            "program_start_sec": 0.0,
-                            "program_end_sec": round(duration, 3),
-                            "lead_in_trim": None,
-                            "post_roll_trim": None,
-                        },
-                        "commercials": commercials_out,
-                        "show_segments": show_segs_out,
-                        "difficult_judgments": djs_out,
-                        "detector_engine": "cuda_signal_dp",
-                    }
-                except Exception:
-                    pass
+                djs_out.append({
+                    "id": f"dj_ad_{idx_b}_end",
+                    "category": "commercial_boundary",
+                    "timestamp_sec": e_t,
+                    "end_sec": e_t,
+                    "severity": "high" if no_end_fade else ("medium" if not sig.get("snapped_end_black_silence") else "low"),
+                    "title": end_title,
+                    "reasoning": reason,
+                    "engine": eng,
+                    "confidence": conf,
+                    "status": "pending" if (needs_rev or no_end_fade) else "approved",
+                    "recommended_action": "cut_commercial",
+                })
+            return {
+                "program_boundaries": plugin_res["program_boundaries"],
+                "commercials": commercials_out,
+                "show_segments": plugin_res["show_segments"],
+                "difficult_judgments": djs_out,
+                "detector_engine": "comdetect_plugins",
+                "detector_runs": plugin_res.get("detector_runs") or [],
+                "detector_report_count": plugin_res.get("detector_report_count", 0),
+                "resolver_meta": plugin_res.get("resolver_meta") or {},
+            }
 
     if not timeline:
         return {"commercials": [], "show_segments": [], "difficult_judgments": []}

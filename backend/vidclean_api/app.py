@@ -29,7 +29,7 @@ from pydantic import BaseModel
 ROOT_DIR = Path(os.environ.get("VIDCLEAN_ROOT", Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(ROOT_DIR / "ai-workers"))
 
-from vidclean_ai.db import DEFAULT_DB_PATH, VidCleanDB
+from vidclean_ai.db import DEFAULT_DB_PATH, VidCleanDB, mark_break_reviewed
 from vidclean_ai.ollama_judge import OllamaJudge
 from vidclean_ai.pipeline import cancel_group_processing, get_live_telemetry, run_group_pipeline, run_stage5_restoration
 from vidclean_ai.restorer import PRESETS
@@ -127,6 +127,10 @@ class SignOffRequest(BaseModel):
 
 class ResumeRequest(BaseModel):
     assembly_mode: str = "edl_direct_render"
+
+
+class ReviewCutsRequest(BaseModel):
+    reviewed: bool = True
 
 
 class ValidateSetRequest(BaseModel):
@@ -825,7 +829,7 @@ def _rebuild_commercials_edl_and_decisions(
             "is_rescue_splice": False,
         })
 
-    db.update_version_commercials(group_id, base_v["version_id"], reindexed_ads, show_segments)
+    db.update_version_commercials(group_id, base_v["version_id"], reindexed_ads, show_segments, by_person=True)
     splice_plan = dict(g.get("splice_plan") or {})
     edl = dict(splice_plan.get("edl") or {"mode": "smart_boundary", "keyframe_snap_tolerance_sec": 0.12})
     edl["segments"] = edl_segments
@@ -867,6 +871,7 @@ def add_commercial_break(group_id: str, body: AddCommercialRequest) -> dict[str,
         "manual": True,
         "signals": {"manual": True, "note": body.note},
     })
+    mark_break_reviewed(ads[-1])
     res = _rebuild_commercials_edl_and_decisions(group_id, g, base_v, ads, g.get("difficult_judgments") or [])
     run_id = db.start_run(group_id, "user_review", "add_commercial", f"User added commercial break {body.start_sec:.1f}s -> {body.end_sec:.1f}s")
     db.finish_run(run_id, "completed", res)
@@ -892,12 +897,17 @@ def update_commercial_break(group_id: str, ad_id: str, body: AddCommercialReques
     found = False
     for a in ads:
         if str(a.get("id")) == norm_id:
+            # The UI's "Continue" re-saves the selected cut unchanged; only a moved mark counts as checked.
+            moved = (abs(float(a.get("start_sec") or 0.0) - body.start_sec) > 0.05
+                     or abs(float(a.get("end_sec") or 0.0) - body.end_sec) > 0.05)
             a["start_sec"] = round(float(body.start_sec), 3)
             a["end_sec"] = round(float(body.end_sec), 3)
             a["duration_sec"] = round(a["end_sec"] - a["start_sec"], 3)
             a["manual"] = True
             a["confidence"] = 1.0
             a["is_difficult_judgment"] = False
+            if moved:
+                mark_break_reviewed(a)
             found = True
             break
     if not found:
@@ -907,6 +917,37 @@ def update_commercial_break(group_id: str, ad_id: str, body: AddCommercialReques
     run_id = db.start_run(group_id, "user_review", norm_id, f"User updated {norm_id}: {body.start_sec:.2f}s -> {body.end_sec:.2f}s")
     db.finish_run(run_id, "completed", res)
     return {"updated": norm_id, "start_sec": round(float(body.start_sec), 3), "end_sec": round(float(body.end_sec), 3), **res}
+
+
+@app.post("/api/groups/{group_id}/review-cuts")
+def review_commercial_cuts(group_id: str, body: ReviewCutsRequest) -> dict[str, Any]:
+    """Record that a person has checked this file's ad marks, or take that record back."""
+    g = db.load_full_group_state(group_id)
+    versions = (g or {}).get("versions") or []
+    if not versions:
+        raise HTTPException(status_code=404, detail="Group or source video not found")
+    base_vid = (g.get("splice_plan") or {}).get("base_version_id")
+    base_v = next((v for v in versions if v.get("version_id") == base_vid), versions[0])
+    res = db.set_cuts_reviewed(group_id, base_v["version_id"], body.reviewed)
+    what = "marked the ad cuts reviewed" if body.reviewed else "cleared the reviewed mark"
+    run_id = db.start_run(group_id, "user_review", "review_cuts", f"User {what}")
+    db.finish_run(run_id, "completed", res)
+    if body.reviewed:
+        # A checked file is a real answer file for the detector test.
+        from vidclean_ai.regression_capture import capture_verified_regression_fixture
+        state = db.load_full_group_state(group_id) or {}
+        v = next(x for x in state["versions"] if x["version_id"] == base_v["version_id"])
+        try:
+            capture_verified_regression_fixture(
+                source_path=v["path"],
+                commercials=v.get("commercials") or [],
+                duration_sec=float((v.get("stream") or {}).get("duration_sec") or 0.0),
+                work_dir=state.get("work_dir"),
+                verified_by="human_review",
+            )
+        except Exception as exc:
+            res["answer_file_warning"] = str(exc)
+    return res
 
 
 @app.post("/api/groups/{group_id}/save-regression-fixture")
@@ -2764,6 +2805,88 @@ def lab_run_comdetect_regression() -> dict[str, Any]:
         "stdout": res.stdout,
         "stderr": res.stderr,
     }
+
+
+@app.get("/api/comdetect/plugins")
+def list_comdetect_plugins(kind: str | None = None) -> dict[str, Any]:
+    """List all dynamically discovered commercial detector and resolver plugins."""
+    from vidclean_ai.comdetect_plugins import get_comdetect_registry
+
+    reg = get_comdetect_registry()
+    return {
+        "plugins": reg.list_plugins(kind=kind),
+        "reviewed_weights": db.compute_detector_weights_from_reviewed(),
+    }
+
+
+@app.post("/api/comdetect/plugins/reload")
+def reload_comdetect_plugins() -> dict[str, Any]:
+    """Hot-reload commercial detector & resolver plugins without rebuilding or restarting the server."""
+    from vidclean_ai.comdetect_plugins import get_comdetect_registry
+
+    reg = get_comdetect_registry()
+    counts = reg.reload()
+    return {"ok": True, "counts": counts, "plugins": reg.list_plugins()}
+
+
+@app.get("/api/groups/{group_id}/comdetect-reports")
+def get_group_comdetect_reports(group_id: str, detector: str | None = None) -> dict[str, Any]:
+    """Inspect all persisted raw detector reports for a media group."""
+    reports = db.load_comdetect_reports(group_id, detector=detector)
+    by_detector: dict[str, int] = {}
+    for r in reports:
+        by_detector[r["detector"]] = by_detector.get(r["detector"], 0) + 1
+    return {
+        "group_id": group_id,
+        "total_reports": len(reports),
+        "by_detector": by_detector,
+        "reports": reports,
+    }
+
+
+@app.post("/api/groups/{group_id}/re-resolve")
+def re_resolve_group_commercials(group_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    """
+    Re-run any commercial resolver plugin on a group's persisted detector reports
+    in milliseconds WITHOUT rescanning the video!
+    """
+    from vidclean_ai.comdetect_plugins import DetectorContext, DetectorReport, get_comdetect_registry
+
+    opts = body or {}
+    g = db.load_full_group_state(group_id)
+    if not g or not (g.get("versions") or []):
+        raise HTTPException(status_code=404, detail="Media group not found")
+
+    raw_reports = db.load_comdetect_reports(group_id)
+    if not raw_reports:
+        raise HTTPException(status_code=400, detail="No persisted detector reports for this group yet")
+
+    enabled_detectors = opts.get("detectors")
+    if isinstance(enabled_detectors, list) and enabled_detectors:
+        allowed = {str(d) for d in enabled_detectors}
+        raw_reports = [r for r in raw_reports if r["detector"] in allowed]
+
+    v0 = g["versions"][0]
+    dur = float((v0.get("stream") or {}).get("duration_sec") or 0.0)
+    ctx = DetectorContext(
+        video_path=str(v0.get("path") or ""),
+        duration_sec=dur,
+        group_id=group_id,
+        db=db,
+        conservative_mode=bool(opts.get("conservative_mode", False)),
+        params=dict(opts.get("resolver_params") or {}),
+    )
+    if isinstance(opts.get("detector_weights"), dict):
+        ctx.shared["detector_weights"] = opts["detector_weights"]
+
+    reg = get_comdetect_registry()
+    resolved = reg.resolve_reports(
+        [DetectorReport.from_dict(r) for r in raw_reports],
+        ctx,
+        resolver_id=str(opts.get("resolver_id", "ad_resolver")),
+        resolver_version=str(opts.get("resolver_version", "latest")),
+    )
+    return {"group_id": group_id, **resolved}
 
 
 FRONTEND_LAB_DIST = ROOT_DIR / "frontend-lab" / "dist"
