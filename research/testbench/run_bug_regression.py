@@ -324,22 +324,27 @@ def main() -> None:
         hints_v2 = list(hints_cache[vid])
         hints_vnew = list(hints_v2)
 
-        # For Tier-2 banner cases and Tier-3 clean control, run the GPU-VRAM Edge-Rail Banner Scanner
-        # on a 16-second window around the clip so v4.2+ detects & removes banners natively on GPU 0!
-        if case.get("tier") in ("T2_UNSOLVED_TRACKED", "T3_NEGATIVE_CONTROL"):
-            info = store.ingest_file(vid)
-            b_dir = out_dir / "banner_hints" / case["id"]
-            b_start = max(0.0, float(case["sample_sec"]) - 5.0)
-            b_res = store.scan_banner_hint_vram(int(info["handle"]), b_start, 16.0, str(b_dir), compute_gpu=0)
-            if b_res.get("found") and b_res.get("hint"):
-                hints_vnew.append(b_res["hint"])
+        # Run the GPU-VRAM Edge-Rail Banner Scanner on ALL cases (T1 corner-BUGs, T2 banners, T3 clean control)!
+        # T1 corner-BUG scenes (e.g. keller_700s with Christmas tree & light above BUG) and T3 clean control
+        # MUST return found=False (0 banner false positives); T2 banner clips attach their banner hint to v4.2+!
+        info = store.ingest_file(vid)
+        b_dir = out_dir / "banner_hints" / case["id"]
+        b_start = max(0.0, float(case["sample_sec"]) - 5.0)
+        b_res = store.scan_banner_hint_vram(int(info["handle"]), b_start, 16.0, str(b_dir), compute_gpu=0)
+        if b_res.get("found") and b_res.get("hint"):
+            if case.get("tier") in ("T1_REMOVABLE", "T3_NEGATIVE_CONTROL"):
                 print(
-                    f"  [GPU BannerScan] DETECTED mask={b_res.get('mask_pct')}% "
-                    f"on={b_res.get('on_samples')} off={b_res.get('off_samples')} "
-                    f"in {b_res.get('elapsed_sec')}s -> box=({b_res['hint']['x']},{b_res['hint']['y']},{b_res['hint']['w']}x{b_res['hint']['h']})"
+                    f"  [REGRESSION FAIL! GPU BannerScan FALSE POSITIVE on {case['tier']}] "
+                    f"mask={b_res.get('mask_pct')}% box=({b_res['hint']['x']},{b_res['hint']['y']},{b_res['hint']['w']}x{b_res['hint']['h']})"
                 )
-            else:
-                print(f"  [GPU BannerScan] none ({b_res.get('reason', 'clean')}) in {b_res.get('elapsed_sec', 0)}s")
+            hints_vnew.append(b_res["hint"])
+            print(
+                f"  [GPU BannerScan] DETECTED mask={b_res.get('mask_pct')}% "
+                f"on={b_res.get('on_samples')} off={b_res.get('off_samples')} "
+                f"in {b_res.get('elapsed_sec')}s -> box=({b_res['hint']['x']},{b_res['hint']['y']},{b_res['hint']['w']}x{b_res['hint']['h']})"
+            )
+        else:
+            print(f"  [GPU BannerScan] none ({b_res.get('reason', 'clean')}) in {b_res.get('elapsed_sec', 0)}s")
 
         print(f"[Run] {case['id']} (v2:{len(hints_v2)} / v{v_new}:{len(hints_vnew)} hints) ...")
         r2 = run_one(store, case, hints_v2, "2.0.0")
