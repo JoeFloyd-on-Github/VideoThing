@@ -10,9 +10,9 @@
 
 namespace vidclean::logo {
 
-constexpr const char* kLibVersion = "1.1.0";
+constexpr const char* kLibVersion = "1.2.0";
 constexpr int kLibVersionMajor = 1;
-constexpr int kLibVersionMinor = 1;
+constexpr int kLibVersionMinor = 2;
 constexpr int kLibVersionPatch = 0;
 
 constexpr float kAbsent = 0.16f;       // cold match at or below this: not there

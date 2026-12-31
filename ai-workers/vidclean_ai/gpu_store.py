@@ -77,6 +77,12 @@ class GpuVideoStore:
             ]
             lib.vidclean_comdetect_handle_dump.restype = ctypes.c_void_p
 
+            if hasattr(lib, "vidclean_comdetect_handle_logo"):  # absent in a library built before the split
+                lib.vidclean_comdetect_handle_logo.argtypes = [
+                    ctypes.c_int64, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, VIDCLEAN_PROGRESS_CB, ctypes.c_void_p,
+                ]
+                lib.vidclean_comdetect_handle_logo.restype = ctypes.c_void_p
+
             lib.vidclean_remaster_handle.argtypes = [
                 ctypes.c_int64,
                 ctypes.c_char_p,
@@ -146,6 +152,16 @@ class GpuVideoStore:
                     ctypes.c_int,
                 ]
                 lib.vidclean_scan_banner_hint_handle.restype = ctypes.c_void_p
+
+            if hasattr(lib, "vidclean_scan_movie_banners_handle"):
+                lib.vidclean_scan_movie_banners_handle.argtypes = [
+                    ctypes.c_int64,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ]
+                lib.vidclean_scan_movie_banners_handle.restype = ctypes.c_void_p
 
             if hasattr(lib, "vidclean_eval_raw_vram"):
                 lib.vidclean_eval_raw_vram.argtypes = [
@@ -283,6 +299,7 @@ class GpuVideoStore:
         prefer_storage_gpu: int = -1,
         progress_cb: Callable[[int, int, float, float, float, str], None] | None = None,
         dump_features_path: str | None = None,
+        logo_templates: str | None = None,
     ) -> dict[str, Any]:
         """Ingest `video_path` once into GPU VRAM (if not already resident) and run zero-copy NVDEC comdetect."""
         info = self.ingest_file(video_path, prefer_storage_gpu=prefer_storage_gpu)
@@ -295,9 +312,13 @@ class GpuVideoStore:
                 except Exception:
                     pass
             c_cb = VIDCLEAN_PROGRESS_CB(_cb)
-            ptr = self._lib.vidclean_comdetect_handle_dump(handle, int(compute_gpu), dump_b, c_cb, None)
         else:
-            ptr = self._lib.vidclean_comdetect_handle_dump(handle, int(compute_gpu), dump_b, VIDCLEAN_PROGRESS_CB(), None)
+            c_cb = VIDCLEAN_PROGRESS_CB()
+        if logo_templates and hasattr(self._lib, "vidclean_comdetect_handle_logo"):
+            ptr = self._lib.vidclean_comdetect_handle_logo(
+                handle, int(compute_gpu), dump_b, logo_templates.encode("utf-8"), c_cb, None)
+        else:
+            ptr = self._lib.vidclean_comdetect_handle_dump(handle, int(compute_gpu), dump_b, c_cb, None)
         res = self._take_json_ptr(ptr)
         if "error" in res:
             raise RuntimeError(f"GPU comdetect failed: {res['error']}")
@@ -749,6 +770,27 @@ class GpuVideoStore:
             ctypes.c_double(float(duration_sec)),
             str(out_dir).encode("utf-8"),
             ctypes.c_int(int(compute_gpu)),
+        )
+        return self._take_json_ptr(ptr)
+
+    def scan_movie_banners_vram(
+        self,
+        handle: int,
+        keep_segments: list[tuple[float, float]] | list[list[float]] | None,
+        out_dir: str,
+        compute_gpu: int = 0,
+        max_candidates: int = 12,
+    ) -> dict[str, Any]:
+        """Sweep a full movie's kept show segments on GPU 0 and extract all verified banner hints."""
+        if not self._lib or not hasattr(self._lib, "vidclean_scan_movie_banners_handle"):
+            return {"found_count": 0, "banners": [], "error": "unavailable"}
+        segs_json = json.dumps([[float(a), float(b)] for a, b in (keep_segments or [])]).encode("utf-8")
+        ptr = self._lib.vidclean_scan_movie_banners_handle(
+            ctypes.c_int64(int(handle)),
+            segs_json,
+            str(out_dir).encode("utf-8"),
+            ctypes.c_int(int(compute_gpu)),
+            ctypes.c_int(int(max_candidates)),
         )
         return self._take_json_ptr(ptr)
 

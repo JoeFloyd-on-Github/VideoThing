@@ -18,7 +18,7 @@ import numpy as np
 from .gpu_store import GpuVideoStore
 
 # Explicit version of the shared BUG detection library (kept in sync with vidclean/logo_match.cuh)
-BUG_DETECT_LIB_VERSION = "1.1.0"
+BUG_DETECT_LIB_VERSION = "1.2.0"
 
 
 def prepare_bug_hints_for_video(
@@ -401,3 +401,74 @@ def prepare_bug_hints_for_video(
     except Exception:
         pass
     return hints_out
+
+
+def prepare_full_movie_bug_and_banner_hints(
+    video_path: str,
+    *,
+    keep_segments: list[tuple[float, float]] | list[list[float]] | None = None,
+    bug_blueprint: dict[str, Any] | None = None,
+    detect_banners: bool = True,
+    compute_gpu: int = 0,
+    max_banner_candidates: int = 12,
+) -> list[dict[str, Any]]:
+    """
+    Build (and cache) the complete per-stream Known-BUG + Transient Banner Table for
+    full-movie processing:
+      1. All persistent & swapped corner BUGs via `prepare_bug_hints_for_video(...)`.
+      2. When `detect_banners=True`, sweeps kept show segments on GPU 0 via
+         `scan_movie_banners_vram(...)` (~3-5s keyframe sweep + ~1.5s/candidate)
+         and appends every GPU-verified lower-third / 1/3-screen banner hint (up to 16 total).
+    """
+    hints = list(prepare_bug_hints_for_video(video_path, bug_blueprint=bug_blueprint, compute_gpu=compute_gpu))
+    if not detect_banners:
+        return hints
+
+    store = GpuVideoStore.instance()
+    if not store.available:
+        return hints
+
+    info = store.ingest_file(video_path)
+    handle = int(info["handle"])
+    size_bytes = int(info.get("size_bytes") or 0)
+    segs_key = [[round(float(a), 1), round(float(b), 1)] for a, b in (keep_segments or [])]
+    b_key_src = f"banners_v1_lib{BUG_DETECT_LIB_VERSION}|{video_path}|{size_bytes}|{segs_key}"
+    b_key = hashlib.sha256(b_key_src.encode("utf-8")).hexdigest()[:20]
+    b_dir = Path("/tmp/vidclean_bug_priors") / f"ban_{b_key}"
+    b_json = b_dir / "banners.json"
+
+    banner_hints: list[dict[str, Any]] = []
+    if b_json.exists():
+        try:
+            cached = json.loads(b_json.read_text())
+            if isinstance(cached, list) and all(
+                Path(h["mask_path"]).exists() and Path(h["gx_path"]).exists() and Path(h["gy_path"]).exists()
+                for h in cached
+            ):
+                banner_hints = cached
+        except Exception:
+            banner_hints = []
+
+    if not banner_hints:
+        b_res = store.scan_movie_banners_vram(
+            handle, keep_segments, str(b_dir), compute_gpu=compute_gpu, max_candidates=max_banner_candidates
+        )
+        for item in (b_res.get("banners") or []):
+            h = item.get("hint")
+            if isinstance(h, dict) and h.get("mask_path"):
+                h = dict(h)
+                h["lib_version"] = BUG_DETECT_LIB_VERSION
+                h["role"] = "banner"
+                h["peak_sec"] = item.get("peak_sec")
+                banner_hints.append(h)
+        try:
+            b_dir.mkdir(parents=True, exist_ok=True)
+            b_json.write_text(json.dumps(banner_hints, indent=2))
+        except Exception:
+            pass
+
+    for bh in banner_hints:
+        if len(hints) >= 16:
+            break
+        hints.append(bh)
+    return hints

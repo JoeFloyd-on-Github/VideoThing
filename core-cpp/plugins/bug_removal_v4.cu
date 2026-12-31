@@ -15,8 +15,8 @@ namespace {
 
 using vidclean::logo::sobel3x3;
 
-static constexpr int kMaxHints = 8;
-static constexpr int kMaxRois  = 8;
+static constexpr int kMaxHints = 16;
+static constexpr int kMaxRois  = 16;
 static constexpr int kTileSize = 32;
 
 struct BugHint {

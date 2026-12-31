@@ -37,6 +37,15 @@ typedef void (*VidcleanProgressCb)(
 // (zero disk reads!). Returns JSON string (caller must free with vidclean_free_string).
 char* vidclean_comdetect_handle(int64_t handle, int compute_gpu);
 char* vidclean_comdetect_handle_ex(int64_t handle, int compute_gpu, VidcleanProgressCb progress_cb, void* user_data);
+// As _dump, with logo templates (the JSON list from vidclean_ai/logo_detect.py).
+char* vidclean_comdetect_handle_logo(
+    int64_t handle,
+    int compute_gpu,
+    const char* dump_features_path,
+    const char* logo_templates_json,
+    VidcleanProgressCb progress_cb,
+    void* user_data
+);
 char* vidclean_comdetect_handle_dump(
     int64_t handle,
     int compute_gpu,
@@ -115,6 +124,16 @@ char* vidclean_scan_banner_hint_handle(
     double duration_sec,
     const char* out_dir,
     int compute_gpu
+);
+
+// Full-Movie GPU-VRAM Banner Finder: sweeps kept show segments at ~4s intervals via NVDEC
+// keyframe-only decode + CUDA center-rail density and verifies each candidate window.
+char* vidclean_scan_movie_banners_handle(
+    int64_t handle,
+    const char* segments_json,
+    const char* out_dir,
+    int compute_gpu,
+    int max_candidates
 );
 
 // Flush a resident TieredMemoryBuffer to disk ONCE, optionally shifting audio timestamps losslessly

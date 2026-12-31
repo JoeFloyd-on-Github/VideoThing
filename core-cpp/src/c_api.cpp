@@ -70,6 +70,17 @@ char* vidclean_comdetect_handle_dump(
     VidcleanProgressCb progress_cb,
     void* user_data
 ) {
+    return vidclean_comdetect_handle_logo(handle, compute_gpu, dump_features_path, nullptr, progress_cb, user_data);
+}
+
+char* vidclean_comdetect_handle_logo(
+    int64_t handle,
+    int compute_gpu,
+    const char* dump_features_path,
+    const char* logo_templates_json,
+    VidcleanProgressCb progress_cb,
+    void* user_data
+) {
     auto buf = vidclean::TieredVideoStore::instance().get(handle);
     if (!buf) {
         return dup_cstr(json({{"error", "invalid_handle"}}).dump());
@@ -82,7 +93,8 @@ char* vidclean_comdetect_handle_dump(
             };
         }
         std::string dump_str = dump_features_path ? std::string(dump_features_path) : std::string();
-        auto res = vidclean::run_commercial_signal_detection_tiered(*buf, compute_gpu, std::move(cb), dump_str);
+        std::string logo_str = logo_templates_json ? std::string(logo_templates_json) : std::string();
+        auto res = vidclean::run_commercial_signal_detection_tiered(*buf, compute_gpu, std::move(cb), dump_str, logo_str);
         json j;
         j["compute_backend"] = res.compute_backend;
         j["storage_tier"] = vidclean::memory_tier_name(buf->tier());
@@ -93,6 +105,7 @@ char* vidclean_comdetect_handle_dump(
         j["dominant_bug_corner"] = res.dominant_bug_corner;
         j["dominant_bug_name"] = res.dominant_bug_name;
         j["bug_template_strength"] = res.bug_template_strength;
+        j["logo_templates_used"] = res.logo_templates_used;
         j["elapsed_sec"] = res.elapsed_sec;
         j["video_samples_processed"] = res.video_samples_processed;
         j["audio_bins_processed"] = res.audio_bins_processed;
@@ -376,6 +389,42 @@ char* vidclean_scan_banner_hint_handle(
         ));
     } catch (const std::exception& e) {
         return dup_cstr(json({{"found", false}, {"error", e.what()}}).dump());
+    }
+}
+
+char* vidclean_scan_movie_banners_handle(
+    int64_t handle,
+    const char* segments_json,
+    const char* out_dir,
+    int compute_gpu,
+    int max_candidates
+) {
+    auto buf = vidclean::TieredVideoStore::instance().get(handle);
+    if (!buf) {
+        return dup_cstr(json({{"found_count", 0}, {"banners", json::array()}, {"error", "invalid_handle"}}).dump());
+    }
+    std::vector<std::pair<double, double>> segs;
+    if (segments_json && segments_json[0]) {
+        try {
+            auto j = json::parse(segments_json);
+            if (j.is_array()) {
+                for (const auto& item : j) {
+                    if (item.is_array() && item.size() >= 2) {
+                        segs.emplace_back(item[0].get<double>(), item[1].get<double>());
+                    }
+                }
+            }
+        } catch (...) {}
+    }
+    try {
+        return dup_cstr(vidclean::scan_movie_banners_tiered(
+            *buf, segs,
+            out_dir ? std::string(out_dir) : std::string(),
+            compute_gpu,
+            max_candidates > 0 ? max_candidates : 12
+        ));
+    } catch (const std::exception& e) {
+        return dup_cstr(json({{"found_count", 0}, {"banners", json::array()}, {"error", e.what()}}).dump());
     }
 }
 
