@@ -192,6 +192,26 @@ int vidclean_get_live_remaster_frame_bgr(
     double* out_pts_sec
 );
 
+// Multi-Tap Live Mastering Bank (Tap 0=Source .. Tap N=Final, -1=Final)
+char* vidclean_get_live_remaster_taps_json(void);
+int vidclean_get_live_remaster_tap_frame_bgr(
+    int tap_idx,
+    uint8_t* h_bgr_dst,
+    int dst_w,
+    int dst_h,
+    double* out_pts_sec
+);
+
+// Multi-Tap Test Bench Raw VRAM Frame Fetch (tap_idx: 0=Source, 1..N=After Plugin K, -1=Final)
+int vidclean_eval_raw_get_tap_frame_bgr(
+    int64_t raw_session_id,
+    int tap_idx,
+    int frame_idx,
+    int dst_w,
+    int dst_h,
+    uint8_t* h_bgr_dst
+);
+
 // Free a JSON string allocated by libvidclean_core.so.
 void vidclean_free_string(char* ptr);
 

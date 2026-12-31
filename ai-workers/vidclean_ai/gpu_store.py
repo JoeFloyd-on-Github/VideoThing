@@ -209,6 +209,20 @@ class GpuVideoStore:
                 ]
                 lib.vidclean_get_live_remaster_frame_bgr.restype = ctypes.c_int
 
+            if hasattr(lib, "vidclean_get_live_remaster_taps_json"):
+                lib.vidclean_get_live_remaster_taps_json.argtypes = []
+                lib.vidclean_get_live_remaster_taps_json.restype = ctypes.c_void_p
+
+            if hasattr(lib, "vidclean_get_live_remaster_tap_frame_bgr"):
+                lib.vidclean_get_live_remaster_tap_frame_bgr.argtypes = [
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_double),
+                ]
+                lib.vidclean_get_live_remaster_tap_frame_bgr.restype = ctypes.c_int
+
             if hasattr(lib, "vidclean_eval_raw_vram"):
                 lib.vidclean_eval_raw_vram.argtypes = [
                     ctypes.c_int64,
@@ -230,6 +244,17 @@ class GpuVideoStore:
                     ctypes.POINTER(ctypes.c_uint8),
                 ]
                 lib.vidclean_eval_raw_get_frame_bgr.restype = ctypes.c_int
+
+            if hasattr(lib, "vidclean_eval_raw_get_tap_frame_bgr"):
+                lib.vidclean_eval_raw_get_tap_frame_bgr.argtypes = [
+                    ctypes.c_int64,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_uint8),
+                ]
+                lib.vidclean_eval_raw_get_tap_frame_bgr.restype = ctypes.c_int
 
             if hasattr(lib, "vidclean_eval_raw_release"):
                 lib.vidclean_eval_raw_release.argtypes = [ctypes.c_int64]
@@ -447,6 +472,8 @@ class GpuVideoStore:
         seg_json = json.dumps([[float(s), float(e)] for s, e in keep_segments]).encode("utf-8")
 
         # Auto-enrich `bug_removal` plugin step with cached full-res VRAM BUG hints (using any approved report as hints)
+        # Auto-enrich `bug_removal` from instant SQLite/VRAM cache FIRST (<5ms, zero 60s preview stall!)
+        size_bytes = int(info.get("size_bytes") or 0)
         effective_chain = []
         for step in plugin_chain:
             st_copy = dict(step)
@@ -454,8 +481,13 @@ class GpuVideoStore:
                 params = dict(st_copy.get("params") or {})
                 if not params.get("bug_hints"):
                     try:
-                        from .diagnostics import prepare_bug_hints_for_video
-                        hints = prepare_bug_hints_for_video(video_path, compute_gpu=compute_gpu)
+                        from .logo_detect import BUG_DETECT_LIB_VERSION
+                        from .template_store import load_or_hydrate_stream_templates, make_stream_template_key
+                        skey = make_stream_template_key(video_path, size_bytes, lib_version=BUG_DETECT_LIB_VERSION)
+                        hints = load_or_hydrate_stream_templates(skey, template_kind="corner_bug", compute_gpu=compute_gpu)
+                        if not hints and bool(params.get("learn_if_missing", False)):
+                            from .logo_detect import prepare_bug_hints_for_video
+                            hints = prepare_bug_hints_for_video(video_path, compute_gpu=compute_gpu)
                         if hints:
                             params["bug_hints"] = hints
                     except Exception:
@@ -521,6 +553,8 @@ class GpuVideoStore:
         info = self.ingest_file(video_path)
         src_handle = int(info["handle"])
 
+        # Auto-enrich `bug_removal` from instant SQLite/VRAM cache FIRST (<5ms, zero 60s preview stall!)
+        size_bytes = int(info.get("size_bytes") or 0)
         effective_chain = []
         for step in plugin_chain:
             st_copy = dict(step)
@@ -528,8 +562,13 @@ class GpuVideoStore:
                 params = dict(st_copy.get("params") or {})
                 if not params.get("bug_hints"):
                     try:
-                        from .diagnostics import prepare_bug_hints_for_video
-                        hints = prepare_bug_hints_for_video(video_path, compute_gpu=compute_gpu)
+                        from .logo_detect import BUG_DETECT_LIB_VERSION
+                        from .template_store import load_or_hydrate_stream_templates, make_stream_template_key
+                        skey = make_stream_template_key(video_path, size_bytes, lib_version=BUG_DETECT_LIB_VERSION)
+                        hints = load_or_hydrate_stream_templates(skey, template_kind="corner_bug", compute_gpu=compute_gpu)
+                        if not hints and bool(params.get("learn_if_missing", False)):
+                            from .logo_detect import prepare_bug_hints_for_video
+                            hints = prepare_bug_hints_for_video(video_path, compute_gpu=compute_gpu)
                         if hints:
                             params["bug_hints"] = hints
                     except Exception:
@@ -843,24 +882,67 @@ class GpuVideoStore:
     def get_live_remaster_frame_jpeg(
         self, width: int = 960, height: int = 540, quality: int = 86
     ) -> tuple[bytes, float] | None:
-        """Return (jpeg_bytes, proc_pts_sec) of the latest live PROCESSED GPU output frame during remastering."""
-        if not self._lib or not hasattr(self._lib, "vidclean_get_live_remaster_frame_bgr"):
+        return self.get_live_remaster_tap_frame_jpeg(-1, width=width, height=height, quality=quality)
+
+    def get_live_remaster_taps(self) -> dict[str, Any]:
+        """List all available live taps (Tap 0: Source .. Tap N: Final) during active GPU mastering."""
+        if not self._lib or not hasattr(self._lib, "vidclean_get_live_remaster_taps_json"):
+            return {"valid": False, "pts_sec": 0.0, "taps": []}
+        return self._take_json_ptr(self._lib.vidclean_get_live_remaster_taps_json())
+
+    def get_live_remaster_tap_frame_bgr(
+        self, tap_idx: int = -1, width: int = 960, height: int = 540
+    ) -> tuple[Any, float] | None:
+        """Return `(bgr_ndarray, proc_pts_sec)` for ANY live mastering tap (`0=Source .. N=Final, -1=Final`)."""
+        if not self._lib or not hasattr(self._lib, "vidclean_get_live_remaster_tap_frame_bgr"):
             return None
-        import cv2
         import numpy as np
 
         buf = np.empty((height, width, 3), dtype=np.uint8)
         pts = ctypes.c_double(0.0)
-        ok = int(self._lib.vidclean_get_live_remaster_frame_bgr(
+        ok = int(self._lib.vidclean_get_live_remaster_tap_frame_bgr(
+            ctypes.c_int(int(tap_idx)),
             buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
             ctypes.c_int(width),
             ctypes.c_int(height),
             ctypes.byref(pts),
         ))
-        if not ok:
+        return (buf, float(pts.value)) if ok else None
+
+    def get_live_remaster_tap_frame_jpeg(
+        self, tap_idx: int = -1, width: int = 960, height: int = 540, quality: int = 86
+    ) -> tuple[bytes, float] | None:
+        res = self.get_live_remaster_tap_frame_bgr(tap_idx, width=width, height=height)
+        if res is None:
             return None
+        import cv2
+        buf, pts = res
         enc_ok, enc = cv2.imencode(".jpg", buf, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
-        return (bytes(enc), float(pts.value)) if enc_ok else None
+        return (bytes(enc), pts) if enc_ok else None
+
+    def get_raw_eval_tap_frame_bgr(
+        self,
+        raw_session_id: int,
+        tap_idx: int,
+        frame_idx: int,
+        width: int = 960,
+        height: int = 540,
+    ) -> Any | None:
+        """Pull uncompressed frame from ANY pipeline tap (0=Source .. N=Final, -1=Final) in GPU VRAM!"""
+        if not self._lib or not hasattr(self._lib, "vidclean_eval_raw_get_tap_frame_bgr"):
+            return None
+        import numpy as np
+
+        buf = np.empty((height, width, 3), dtype=np.uint8)
+        ok = int(self._lib.vidclean_eval_raw_get_tap_frame_bgr(
+            ctypes.c_int64(int(raw_session_id)),
+            ctypes.c_int(int(tap_idx)),
+            ctypes.c_int(int(frame_idx)),
+            ctypes.c_int(int(width)),
+            ctypes.c_int(int(height)),
+            buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        ))
+        return buf if ok else None
 
     def release_all_live_master_streams(self, keep_group_ids: set[str] | None = None) -> int:
         """Release all live VRAM master stream handles not in `keep_group_ids`."""

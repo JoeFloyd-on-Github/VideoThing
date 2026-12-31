@@ -149,6 +149,15 @@ public:
 
     void reset_temporal();
 
+    // DirectShow-style SampleGrabber Tap hook: receives zero-copy GPU VRAM NV12 frame views
+    // at Tap 0 (Source) and after every plugin stage (Tap 1 .. Tap N) on CUDA stream 0.
+    void set_tap_callback(VcSampleGrabberFn cb, void* user_data) {
+        tap_cb_ = cb;
+        tap_user_data_ = user_data;
+    }
+    std::vector<std::string> tap_labels() const;
+    int num_taps() const { return static_cast<int>(active_steps_.size()) + 1; }
+
     // Process one NV12 frame through the entire plugin chain purely in GPU VRAM (no lookahead).
     bool process_nv12_vram(
         const uint8_t* src_y, int src_y_stride,
@@ -209,6 +218,8 @@ private:
     int max_lookahead_ = 0;
     std::string error_;
     std::vector<ActiveStep> active_steps_;
+    VcSampleGrabberFn tap_cb_ = nullptr;
+    void* tap_user_data_ = nullptr;
 
     // GPU VRAM scratch buffers: ping-pong for multi-plugin chains + arbitrary [-lookback .. +lookahead] VRAM window
     uint8_t* d_ping_y_ = nullptr;

@@ -515,8 +515,20 @@ def get_group(group_id: str) -> dict[str, Any]:
             g = db.load_full_group_state(group_id) or g
     g["live_telemetry"] = get_live_telemetry(group_id)
     v0_path = str(versions[0].get("path") or "") if versions else ""
-    g["source_available"] = _is_source_path_available(v0_path)
+    src_ok = _is_source_path_available(v0_path)
+    g["source_available"] = src_ok
     g["master_available"] = _is_master_available(group_id, g)
+    # Req #9: Non-blocking background VRAM pre-warm when user opens a recording so filmstrip,
+    # 60s audio waveform, and Test Bench clicks hit hot GPU VRAM in <50ms!
+    if src_ok and v0_path:
+        def _bg_prewarm(p: str) -> None:
+            try:
+                st = GpuVideoStore.instance()
+                if st.available:
+                    st.ingest_file(p)
+            except Exception:
+                pass
+        threading.Thread(target=_bg_prewarm, args=(v0_path,), daemon=True, name=f"prewarm-{group_id[:8]}").start()
     return g
 
 
@@ -1484,15 +1496,57 @@ def get_tapered_frame_strip(group_id: str, ts: float, mode: str = "full"):
     return {"center_ts": round(center_ts, 2), "frames": out_frames}
 
 
+@app.get("/api/groups/{group_id}/live-taps")
+def get_live_processing_taps(group_id: str) -> dict[str, Any]:
+    """List all available live pipeline taps (Tap 0: Source .. Tap N: Final) during GPU mastering (Req #16)."""
+    from vidclean_ai.diagnostic_taps import get_diagnostic_tap_registry
+    from vidclean_ai.gpu_store import GpuVideoStore
+
+    store = GpuVideoStore.instance()
+    live = store.get_live_remaster_taps() if store.available else {"valid": False, "pts_sec": 0.0, "taps": []}
+    return {
+        "group_id": group_id,
+        **live,
+        "diagnostic_taps": get_diagnostic_tap_registry().list_plugins(),
+    }
+
+
+@app.get("/api/groups/{group_id}/live-diagnostic/{diag_id}")
+def get_live_processing_diagnostic(
+    group_id: str,
+    diag_id: str,
+    tap_a: int = 0,
+    tap_b: int = -1,
+    gain: float = 6.0,
+    channel: str = "all",
+):
+    """Run ANY flexible Diagnostic Tap plugin on ANY (Tap A, Tap B) pair live during GPU mastering (Req #14, #16)."""
+    from vidclean_ai.diagnostic_taps import get_diagnostic_tap_registry
+    from vidclean_ai.gpu_store import GpuVideoStore
+
+    store = GpuVideoStore.instance()
+    if not store.available:
+        raise HTTPException(status_code=503, detail="GPU store unavailable")
+    fa = store.get_live_remaster_tap_frame_bgr(int(tap_a), width=960, height=540)
+    fb = store.get_live_remaster_tap_frame_bgr(int(tap_b), width=960, height=540)
+    if fa is None:
+        raise HTTPException(status_code=404, detail="Live tap frame not ready")
+    try:
+        jpg, _metrics = get_diagnostic_tap_registry().render_jpeg(
+            diag_id, fa[0], fb[0] if fb is not None else None, params={"gain": gain, "channel": channel}
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/groups/{group_id}/live-frame")
-def get_live_processing_frame(group_id: str, which: str = "processed"):
+def get_live_processing_frame(group_id: str, which: str = "processed", tap: int | None = None):
     """
     Return the live preview frame where the GPU is currently working:
-      - `which=processed` (default): returns the actual PROCESSED 960x540 GPU output
-        frame (post-deinterlace, post-color, post-BUG/banner-removal) directly from VRAM!
-      - `which=original`: returns the exact `proc_pts`-aligned original source frame so
-        the Mastering tab A/B split slider compares identical frames!
-      - During Stage 2 Commercial Scanning (no remaster active): returns the source frame.
+      - `tap=0..N` (or `-1` for Final): returns ANY exact pipeline stage from `LiveRemasterTapBank` (Req #16)!
+      - `which=processed` (default): returns Final tap (-1).
+      - `which=original`: returns Tap 0 (Source) at the EXACT same `proc_pts`!
     """
     g = db.load_full_group_state(group_id)
     if not g:
@@ -1511,12 +1565,10 @@ def get_live_processing_frame(group_id: str, which: str = "processed"):
     live_pts = pts
 
     if store.available and is_mastering:
-        live_proc = store.get_live_remaster_frame_jpeg(width=960, height=540, quality=86)
-        if live_proc is not None:
-            proc_jpg, proc_pts = live_proc
-            live_pts = proc_pts
-            if str(which).lower() != "original":
-                jpg = proc_jpg
+        want_tap = int(tap) if tap is not None else (0 if str(which).lower() == "original" else -1)
+        live_tap = store.get_live_remaster_tap_frame_jpeg(want_tap, width=960, height=540, quality=86)
+        if live_tap is not None:
+            jpg, live_pts = live_tap
 
     if not jpg and store.available:
         w_out = 960 if is_mastering else 480
@@ -2877,6 +2929,64 @@ def release_all_vram_endpoint() -> dict[str, Any]:
         **stats,
         "gpus": gpus,
     }
+
+
+@app.get("/api/diagnostics/taps")
+def list_diagnostic_tap_plugins() -> dict[str, Any]:
+    """List all flexible Diagnostic Tap plugins (heatmap, bad-edge comb, color occupancy scope, 8x8 block, seam)."""
+    from vidclean_ai.diagnostic_taps import get_diagnostic_tap_registry
+    plugs = get_diagnostic_tap_registry().list_plugins()
+    return {"count": len(plugs), "plugins": plugs}
+
+
+@app.get("/api/lab/eval-session/{session_id}/tap/{tap_idx}/{frame_idx}.jpg")
+def lab_get_eval_tap_frame(session_id: str, tap_idx: int, frame_idx: int, w: int = 1280):
+    """Serve an exact uncompressed frame from ANY pipeline tap (0=Source .. N=Final, -1=Final) in GPU VRAM (Req #13)."""
+    from vidclean_ai.testbench_miner import render_raw_eval_tap_jpeg
+
+    jpg = render_raw_eval_tap_jpeg(session_id, tap_idx, frame_idx, max_w=max(320, min(1920, int(w))))
+    if not jpg:
+        raise HTTPException(status_code=404, detail="Raw VRAM tap frame not found")
+    return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=300"})
+
+
+@app.get("/api/lab/eval-session/{session_id}/diagnostic/{diag_id}/{frame_idx}.jpg")
+def lab_get_eval_diagnostic_frame(
+    session_id: str,
+    diag_id: str,
+    frame_idx: int,
+    tap_a: int = 0,
+    tap_b: int = -1,
+    gain: float = 6.0,
+    channel: str = "all",
+    w: int = 1280,
+):
+    """Attach ANY Diagnostic Tap plugin to ANY (Tap A, Tap B) pair directly from GPU VRAM (<20ms, Req #14)."""
+    from vidclean_ai.testbench_miner import render_raw_eval_diagnostic_jpeg
+
+    try:
+        res = render_raw_eval_diagnostic_jpeg(
+            session_id,
+            diag_id,
+            frame_idx,
+            tap_a=tap_a,
+            tap_b=tap_b,
+            params={"gain": gain, "channel": channel},
+            max_w=max(320, min(1920, int(w))),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    if res is None:
+        raise HTTPException(status_code=404, detail="Raw VRAM diagnostic frame not found")
+    jpg, metrics = res
+    return Response(
+        content=jpg,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "public, max-age=60",
+            "X-VidClean-Metrics": json.dumps(metrics),
+        },
+    )
 
 
 @app.get("/api/lab/eval-session/{session_id}/frame/{which}/{frame_idx}.jpg")

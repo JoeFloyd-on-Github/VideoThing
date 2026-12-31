@@ -105,6 +105,9 @@ interface EvalResult {
   aligned_frame_offset?: number;
   video_urls?: { orig: string; proc: string; diff: string; edges?: string };
   stage_heatmaps?: StageHeatmap[];
+  taps?: Array<{ index: number; label: string }>;
+  tap_base_url?: string;
+  diagnostic_base_url?: string;
   mode: string;
   test_fps: number;
   elapsed_sec: number;
@@ -844,6 +847,9 @@ export default function App() {
                       alignedOffset={evalRes.aligned_frame_offset || 0}
                       videoUrls={evalRes.video_urls}
                       stageHeatmaps={evalRes.stage_heatmaps}
+                      taps={evalRes.taps}
+                      tapBaseUrl={evalRes.tap_base_url}
+                      diagnosticBaseUrl={evalRes.diagnostic_base_url}
                       colorTone={evalRes.color_tone}
                       perFrame={evalRes.per_frame}
                     />

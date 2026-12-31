@@ -458,6 +458,76 @@ def render_raw_eval_frame_jpeg(
     return bytes(enc) if ok else None
 
 
+def render_raw_eval_tap_jpeg(
+    session_id: str,
+    tap_idx: int,
+    frame_idx: int,
+    max_w: int = 1280,
+    quality: int = 86,
+) -> bytes | None:
+    """Serve an exact uncompressed frame from ANY pipeline tap (0=Source .. N=Final, -1=Final) in GPU VRAM (<10ms)."""
+    from .gpu_store import GpuVideoStore
+
+    meta = _RAW_VRAM_SESSIONS.get(session_id)
+    if not meta:
+        return None
+    raw_id = int(meta["raw_session_id"])
+    src_w = int(meta["width"])
+    src_h = int(meta["height"])
+    n_fr = int(meta["num_frames"])
+    if n_fr <= 0 or src_w <= 0 or src_h <= 0:
+        return None
+    idx = max(0, min(n_fr - 1, int(frame_idx)))
+    if max_w > 0 and src_w > max_w:
+        dst_w = max_w & ~1
+        dst_h = max(2, int(round(src_h * (dst_w / float(src_w))))) & ~1
+    else:
+        dst_w, dst_h = src_w, src_h
+    fr = GpuVideoStore.instance().get_raw_eval_tap_frame_bgr(raw_id, int(tap_idx), idx, dst_w, dst_h)
+    if fr is None:
+        return None
+    ok, enc = cv2.imencode(".jpg", fr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    return bytes(enc) if ok else None
+
+
+def render_raw_eval_diagnostic_jpeg(
+    session_id: str,
+    diag_id: str,
+    frame_idx: int,
+    tap_a: int = 0,
+    tap_b: int = -1,
+    params: dict[str, Any] | None = None,
+    max_w: int = 1280,
+    quality: int = 86,
+) -> tuple[bytes, dict[str, Any]] | None:
+    """Attach ANY flexible Diagnostic Tap plugin to ANY (Tap A, Tap B) pair directly from VRAM (<20ms)."""
+    from .diagnostic_taps import get_diagnostic_tap_registry
+    from .gpu_store import GpuVideoStore
+
+    meta = _RAW_VRAM_SESSIONS.get(session_id)
+    if not meta:
+        return None
+    raw_id = int(meta["raw_session_id"])
+    src_w = int(meta["width"])
+    src_h = int(meta["height"])
+    n_fr = int(meta["num_frames"])
+    if n_fr <= 0 or src_w <= 0 or src_h <= 0:
+        return None
+    idx = max(0, min(n_fr - 1, int(frame_idx)))
+    if max_w > 0 and src_w > max_w:
+        dst_w = max_w & ~1
+        dst_h = max(2, int(round(src_h * (dst_w / float(src_w))))) & ~1
+    else:
+        dst_w, dst_h = src_w, src_h
+
+    store = GpuVideoStore.instance()
+    fr_a = store.get_raw_eval_tap_frame_bgr(raw_id, int(tap_a), idx, dst_w, dst_h)
+    fr_b = store.get_raw_eval_tap_frame_bgr(raw_id, int(tap_b), idx, dst_w, dst_h) if tap_b is not None else None
+    if fr_a is None:
+        return None
+    return get_diagnostic_tap_registry().render_jpeg(diag_id, fr_a, fr_b, params=params, quality=quality)
+
+
 def get_eval_session_vram_handle(session_id: str, which: str) -> tuple[int, int] | None:
     if not re.fullmatch(r"(orig|proc)", which):
         return None
@@ -748,12 +818,14 @@ def evaluate_video_with_params(
         raise RuntimeError("Raw VRAM evaluation produced 0 frames")
 
     session_id = uuid.uuid4().hex[:16]
+    taps_list = raw_res.get("taps") or [{"index": 0, "label": "Tap 0: Source"}]
     register_raw_vram_session(session_id, {
         "raw_session_id": raw_session_id,
         "width": int(raw_res["width"]),
         "height": int(raw_res["height"]),
         "num_frames": n_frames,
         "fps": stored_fps,
+        "taps": taps_list,
     })
 
     # Compute exact lossless perceptual metrics on 24 evenly-spaced uncompressed VRAM frames (<0.8s, ZERO codec noise!)
@@ -865,6 +937,9 @@ def evaluate_video_with_params(
         "loop_fps": round(stored_fps, 3),
         "loop_frames": n_frames,
         "aligned_frame_offset": frame_offset,
+        "taps": taps_list,
+        "tap_base_url": f"/api/lab/eval-session/{session_id}/tap",
+        "diagnostic_base_url": f"/api/lab/eval-session/{session_id}/diagnostic",
         "frame_base_url": f"/api/lab/eval-session/{session_id}/frame",
         "video_urls": {
             "orig": f"/api/lab/eval-session/{session_id}/frame/orig",

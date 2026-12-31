@@ -719,10 +719,15 @@ export default function App() {
   const autoStreamedRef = useRef<Set<string>>(new Set());
   const remoteOutputDirHandlesRef = useRef<Map<string, any>>(new Map());
 
-  // Live stream preview tick & fullscreen live monitor
+  // Live stream preview tick & DirectShow-style multi-tap A/B + diagnostic monitor (Req #14, #16)
   const [liveTick, setLiveTick] = useState<number>(0);
-  const [masterPreviewMode, setMasterPreviewMode] = useState<'processed' | 'split' | 'original'>('processed');
+  const [masterPreviewMode, setMasterPreviewMode] = useState<'processed' | 'split' | 'original' | 'diagnostic'>('processed');
   const [masterSplitPct, setMasterSplitPct] = useState<number>(50);
+  const [masterTapA, setMasterTapA] = useState<number>(0);
+  const [masterTapB, setMasterTapB] = useState<number>(-1);
+  const [masterDiagId, setMasterDiagId] = useState<string>('diag_diff_heatmap');
+  const [liveTaps, setLiveTaps] = useState<Array<{ index: number; label: string }>>([]);
+  const [liveDiagPlugins, setLiveDiagPlugins] = useState<Array<{ id: string; display_name: string; requires_two_taps: boolean }>>([]);
   const [fullscreenLive, setFullscreenLive] = useState<boolean>(false);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
 
@@ -945,6 +950,27 @@ export default function App() {
       (['QUEUED', 'SCANNING', 'ANALYZING', 'ASSEMBLING', 'VERIFYING_SYNC', 'RESTORING'].includes(group.status) ||
         group.live_telemetry)
   );
+
+  // Discover live DirectShow-style VRAM pipeline taps while mastering is active (Req #14, #16)
+  useEffect(() => {
+    if (!isProcessing || !group?.group_id) return;
+    let active = true;
+    fetch(`/api/groups/${encodeURIComponent(group.group_id)}/live-taps`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!active || !d) return;
+        if (Array.isArray(d.taps) && d.taps.length > 0) {
+          setLiveTaps(d.taps);
+        }
+        if (Array.isArray(d.diagnostic_taps) && d.diagnostic_taps.length > 0) {
+          setLiveDiagPlugins(d.diagnostic_taps);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isProcessing, group?.group_id, liveTick]);
   const isScanning = Boolean(
     group &&
       (['QUEUED', 'SCANNING', 'ANALYZING'].includes(group.status) ||
@@ -2884,175 +2910,278 @@ export default function App() {
                       <span>{fmtTime(telem?.output_duration_sec ?? expectedRuntimeSec)}</span>
                     </div>
 
-                    {/* Preview Mode Switcher: Processed (Default) · A/B Split Slider · Original */}
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', maxWidth: 960, width: '100%', margin: '4px auto 0', gap: 10, flexWrap: 'wrap' }}>
-                      <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
-                        <span style={{ fontSize: 11.5, color: '#94a3b8' }}>Live Preview:</span>
-                        {(['processed', 'split', 'original'] as const).map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => setMasterPreviewMode(m)}
-                            className="btn"
-                            style={{
-                              fontSize: 11.5,
-                              padding: '3px 10px',
-                              background: masterPreviewMode === m ? 'rgba(56,189,248,0.22)' : 'rgba(15,23,42,0.65)',
-                              border: `1px solid ${masterPreviewMode === m ? '#38bdf8' : 'rgba(148,163,184,0.25)'}`,
-                              color: masterPreviewMode === m ? '#e0f2fe' : '#94a3b8',
-                            }}
-                          >
-                            {m === 'processed' ? 'Processed' : m === 'split' ? 'A/B Split' : 'Original'}
-                          </button>
-                        ))}
-                      </div>
-                      {masterPreviewMode === 'split' && (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: '#94a3b8' }}>
-                          <span>Orig</span>
-                          <input
-                            type="range"
-                            min={0}
-                            max={100}
-                            value={masterSplitPct}
-                            onChange={(e) => setMasterSplitPct(Number(e.target.value))}
-                            style={{ width: 160, accentColor: '#38bdf8', cursor: 'ew-resize' }}
-                          />
-                          <span style={{ color: '#34d399' }}>Proc ({masterSplitPct}%)</span>
-                        </div>
-                      )}
-                    </div>
+                    {/* DirectShow-Style Multi-Tap Live Preview Switcher: Processed · A/B Tap Split · Diagnostic · Original (Req #14, #16) */}
+                    {(() => {
+                      const effTapB = masterTapB < 0 ? (liveTaps.length > 0 ? liveTaps.length - 1 : -1) : masterTapB;
+                      const labelOfTap = (idx: number) => {
+                        const found = liveTaps.find((t) => t.index === idx);
+                        if (found) return `Tap ${found.index}: ${found.label}`;
+                        return idx === 0 ? 'Tap 0: Source' : 'Final Output';
+                      };
+                      const tapAUrl = `/api/groups/${group.group_id}/live-frame?tap=${masterTapA}&t=${liveTick}`;
+                      const tapBUrl = `/api/groups/${group.group_id}/live-frame?tap=${effTapB}&t=${liveTick}`;
+                      const diagUrl = `/api/groups/${group.group_id}/live-diagnostic/${encodeURIComponent(masterDiagId)}?tap_a=${masterTapA}&tap_b=${effTapB}&gain=6&t=${liveTick}`;
+                      return (
+                        <>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', maxWidth: 960, width: '100%', margin: '4px auto 0', gap: 10, flexWrap: 'wrap' }}>
+                            <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: 11.5, color: '#94a3b8' }}>Live Preview:</span>
+                              {(['processed', 'split', 'diagnostic', 'original'] as const).map((m) => (
+                                <button
+                                  key={m}
+                                  type="button"
+                                  onClick={() => setMasterPreviewMode(m)}
+                                  className="btn"
+                                  style={{
+                                    fontSize: 11.5,
+                                    padding: '3px 10px',
+                                    background: masterPreviewMode === m ? 'rgba(56,189,248,0.22)' : 'rgba(15,23,42,0.65)',
+                                    border: `1px solid ${masterPreviewMode === m ? '#38bdf8' : 'rgba(148,163,184,0.25)'}`,
+                                    color: masterPreviewMode === m ? '#e0f2fe' : '#94a3b8',
+                                  }}
+                                >
+                                  {m === 'processed' ? 'Tap View' : m === 'split' ? 'A/B Tap Split' : m === 'diagnostic' ? 'Diagnostic Tap' : 'Original'}
+                                </button>
+                              ))}
+                            </div>
 
-                    {/* Large Live GPU Stream Preview Window — Double-click for Fullscreen */}
-                    <div
-                      onDoubleClick={() => setFullscreenLive(true)}
-                      title="Double-click to view fullscreen (ESC or double-click to return)"
-                      style={{
-                        position: 'relative',
-                        width: '100%',
-                        maxWidth: 960,
-                        margin: '6px auto 0',
-                        aspectRatio: '16 / 9',
-                        borderRadius: 10,
-                        overflow: 'hidden',
-                        background: '#020617',
-                        border: '1.5px solid rgba(56,189,248,0.45)',
-                        cursor: masterPreviewMode === 'split' ? 'ew-resize' : 'zoom-in',
-                      }}
-                    >
-                      {masterPreviewMode === 'split' ? (
-                        <>
-                          <img
-                            src={`/api/groups/${group.group_id}/live-frame?which=processed&t=${liveTick}`}
-                            alt="Live Mastering Processed Output"
-                            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
-                          />
-                          <img
-                            src={`/api/groups/${group.group_id}/live-frame?which=original&t=${liveTick}`}
-                            alt="Live Mastering Original Source"
+                            {liveTaps.length > 1 && (masterPreviewMode === 'split' || masterPreviewMode === 'diagnostic' || masterPreviewMode === 'processed') && (
+                              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5, color: '#94a3b8' }}>
+                                {(masterPreviewMode === 'split' || masterPreviewMode === 'diagnostic') && (
+                                  <>
+                                    <span>Tap A:</span>
+                                    <select
+                                      value={masterTapA}
+                                      onChange={(e) => setMasterTapA(Number(e.target.value))}
+                                      style={{ background: '#0f172a', color: '#e2e8f0', border: '1px solid rgba(148,163,184,0.3)', borderRadius: 5, padding: '2px 6px', fontSize: 11 }}
+                                    >
+                                      {liveTaps.map((t) => (
+                                        <option key={t.index} value={t.index}>
+                                          Tap {t.index}: {t.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </>
+                                )}
+                                <span>{masterPreviewMode === 'processed' ? 'Inspect Tap:' : 'Tap B:'}</span>
+                                <select
+                                  value={effTapB}
+                                  onChange={(e) => setMasterTapB(Number(e.target.value))}
+                                  style={{ background: '#0f172a', color: '#34d399', border: '1px solid rgba(52,211,153,0.4)', borderRadius: 5, padding: '2px 6px', fontSize: 11 }}
+                                >
+                                  {liveTaps.map((t) => (
+                                    <option key={t.index} value={t.index}>
+                                      Tap {t.index}: {t.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+
+                            {masterPreviewMode === 'diagnostic' && (
+                              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: '#94a3b8' }}>
+                                <span>Diag:</span>
+                                <select
+                                  value={masterDiagId}
+                                  onChange={(e) => setMasterDiagId(e.target.value)}
+                                  style={{ background: '#0f172a', color: '#fbbf24', border: '1px solid rgba(251,191,36,0.45)', borderRadius: 5, padding: '2px 6px', fontSize: 11 }}
+                                >
+                                  {(liveDiagPlugins.length > 0
+                                    ? liveDiagPlugins
+                                    : [
+                                        { id: 'diag_diff_heatmap', display_name: '6x Difference Heatmap', requires_two_taps: true },
+                                        { id: 'diag_bad_edge_comb', display_name: 'Bad Edge & Interlace Comb', requires_two_taps: false },
+                                        { id: 'diag_color_occupancy', display_name: 'Color Space Occupancy', requires_two_taps: false },
+                                        { id: 'diag_block_grid', display_name: '8x8 MPEG Block Grid', requires_two_taps: false },
+                                        { id: 'diag_seam_artifact', display_name: 'Boundary Seam Analyzer', requires_two_taps: true },
+                                      ]
+                                  ).map((dp) => (
+                                    <option key={dp.id} value={dp.id}>
+                                      {dp.display_name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+
+                            {masterPreviewMode === 'split' && (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: '#94a3b8' }}>
+                                <span>A</span>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={100}
+                                  value={masterSplitPct}
+                                  onChange={(e) => setMasterSplitPct(Number(e.target.value))}
+                                  style={{ width: 140, accentColor: '#38bdf8', cursor: 'ew-resize' }}
+                                />
+                                <span style={{ color: '#34d399' }}>B ({masterSplitPct}%)</span>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Large Live GPU Stream Preview Window — Double-click for Fullscreen */}
+                          <div
+                            onDoubleClick={() => setFullscreenLive(true)}
+                            title="Double-click to view fullscreen (ESC or double-click to return)"
                             style={{
-                              position: 'absolute',
-                              inset: 0,
+                              position: 'relative',
                               width: '100%',
-                              height: '100%',
-                              objectFit: 'contain',
-                              display: 'block',
-                              clipPath: `inset(0 ${100 - masterSplitPct}% 0 0)`,
-                            }}
-                          />
-                          <div
-                            style={{
-                              position: 'absolute',
-                              top: 0,
-                              bottom: 0,
-                              left: `${masterSplitPct}%`,
-                              width: 2,
-                              background: '#38bdf8',
-                              boxShadow: '0 0 8px rgba(56,189,248,0.85)',
-                              pointerEvents: 'none',
-                            }}
-                          />
-                          <div
-                            className="mono"
-                            style={{
-                              position: 'absolute',
-                              top: 10,
-                              left: 12,
-                              fontSize: 11,
-                              padding: '3px 8px',
-                              borderRadius: 5,
-                              background: 'rgba(2, 6, 23, 0.82)',
-                              color: '#cbd5e1',
+                              maxWidth: 960,
+                              margin: '6px auto 0',
+                              aspectRatio: '16 / 9',
+                              borderRadius: 10,
+                              overflow: 'hidden',
+                              background: '#020617',
+                              border: '1.5px solid rgba(56,189,248,0.45)',
+                              cursor: masterPreviewMode === 'split' ? 'ew-resize' : 'zoom-in',
                             }}
                           >
-                            ORIGINAL | <span style={{ color: '#34d399' }}>PROCESSED</span>
+                            {masterPreviewMode === 'split' ? (
+                              <>
+                                <img
+                                  src={tapBUrl}
+                                  alt="Live Mastering Tap B"
+                                  style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
+                                />
+                                <img
+                                  src={tapAUrl}
+                                  alt="Live Mastering Tap A"
+                                  style={{
+                                    position: 'absolute',
+                                    inset: 0,
+                                    width: '100%',
+                                    height: '100%',
+                                    objectFit: 'contain',
+                                    display: 'block',
+                                    clipPath: `inset(0 ${100 - masterSplitPct}% 0 0)`,
+                                  }}
+                                />
+                                <div
+                                  style={{
+                                    position: 'absolute',
+                                    top: 0,
+                                    bottom: 0,
+                                    left: `${masterSplitPct}%`,
+                                    width: 2,
+                                    background: '#38bdf8',
+                                    boxShadow: '0 0 8px rgba(56,189,248,0.85)',
+                                    pointerEvents: 'none',
+                                  }}
+                                />
+                                <div
+                                  className="mono"
+                                  style={{
+                                    position: 'absolute',
+                                    top: 10,
+                                    left: 12,
+                                    fontSize: 11,
+                                    padding: '3px 8px',
+                                    borderRadius: 5,
+                                    background: 'rgba(2, 6, 23, 0.82)',
+                                    color: '#cbd5e1',
+                                  }}
+                                >
+                                  {labelOfTap(masterTapA)} | <span style={{ color: '#34d399' }}>{labelOfTap(effTapB)}</span>
+                                </div>
+                              </>
+                            ) : masterPreviewMode === 'diagnostic' ? (
+                              <>
+                                <img
+                                  src={diagUrl}
+                                  alt={`Live Mastering Diagnostic ${masterDiagId}`}
+                                  style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
+                                />
+                                <div
+                                  className="mono"
+                                  style={{
+                                    position: 'absolute',
+                                    top: 10,
+                                    left: 12,
+                                    fontSize: 11,
+                                    padding: '3px 8px',
+                                    borderRadius: 5,
+                                    background: 'rgba(2, 6, 23, 0.85)',
+                                    border: '1px solid rgba(251,191,36,0.5)',
+                                    color: '#fbbf24',
+                                  }}
+                                >
+                                  DIAGNOSTIC: {masterDiagId} ({labelOfTap(masterTapA)} vs {labelOfTap(effTapB)})
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <img
+                                  src={
+                                    masterPreviewMode === 'original'
+                                      ? `/api/groups/${group.group_id}/live-frame?which=original&t=${liveTick}`
+                                      : tapBUrl
+                                  }
+                                  alt={`Live Mastering ${masterPreviewMode} Preview`}
+                                  style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
+                                />
+                                <div
+                                  className="mono"
+                                  style={{
+                                    position: 'absolute',
+                                    top: 10,
+                                    left: 12,
+                                    fontSize: 11,
+                                    padding: '3px 8px',
+                                    borderRadius: 5,
+                                    background: 'rgba(2, 6, 23, 0.82)',
+                                    border: `1px solid ${masterPreviewMode === 'processed' ? 'rgba(52,211,153,0.5)' : 'rgba(148,163,184,0.4)'}`,
+                                    color: masterPreviewMode === 'processed' ? '#34d399' : '#cbd5e1',
+                                  }}
+                                >
+                                  {masterPreviewMode === 'processed' ? labelOfTap(effTapB) : 'ORIGINAL SOURCE (Tap 0)'}
+                                </div>
+                              </>
+                            )}
+                            <div
+                              className="mono"
+                              style={{
+                                position: 'absolute',
+                                top: 10,
+                                right: 12,
+                                fontSize: 11,
+                                padding: '4px 9px',
+                                borderRadius: 6,
+                                background: 'rgba(2, 6, 23, 0.82)',
+                                border: '1px solid rgba(56,189,248,0.4)',
+                                color: '#7dd3fc',
+                              }}
+                            >
+                              Double-click for Fullscreen
+                            </div>
+                            <div
+                              className="mono"
+                              style={{
+                                position: 'absolute',
+                                bottom: 10,
+                                left: 12,
+                                right: 12,
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                fontSize: 12,
+                                padding: '6px 10px',
+                                borderRadius: 6,
+                                background: 'rgba(2, 6, 23, 0.84)',
+                                color: '#e2e8f0',
+                              }}
+                            >
+                              <span>
+                                Output: <strong style={{ color: '#34d399' }}>{fmtTime(telem?.output_pts_sec ?? 0)}</strong> / {fmtTime(telem?.output_duration_sec ?? expectedRuntimeSec)}
+                              </span>
+                              <span style={{ color: '#38bdf8' }}>
+                                {telem?.fps ? `${telem.fps.toFixed(1)} fps` : 'GPU VRAM'}
+                                {telem?.eta_sec != null ? ` · ETA ${fmtTime(telem.eta_sec)}` : ''}
+                              </span>
+                            </div>
                           </div>
                         </>
-                      ) : (
-                        <>
-                          <img
-                            src={`/api/groups/${group.group_id}/live-frame?which=${masterPreviewMode}&t=${liveTick}`}
-                            alt={`Live Mastering ${masterPreviewMode} Preview`}
-                            style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
-                          />
-                          <div
-                            className="mono"
-                            style={{
-                              position: 'absolute',
-                              top: 10,
-                              left: 12,
-                              fontSize: 11,
-                              padding: '3px 8px',
-                              borderRadius: 5,
-                              background: 'rgba(2, 6, 23, 0.82)',
-                              border: `1px solid ${masterPreviewMode === 'processed' ? 'rgba(52,211,153,0.5)' : 'rgba(148,163,184,0.4)'}`,
-                              color: masterPreviewMode === 'processed' ? '#34d399' : '#cbd5e1',
-                            }}
-                          >
-                            {masterPreviewMode === 'processed' ? 'PROCESSED GPU OUTPUT' : 'ORIGINAL SOURCE'}
-                          </div>
-                        </>
-                      )}
-                      <div
-                        className="mono"
-                        style={{
-                          position: 'absolute',
-                          top: 10,
-                          right: 12,
-                          fontSize: 11,
-                          padding: '4px 9px',
-                          borderRadius: 6,
-                          background: 'rgba(2, 6, 23, 0.82)',
-                          border: '1px solid rgba(56,189,248,0.4)',
-                          color: '#7dd3fc',
-                        }}
-                      >
-                        Double-click for Fullscreen
-                      </div>
-                      <div
-                        className="mono"
-                        style={{
-                          position: 'absolute',
-                          bottom: 10,
-                          left: 12,
-                          right: 12,
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          fontSize: 12,
-                          padding: '6px 10px',
-                          borderRadius: 6,
-                          background: 'rgba(2, 6, 23, 0.84)',
-                          color: '#e2e8f0',
-                        }}
-                      >
-                        <span>
-                          Output: <strong style={{ color: '#34d399' }}>{fmtTime(telem?.output_pts_sec ?? 0)}</strong> / {fmtTime(telem?.output_duration_sec ?? expectedRuntimeSec)}
-                        </span>
-                        <span style={{ color: '#38bdf8' }}>
-                          {telem?.fps ? `${telem.fps.toFixed(1)} fps` : 'GPU VRAM'}
-                          {telem?.eta_sec != null ? ` · ETA ${fmtTime(telem.eta_sec)}` : ''}
-                        </span>
-                      </div>
-                    </div>
+                      );
+                    })()}
                   </div>
                 )}
 

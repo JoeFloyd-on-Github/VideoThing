@@ -783,12 +783,26 @@ bool PluginChainRunner::ensure_vram_buffers(int width, int height) {
     return true;
 }
 
+std::vector<std::string> PluginChainRunner::tap_labels() const {
+    std::vector<std::string> labels;
+    labels.reserve(active_steps_.size() + 1);
+    labels.push_back("Tap 0: Source");
+    for (size_t i = 0; i < active_steps_.size(); ++i) {
+        const auto& info = active_steps_[i].plugin->info;
+        labels.push_back("Tap " + std::to_string(i + 1) + ": " + info.id + "@" + info.version);
+    }
+    return labels;
+}
+
 bool PluginChainRunner::run_window_vram(
     const VcGpuFrameView* window, int window_len, int center_idx,
     uint8_t* dst_y, int dst_y_stride,
     uint8_t* dst_uv, int dst_uv_stride
 ) {
     const VcGpuFrameView& center = window[center_idx];
+    if (tap_cb_) {
+        tap_cb_(tap_user_data_, 0, "Tap 0: Source", &center, nullptr);
+    }
     VcGpuFrameView ping_view{};
     ping_view.d_y = d_ping_y_;
     ping_view.y_stride = buf_w_;
@@ -868,6 +882,11 @@ bool PluginChainRunner::run_window_vram(
         st.frames_processed += 1;
         st.metric_sum += static_cast<double>(tel.primary_metric);
         if (tel.notes[0] != '\0') st.last_notes = tel.notes;
+
+        if (tap_cb_) {
+            std::string lbl = "Tap " + std::to_string(i + 1) + ": " + st.plugin->info.id + "@" + st.plugin->info.version;
+            tap_cb_(tap_user_data_, static_cast<int>(i + 1), lbl.c_str(), &stage_out, nullptr);
+        }
 
         stage_in = stage_out;
     }
@@ -1082,6 +1101,9 @@ bool PluginChainRunner::process_nv12_vram(
     final_out.frame_index = frame_index;
 
     // Execute plugin chain purely in GPU VRAM using ping-pong buffers
+    if (tap_cb_) {
+        tap_cb_(tap_user_data_, 0, "Tap 0: Source", &cur_in, nullptr);
+    }
     const size_t n = active_steps_.size();
     VcGpuFrameView stage_in = cur_in;
     for (size_t i = 0; i < n; ++i) {
@@ -1143,6 +1165,11 @@ bool PluginChainRunner::process_nv12_vram(
         st.frames_processed += 1;
         st.metric_sum += static_cast<double>(tel.primary_metric);
         if (tel.notes[0] != '\0') st.last_notes = tel.notes;
+
+        if (tap_cb_) {
+            std::string lbl = "Tap " + std::to_string(i + 1) + ": " + st.plugin->info.id + "@" + st.plugin->info.version;
+            tap_cb_(tap_user_data_, static_cast<int>(i + 1), lbl.c_str(), &stage_out, nullptr);
+        }
 
         stage_in = stage_out;
     }

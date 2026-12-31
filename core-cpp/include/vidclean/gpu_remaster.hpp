@@ -112,6 +112,16 @@ bool get_live_remaster_frame_bgr(
     double* out_pts_sec = nullptr
 );
 
+// DirectShow-style Multi-Tap Live Mastering Bank: inspect available taps & fetch ANY tap (0=Source .. N=Final, -1=Final).
+std::string get_live_remaster_taps_json();
+bool get_live_remaster_tap_frame_bgr(
+    int tap_idx,
+    uint8_t* h_bgr_dst,
+    int dst_w,
+    int dst_h,
+    double* out_pts_sec = nullptr
+);
+
 // Extract mono float32 audio directly from a VRAM-resident TieredMemoryBuffer (zero ffmpeg subprocesses!)
 int64_t extract_audio_f32_tiered(
     const TieredMemoryBuffer& buf,
@@ -150,6 +160,7 @@ struct RawEvalResult {
     double fps = 0.0;
     uint64_t total_pixels_modified = 0;
     std::string plugin_telemetry_json = "[]";
+    std::string taps_json = "[]";
 };
 
 RawEvalResult eval_raw_vram_clip(
@@ -166,6 +177,16 @@ bool eval_raw_vram_get_frame_bgr(
     int64_t raw_session_id,
     int frame_idx,
     bool is_proc,
+    int dst_w,
+    int dst_h,
+    uint8_t* h_bgr_dst
+);
+
+// Pull a single uncompressed frame from ANY pipeline tap (0=Source, 1..N=After Plugin K, -1=Final) in GPU VRAM!
+bool eval_raw_vram_get_tap_frame_bgr(
+    int64_t raw_session_id,
+    int tap_idx,
+    int frame_idx,
     int dst_w,
     int dst_h,
     uint8_t* h_bgr_dst

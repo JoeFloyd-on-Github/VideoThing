@@ -524,6 +524,8 @@ char* vidclean_eval_raw_vram(
         );
         json p_tel = json::array();
         try { p_tel = json::parse(r.plugin_telemetry_json); } catch (...) {}
+        json taps_arr = json::array();
+        try { taps_arr = json::parse(r.taps_json); } catch (...) {}
         json j = {
             {"raw_session_id", r.raw_session_id},
             {"width", r.width},
@@ -537,6 +539,7 @@ char* vidclean_eval_raw_vram(
             {"fps", r.fps},
             {"total_pixels_modified", r.total_pixels_modified},
             {"plugin_telemetry", p_tel},
+            {"taps", taps_arr},
         };
         return dup_cstr(j.dump());
     } catch (const std::exception& e) {
@@ -554,6 +557,19 @@ int vidclean_eval_raw_get_frame_bgr(
 ) {
     return vidclean::eval_raw_vram_get_frame_bgr(
         raw_session_id, frame_idx, is_proc != 0, dst_w, dst_h, h_bgr_dst
+    ) ? 1 : 0;
+}
+
+int vidclean_eval_raw_get_tap_frame_bgr(
+    int64_t raw_session_id,
+    int tap_idx,
+    int frame_idx,
+    int dst_w,
+    int dst_h,
+    uint8_t* h_bgr_dst
+) {
+    return vidclean::eval_raw_vram_get_tap_frame_bgr(
+        raw_session_id, tap_idx, frame_idx, dst_w, dst_h, h_bgr_dst
     ) ? 1 : 0;
 }
 
@@ -582,6 +598,20 @@ int vidclean_get_live_remaster_frame_bgr(
     double* out_pts_sec
 ) {
     return vidclean::get_live_remaster_frame_bgr(h_bgr_dst, dst_w, dst_h, out_pts_sec) ? 1 : 0;
+}
+
+char* vidclean_get_live_remaster_taps_json(void) {
+    return dup_cstr(vidclean::get_live_remaster_taps_json());
+}
+
+int vidclean_get_live_remaster_tap_frame_bgr(
+    int tap_idx,
+    uint8_t* h_bgr_dst,
+    int dst_w,
+    int dst_h,
+    double* out_pts_sec
+) {
+    return vidclean::get_live_remaster_tap_frame_bgr(tap_idx, h_bgr_dst, dst_w, dst_h, out_pts_sec) ? 1 : 0;
 }
 
 void vidclean_free_string(char* ptr) {

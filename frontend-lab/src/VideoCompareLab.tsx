@@ -46,6 +46,9 @@ interface Props {
   alignedOffset: number;
   videoUrls: { orig: string; proc: string; diff: string; edges?: string };
   stageHeatmaps?: StageHeatmap[];
+  taps?: Array<{ index: number; label: string }>;
+  tapBaseUrl?: string;
+  diagnosticBaseUrl?: string;
   colorTone?: ColorToneStats;
   perFrame?: PerFramePoint[];
 }
@@ -103,6 +106,9 @@ export default function VideoCompareLab({
   alignedOffset,
   videoUrls,
   stageHeatmaps,
+  taps,
+  tapBaseUrl,
+  diagnosticBaseUrl,
   colorTone,
   perFrame,
 }: Props) {
@@ -113,8 +119,23 @@ export default function VideoCompareLab({
   const [rawFrameIdx, setRawFrameIdx] = useState<number>(0);
   const [histChannel, setHistChannel] = useState<'luma' | 'rgb'>('luma');
   const [heatmapStageId, setHeatmapStageId] = useState<string>('final');
+  const [tapA, setTapA] = useState<number>(0);
+  const [tapB, setTapB] = useState<number>(-1);
+  const [diagId, setDiagId] = useState<string>('diag_diff_heatmap');
+  const [diagGain, setDiagGain] = useState<number>(6);
 
   const isRawFrameMode = Boolean(videoUrls?.orig && videoUrls.orig.includes('/frame/'));
+  const hasTapBus = Boolean(isRawFrameMode && tapBaseUrl && diagnosticBaseUrl && taps && taps.length > 0);
+  const effectiveTapB = tapB < 0 && taps && taps.length > 0 ? taps[taps.length - 1].index : tapB;
+  const tapALabel = (taps || []).find((t) => t.index === tapA)?.label || `Tap ${tapA}`;
+  const tapBLabel = (taps || []).find((t) => t.index === effectiveTapB)?.label || mode;
+
+  const urlForTap = (idx: number, fIdx: number, w = 1280) =>
+    hasTapBus ? `${tapBaseUrl}/${idx}/${fIdx}.jpg?w=${w}` : `${idx === 0 ? videoUrls.orig : videoUrls.proc}/${fIdx}.jpg?w=${w}`;
+  const urlForDiag = (fIdx: number, w = 960) =>
+    hasTapBus
+      ? `${diagnosticBaseUrl}/${encodeURIComponent(diagId)}/${fIdx}.jpg?tap_a=${tapA}&tap_b=${effectiveTapB}&gain=${diagGain}&w=${w}`
+      : `${activeHeatmap.url}/${fIdx}.jpg?w=${w}`;
 
   const activeHeatmap =
     stageHeatmaps && stageHeatmaps.length > 0
@@ -129,6 +150,8 @@ export default function VideoCompareLab({
   // Reset on new session
   useEffect(() => {
     setHeatmapStageId('final');
+    setTapA(0);
+    setTapB(-1);
     setPlaying(true);
     setCurTime(0);
     setRawFrameIdx(0);
@@ -157,10 +180,10 @@ export default function VideoCompareLab({
       // Preload visible frames in parallel before advancing so UI never flickers or piles up requests
       const urls: string[] = [];
       if (viewMode === 'side_by_side' || viewMode === 'slider') {
-        urls.push(`${videoUrls.orig}/${nextIdx}.jpg?w=1280`, `${videoUrls.proc}/${nextIdx}.jpg?w=1280`);
+        urls.push(urlForTap(tapA, nextIdx, 1280), urlForTap(effectiveTapB, nextIdx, 1280));
       }
       if (viewMode === 'side_by_side' || viewMode === 'diff') {
-        urls.push(`${activeHeatmap.url}/${nextIdx}.jpg?w=960`);
+        urls.push(urlForDiag(nextIdx, 960));
       }
       if (viewMode === 'edges' && videoUrls.edges) {
         urls.push(`${videoUrls.edges}/${nextIdx}.jpg?w=1280`);
@@ -190,7 +213,7 @@ export default function VideoCompareLab({
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [isRawFrameMode, playing, loopFrames, loopFps, viewMode, sessionId, activeHeatmap.url]);
+  }, [isRawFrameMode, playing, loopFrames, loopFps, viewMode, sessionId, activeHeatmap.url, tapA, effectiveTapB, diagId, diagGain]);
 
   // Re-sync diffRef immediately when switching heatmap phase (MP4 mode only)
   useEffect(() => {
@@ -348,11 +371,70 @@ export default function VideoCompareLab({
           </div>
         )}
 
+        {/* Arbitrary Pipeline Tap Selector (Tap A, Tap B) & Flexible Diagnostic Tap (Req #13, #14) */}
+        {hasTapBus && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 8, padding: '6px 10px', borderRadius: 8, background: 'rgba(15,23,42,0.72)', border: '1px solid rgba(56,189,248,0.25)' }}>
+            <span className="mono" style={{ fontSize: 11, color: '#38bdf8', fontWeight: 700 }}>VRAM TAP BUS:</span>
+            <label className="mono" style={{ fontSize: 11, color: '#cbd5e1', display: 'flex', alignItems: 'center', gap: 4 }}>
+              Tap A:
+              <select
+                value={tapA}
+                onChange={(e) => setTapA(Number(e.target.value))}
+                style={{ fontSize: 11, padding: '3px 6px', borderRadius: 5, background: '#020617', color: '#f8fafc', border: '1px solid #334155' }}
+              >
+                {(taps || []).map((t) => (
+                  <option key={`ta_${t.index}`} value={t.index}>{t.label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="mono" style={{ fontSize: 11, color: '#34d399', display: 'flex', alignItems: 'center', gap: 4 }}>
+              Tap B:
+              <select
+                value={effectiveTapB}
+                onChange={(e) => setTapB(Number(e.target.value))}
+                style={{ fontSize: 11, padding: '3px 6px', borderRadius: 5, background: '#020617', color: '#34d399', border: '1px solid #334155' }}
+              >
+                {(taps || []).map((t) => (
+                  <option key={`tb_${t.index}`} value={t.index}>{t.label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="mono" style={{ fontSize: 11, color: '#fbbf24', display: 'flex', alignItems: 'center', gap: 4 }}>
+              Diagnostic:
+              <select
+                value={diagId}
+                onChange={(e) => setDiagId(e.target.value)}
+                style={{ fontSize: 11, padding: '3px 6px', borderRadius: 5, background: '#020617', color: '#fbbf24', border: '1px solid #334155' }}
+              >
+                <option value="diag_diff_heatmap">Amplified Diff Heatmap</option>
+                <option value="diag_bad_edge_comb">Bad-Edge Interlace Comb</option>
+                <option value="diag_color_occupancy">Color Occupancy (Parade + Vectorscope)</option>
+                <option value="diag_block_grid">8×8 Macroblock Grid</option>
+                <option value="diag_seam_artifact">Boundary Seam &amp; Halo Map</option>
+              </select>
+            </label>
+            {diagId === 'diag_diff_heatmap' && (
+              <label className="mono" style={{ fontSize: 11, color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 4 }}>
+                Gain:
+                <select
+                  value={diagGain}
+                  onChange={(e) => setDiagGain(Number(e.target.value))}
+                  style={{ fontSize: 11, padding: '3px 6px', borderRadius: 5, background: '#020617', color: '#e2e8f0', border: '1px solid #334155' }}
+                >
+                  {[2, 4, 6, 10, 16].map((g) => (
+                    <option key={g} value={g}>{g}×</option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+        )}
+
         {/* Slider control */}
         {(viewMode === 'side_by_side' || viewMode === 'slider') && (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, gap: 12 }}>
             <span className="mono" style={{ fontSize: 11.5, color: '#94a3b8' }}>
-              Left: <strong style={{ color: '#e2e8f0' }}>Original</strong> · Right: <strong style={{ color: '#38bdf8' }}>{mode}</strong> ({sliderPct}%)
+              Left: <strong style={{ color: '#e2e8f0' }}>{tapALabel}</strong> · Right: <strong style={{ color: '#38bdf8' }}>{tapBLabel}</strong> ({sliderPct}%)
             </span>
             <input
               type="range"
@@ -390,14 +472,14 @@ export default function VideoCompareLab({
             {isRawFrameMode ? (
               <>
                 <img
-                  src={`${videoUrls.proc}/${curFrameIdx}.jpg?w=1280`}
-                  alt="Processed"
+                  src={urlForTap(effectiveTapB, curFrameIdx, 1280)}
+                  alt={tapBLabel}
                   style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
                 />
                 <div style={{ position: 'absolute', inset: 0, clipPath: `inset(0 ${100 - sliderPct}% 0 0)` }}>
                   <img
-                    src={`${videoUrls.orig}/${curFrameIdx}.jpg?w=1280`}
-                    alt="Original"
+                    src={urlForTap(tapA, curFrameIdx, 1280)}
+                    alt={tapALabel}
                     style={{ width: '100%', height: '100%', objectFit: 'contain' }}
                   />
                 </div>
@@ -490,8 +572,8 @@ export default function VideoCompareLab({
             >
               {isRawFrameMode ? (
                 <img
-                  src={`${activeHeatmap.url}/${curFrameIdx}.jpg?w=960`}
-                  alt="Live 6x Heatmap"
+                  src={urlForDiag(curFrameIdx, 960)}
+                  alt="Flexible Diagnostic Tap"
                   style={{ width: '100%', height: '100%', objectFit: 'contain' }}
                 />
               ) : (

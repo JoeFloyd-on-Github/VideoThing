@@ -29,17 +29,64 @@ namespace vidclean {
 
 namespace {
 
-// Thread-safe latest PROCESSED GPU output frame (960x540 BGR24) for the Mastering tab live preview
+// Thread-safe Multi-Tap Live Mastering Preview Bank (960x540 BGR24 per tap: Tap 0=Source .. Tap N=Final)
 static constexpr int kLivePrevW = 960;
 static constexpr int kLivePrevH = 540;
+struct LiveRemasterTapSlot {
+    std::string label;
+    std::vector<uint8_t> bgr;
+};
 struct LiveRemasterPreview {
     std::mutex mu;
-    std::vector<uint8_t> bgr;
+    std::vector<LiveRemasterTapSlot> taps;
     double pts_sec = 0.0;
     std::chrono::steady_clock::time_point updated_at{};
     bool valid = false;
 };
 static LiveRemasterPreview g_live_preview;
+
+struct LiveTapCaptureCtx {
+    bool active = false;
+    int compute_gpu = 0;
+    std::vector<LiveRemasterTapSlot> staging;
+};
+
+static void live_remaster_tap_grabber(
+    void* user_data,
+    int tap_index,
+    const char* tap_label,
+    const VcGpuFrameView* video_sample,
+    const VcGpuAudioView* /*audio_sample*/
+) {
+    auto* ctx = static_cast<LiveTapCaptureCtx*>(user_data);
+    if (!ctx || !ctx->active || !video_sample || !video_sample->d_y || tap_index < 0) return;
+    if ((int)ctx->staging.size() <= tap_index) {
+        ctx->staging.resize((size_t)tap_index + 1);
+    }
+    auto& slot = ctx->staging[(size_t)tap_index];
+    slot.label = tap_label ? std::string(tap_label) : ("Tap " + std::to_string(tap_index));
+    slot.bgr.resize((size_t)kLivePrevW * kLivePrevH * 3);
+    if (!nv12_vram_to_bgr24_resize(
+            video_sample->d_y, video_sample->y_stride,
+            video_sample->d_uv, video_sample->uv_stride,
+            video_sample->width, video_sample->height,
+            slot.bgr.data(), kLivePrevW, kLivePrevH,
+            ctx->compute_gpu)) {
+        slot.bgr.clear();
+    }
+}
+
+static void publish_live_remaster_taps(
+    std::vector<LiveRemasterTapSlot>& staged,
+    double pts_sec
+) {
+    if (staged.empty()) return;
+    std::lock_guard<std::mutex> lk(g_live_preview.mu);
+    g_live_preview.taps.swap(staged);
+    g_live_preview.pts_sec = pts_sec;
+    g_live_preview.updated_at = std::chrono::steady_clock::now();
+    g_live_preview.valid = true;
+}
 
 static void publish_live_remaster_preview(
     const uint8_t* d_y, int y_stride,
@@ -52,11 +99,10 @@ static void publish_live_remaster_preview(
     if (!nv12_vram_to_bgr24_resize(d_y, y_stride, d_uv, uv_stride, src_w, src_h, tmp.data(), kLivePrevW, kLivePrevH, compute_gpu)) {
         return;
     }
-    std::lock_guard<std::mutex> lk(g_live_preview.mu);
-    g_live_preview.bgr.swap(tmp);
-    g_live_preview.pts_sec = pts_sec;
-    g_live_preview.updated_at = std::chrono::steady_clock::now();
-    g_live_preview.valid = true;
+    std::vector<LiveRemasterTapSlot> one(1);
+    one[0].label = "Tap 0: Final";
+    one[0].bgr.swap(tmp);
+    publish_live_remaster_taps(one, pts_sec);
 }
 
 enum AVPixelFormat pick_cuda_fmt(AVCodecContext* /*ctx*/, const enum AVPixelFormat* pix_fmts) {
@@ -416,6 +462,19 @@ RemasterResult remaster_tiered_segments(
                         av_frame_unref(out_fr);
                         if (av_hwframe_get_buffer(enc_frames_ref, out_fr, 0) < 0) continue;
 
+                        // Enable DirectShow SampleGrabber tap capture ONLY on periodic live preview ticks (~2.5 Hz)
+                        LiveTapCaptureCtx live_tap_ctx;
+                        live_tap_ctx.compute_gpu = opts.compute_gpu;
+                        auto now_tick = std::chrono::steady_clock::now();
+                        bool want_preview_tick = (frames_encoded == 0) ||
+                            ((frames_encoded % 15 == 0) && std::chrono::duration<double>(now_tick - last_cb_t).count() >= 0.4);
+                        if (want_preview_tick) {
+                            live_tap_ctx.active = true;
+                            plugin_runner.set_tap_callback(&live_remaster_tap_grabber, &live_tap_ctx);
+                        } else {
+                            plugin_runner.set_tap_callback(nullptr, nullptr);
+                        }
+
                         // Pure GPU VRAM -> VRAM versioned processor plugin chain (with lookback + lookahead!)
                         double proc_pts = t;
                         int produced = plugin_runner.push_and_process_nv12_vram(
@@ -428,6 +487,7 @@ RemasterResult remaster_tiered_segments(
                             frames_encoded,
                             &proc_pts
                         );
+                        plugin_runner.set_tap_callback(nullptr, nullptr);
                         if (produced <= 0) continue;
 
                         double out_t = timeline_offset + (proc_pts - seg_s);
@@ -439,28 +499,29 @@ RemasterResult remaster_tiered_segments(
                         if (avcodec_send_frame(venc, out_fr) == 0) {
                             drain_encoder(venc, ofmt, out_vst, enc_pkt);
                             frames_encoded++;
-                            if (frames_encoded == 1 || (frames_encoded % 15 == 0)) {
+                            if (want_preview_tick) {
                                 auto now = std::chrono::steady_clock::now();
-                                if (frames_encoded == 1 || std::chrono::duration<double>(now - last_cb_t).count() >= 0.4) {
-                                    // Snapshot live PROCESSED GPU output frame at exact source `proc_pts`!
+                                if (!live_tap_ctx.staging.empty()) {
+                                    publish_live_remaster_taps(live_tap_ctx.staging, proc_pts);
+                                } else {
                                     publish_live_remaster_preview(
                                         out_fr->data[0], out_fr->linesize[0],
                                         out_fr->data[1], out_fr->linesize[1],
                                         width, height, proc_pts, opts.compute_gpu
                                     );
-                                    if (opts.progress_cb) {
-                                        double el = std::max(0.05, std::chrono::duration<double>(now - t0).count());
-                                        opts.progress_cb(
-                                            frames_encoded,
-                                            std::max(frames_encoded, est_total_frames),
-                                            (double)frames_encoded / el,
-                                            proc_pts,
-                                            total_keep_dur,
-                                            "GPU Remaster (NVDEC -> CUDA Repair -> NVENC)"
-                                        );
-                                    }
-                                    last_cb_t = now;
                                 }
+                                if (opts.progress_cb) {
+                                    double el = std::max(0.05, std::chrono::duration<double>(now - t0).count());
+                                    opts.progress_cb(
+                                        frames_encoded,
+                                        std::max(frames_encoded, est_total_frames),
+                                        (double)frames_encoded / el,
+                                        proc_pts,
+                                        total_keep_dur,
+                                        "GPU Remaster (NVDEC -> CUDA Repair -> NVENC)"
+                                    );
+                                }
+                                last_cb_t = now;
                             }
                         }
                     }
@@ -913,8 +974,8 @@ struct RawEvalSession {
     int height = 0;
     int num_frames = 0;
     size_t frame_bytes = 0;
-    uint8_t* d_orig_nv12 = nullptr; // contiguous num_frames * (W * H * 3 / 2) in GPU VRAM
-    uint8_t* d_proc_nv12 = nullptr; // contiguous num_frames * (W * H * 3 / 2) in GPU VRAM
+    std::vector<uint8_t*> d_taps_nv12;     // Tap 0 (Source) .. Tap N (Final) in GPU VRAM!
+    std::vector<std::string> tap_labels;
 };
 
 std::mutex g_raw_eval_mu;
@@ -923,13 +984,44 @@ std::deque<int64_t> g_raw_eval_order;
 std::atomic<int64_t> g_raw_eval_next_id{1};
 
 void free_raw_eval_session(RawEvalSession& s) {
-    if (s.d_orig_nv12 || s.d_proc_nv12) {
+    if (!s.d_taps_nv12.empty()) {
         int prev_dev = 0;
         cudaGetDevice(&prev_dev);
         cudaSetDevice(s.device_id);
-        if (s.d_orig_nv12) { cudaFree(s.d_orig_nv12); s.d_orig_nv12 = nullptr; }
-        if (s.d_proc_nv12) { cudaFree(s.d_proc_nv12); s.d_proc_nv12 = nullptr; }
+        for (auto*& ptr : s.d_taps_nv12) {
+            if (ptr) { cudaFree(ptr); ptr = nullptr; }
+        }
+        s.d_taps_nv12.clear();
         if (prev_dev != s.device_id) cudaSetDevice(prev_dev);
+    }
+}
+
+struct RawTapGrabCtx {
+    RawEvalSession* sess = nullptr;
+    int store_stride = 1;
+    int alloc_frames = 0;
+    int frames_processed = 0;
+    int frames_stored = 0;
+    size_t y_bytes = 0;
+};
+
+static void raw_eval_tap_grabber(
+    void* user_data,
+    int tap_index,
+    const char* /*tap_label*/,
+    const VcGpuFrameView* video_sample,
+    const VcGpuAudioView* /*audio_sample*/
+) {
+    auto* ctx = static_cast<RawTapGrabCtx*>(user_data);
+    if (!ctx || !ctx->sess || !video_sample || !video_sample->d_y) return;
+    if ((ctx->frames_processed % ctx->store_stride) != 0 || ctx->frames_stored >= ctx->alloc_frames) return;
+    if (tap_index < 0 || tap_index >= (int)ctx->sess->d_taps_nv12.size()) return;
+    uint8_t* dst = ctx->sess->d_taps_nv12[(size_t)tap_index] + (size_t)ctx->frames_stored * ctx->sess->frame_bytes;
+    int w = ctx->sess->width;
+    int h = ctx->sess->height;
+    cudaMemcpy2DAsync(dst, w, video_sample->d_y, video_sample->y_stride, w, h, cudaMemcpyDeviceToDevice, 0);
+    if (video_sample->d_uv) {
+        cudaMemcpy2DAsync(dst + ctx->y_bytes, w, video_sample->d_uv, video_sample->uv_stride, w, h / 2, cudaMemcpyDeviceToDevice, 0);
     }
 }
 
@@ -1041,42 +1133,49 @@ RawEvalResult eval_raw_vram_clip(
     sess.width = width;
     sess.height = height;
     sess.frame_bytes = frame_bytes;
+    sess.tap_labels = plugin_runner ? plugin_runner->tap_labels() : std::vector<std::string>{"Tap 0: Source"};
+    int num_taps = std::max(1, (int)sess.tap_labels.size());
+    sess.d_taps_nv12.assign((size_t)num_taps, nullptr);
 
-    bool alloc_ok = (cudaMalloc(&sess.d_orig_nv12, (size_t)alloc_frames * frame_bytes) == cudaSuccess) &&
-                    (cudaMalloc(&sess.d_proc_nv12, (size_t)alloc_frames * frame_bytes) == cudaSuccess);
+    // Cap per-session VRAM footprint cleanly so even a 6-plugin chain never OOMs (keep <= ~4 GiB total)
+    size_t max_sess_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    size_t per_frame_all_taps = (size_t)num_taps * frame_bytes;
+    if (per_frame_all_taps > 0 && (size_t)alloc_frames * per_frame_all_taps > max_sess_bytes) {
+        alloc_frames = std::max(16, (int)(max_sess_bytes / per_frame_all_taps));
+        store_stride = std::max(store_stride, (est_frames + alloc_frames - 1) / alloc_frames);
+    }
 
-    // Scratch output frame + tiny FIFO for exact 0-frame alignment of `orig` alongside lookahead `proc`
+    bool alloc_ok = true;
+    for (int ti = 0; ti < num_taps && alloc_ok; ++ti) {
+        alloc_ok &= (cudaMalloc(&sess.d_taps_nv12[(size_t)ti], (size_t)alloc_frames * frame_bytes) == cudaSuccess);
+    }
+
     uint8_t* d_tmp_nv12 = nullptr;
-    int fifo_cap = (plugin_runner ? (plugin_runner->max_lookahead() + 4) : 2);
-    std::vector<uint8_t*> orig_fifo_pool(fifo_cap, nullptr);
     if (alloc_ok) {
         alloc_ok &= (cudaMalloc(&d_tmp_nv12, frame_bytes) == cudaSuccess);
-        for (int i = 0; i < fifo_cap && alloc_ok; ++i) {
-            alloc_ok &= (cudaMalloc(&orig_fifo_pool[i], frame_bytes) == cudaSuccess);
-        }
     }
     if (!alloc_ok) {
         free_raw_eval_session(sess);
         if (d_tmp_nv12) cudaFree(d_tmp_nv12);
-        for (auto* p : orig_fifo_pool) if (p) cudaFree(p);
         avcodec_free_context(&vdec);
         av_buffer_unref(&hw_dev_ctx);
         throw std::runtime_error("eval_raw_vram_clip: CUDA VRAM allocation failed");
     }
 
-    std::deque<int> orig_fifo_q;
-    int fifo_next = 0;
-    int frames_processed = 0;
-    int frames_stored = 0;
+    RawTapGrabCtx tap_ctx;
+    tap_ctx.sess = &sess;
+    tap_ctx.store_stride = store_stride;
+    tap_ctx.alloc_frames = alloc_frames;
+    tap_ctx.y_bytes = y_bytes;
+    if (plugin_runner) {
+        plugin_runner->set_tap_callback(&raw_eval_tap_grabber, &tap_ctx);
+    }
 
-    auto commit_pair = [&](int orig_slot, const uint8_t* proc_nv12) {
-        if ((frames_processed % store_stride) == 0 && frames_stored < alloc_frames) {
-            size_t off = (size_t)frames_stored * frame_bytes;
-            cudaMemcpyAsync(sess.d_orig_nv12 + off, orig_fifo_pool[orig_slot], frame_bytes, cudaMemcpyDeviceToDevice, 0);
-            cudaMemcpyAsync(sess.d_proc_nv12 + off, proc_nv12, frame_bytes, cudaMemcpyDeviceToDevice, 0);
-            frames_stored++;
+    auto advance_counters = [&]() {
+        if ((tap_ctx.frames_processed % store_stride) == 0 && tap_ctx.frames_stored < alloc_frames) {
+            tap_ctx.frames_stored++;
         }
-        frames_processed++;
+        tap_ctx.frames_processed++;
     };
 
     double seg_s = std::max(0.0, start_sec);
@@ -1099,18 +1198,13 @@ RawEvalResult eval_raw_vram_clip(
                     if (t > seg_e) { v_done = true; break; }
                     if (dec_fr->format != AV_PIX_FMT_CUDA) continue;
 
-                    // Copy original NV12 frame into FIFO slot (exact 0-frame alignment with plugin lookahead!)
-                    int slot = fifo_next % fifo_cap;
-                    fifo_next++;
-                    uint8_t* dst_o = orig_fifo_pool[slot];
-                    cudaMemcpy2DAsync(dst_o, width, dec_fr->data[0], dec_fr->linesize[0], width, height, cudaMemcpyDeviceToDevice, 0);
-                    cudaMemcpy2DAsync(dst_o + y_bytes, width, dec_fr->data[1], dec_fr->linesize[1], width, height / 2, cudaMemcpyDeviceToDevice, 0);
-                    orig_fifo_q.push_back(slot);
-
                     if (passthrough) {
-                        int pop_slot = orig_fifo_q.front();
-                        orig_fifo_q.pop_front();
-                        commit_pair(pop_slot, orig_fifo_pool[pop_slot]);
+                        if ((tap_ctx.frames_processed % store_stride) == 0 && tap_ctx.frames_stored < alloc_frames) {
+                            uint8_t* dst = sess.d_taps_nv12[0] + (size_t)tap_ctx.frames_stored * frame_bytes;
+                            cudaMemcpy2DAsync(dst, width, dec_fr->data[0], dec_fr->linesize[0], width, height, cudaMemcpyDeviceToDevice, 0);
+                            cudaMemcpy2DAsync(dst + y_bytes, width, dec_fr->data[1], dec_fr->linesize[1], width, height / 2, cudaMemcpyDeviceToDevice, 0);
+                        }
+                        advance_counters();
                     } else {
                         double proc_pts = t;
                         int produced = plugin_runner->push_and_process_nv12_vram(
@@ -1120,13 +1214,11 @@ RawEvalResult eval_raw_vram_clip(
                             d_tmp_nv12 + y_bytes, width,
                             width, height,
                             t,
-                            frames_processed,
+                            tap_ctx.frames_processed,
                             &proc_pts
                         );
-                        if (produced > 0 && !orig_fifo_q.empty()) {
-                            int pop_slot = orig_fifo_q.front();
-                            orig_fifo_q.pop_front();
-                            commit_pair(pop_slot, d_tmp_nv12);
+                        if (produced > 0) {
+                            advance_counters();
                         }
                     }
                 }
@@ -1135,9 +1227,9 @@ RawEvalResult eval_raw_vram_clip(
         av_packet_unref(pkt);
     }
 
-    // Flush lookahead frames so every decoded frame has its exact matching processed frame!
+    // Flush lookahead frames so EVERY decoded frame has exact 0-frame-aligned taps [Tap 0 .. Tap N]!
     if (plugin_runner && plugin_runner->needs_lookahead()) {
-        while (!orig_fifo_q.empty()) {
+        while (true) {
             double flush_pts = seg_e;
             if (plugin_runner->flush_one_nv12_vram(
                     d_tmp_nv12, width,
@@ -1145,20 +1237,22 @@ RawEvalResult eval_raw_vram_clip(
                     &flush_pts) <= 0) {
                 break;
             }
-            int pop_slot = orig_fifo_q.front();
-            orig_fifo_q.pop_front();
-            commit_pair(pop_slot, d_tmp_nv12);
+            advance_counters();
         }
+    }
+    if (plugin_runner) {
+        plugin_runner->set_tap_callback(nullptr, nullptr);
     }
 
     cudaStreamSynchronize(0);
     cudaFree(d_tmp_nv12);
-    for (auto* p : orig_fifo_pool) if (p) cudaFree(p);
     av_frame_free(&dec_fr);
     av_packet_free(&pkt);
     avcodec_free_context(&vdec);
     if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
 
+    int frames_processed = tap_ctx.frames_processed;
+    int frames_stored = tap_ctx.frames_stored;
     sess.num_frames = frames_stored;
     double elapsed = std::max(0.001, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 
@@ -1172,6 +1266,13 @@ RawEvalResult eval_raw_vram_clip(
     res.stored_fps = src_fps / (double)store_stride;
     res.elapsed_sec = elapsed;
     res.fps = (double)frames_processed / elapsed;
+    {
+        nlohmann::json taps_j = nlohmann::json::array();
+        for (int ti = 0; ti < (int)sess.tap_labels.size(); ++ti) {
+            taps_j.push_back({{"index", ti}, {"label", sess.tap_labels[(size_t)ti]}});
+        }
+        res.taps_json = taps_j.dump();
+    }
     if (plugin_runner) {
         res.total_pixels_modified = plugin_runner->total_pixels_modified();
         nlohmann::json tarr = nlohmann::json::array();
@@ -1190,10 +1291,51 @@ RawEvalResult eval_raw_vram_clip(
 
     {
         std::lock_guard<std::mutex> lk(g_raw_eval_mu);
-        g_raw_eval_sessions[sess.id] = sess;
-        g_raw_eval_order.push_back(sess.id);
+        g_raw_eval_sessions[sess.id] = std::move(sess);
+        g_raw_eval_order.push_back(res.raw_session_id);
     }
     return res;
+}
+
+bool eval_raw_vram_get_tap_frame_bgr(
+    int64_t raw_session_id,
+    int tap_idx,
+    int frame_idx,
+    int dst_w,
+    int dst_h,
+    uint8_t* h_bgr_dst
+) {
+    if (!h_bgr_dst || dst_w <= 0 || dst_h <= 0) return false;
+    int device_id = 0, width = 0, height = 0, num_frames = 0;
+    size_t frame_bytes = 0;
+    const uint8_t* tap_ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_raw_eval_mu);
+        auto it = g_raw_eval_sessions.find(raw_session_id);
+        if (it == g_raw_eval_sessions.end() || it->second.num_frames <= 0 || it->second.d_taps_nv12.empty()) {
+            return false;
+        }
+        const auto& s = it->second;
+        int nt = (int)s.d_taps_nv12.size();
+        int ti = (tap_idx < 0) ? (nt - 1) : std::max(0, std::min(nt - 1, tap_idx));
+        tap_ptr = s.d_taps_nv12[(size_t)ti];
+        device_id = s.device_id;
+        width = s.width;
+        height = s.height;
+        num_frames = s.num_frames;
+        frame_bytes = s.frame_bytes;
+    }
+    if (!tap_ptr) return false;
+    int idx = std::max(0, std::min(num_frames - 1, frame_idx));
+    const uint8_t* base = tap_ptr + (size_t)idx * frame_bytes;
+    size_t y_bytes = (size_t)width * (size_t)height;
+    return nv12_vram_to_bgr24_resize(
+        base, width,
+        base + y_bytes, width,
+        width, height,
+        h_bgr_dst, dst_w, dst_h,
+        device_id
+    );
 }
 
 bool eval_raw_vram_get_frame_bgr(
@@ -1204,24 +1346,7 @@ bool eval_raw_vram_get_frame_bgr(
     int dst_h,
     uint8_t* h_bgr_dst
 ) {
-    if (!h_bgr_dst || dst_w <= 0 || dst_h <= 0) return false;
-    RawEvalSession copy{};
-    {
-        std::lock_guard<std::mutex> lk(g_raw_eval_mu);
-        auto it = g_raw_eval_sessions.find(raw_session_id);
-        if (it == g_raw_eval_sessions.end() || it->second.num_frames <= 0) return false;
-        copy = it->second;
-    }
-    int idx = std::max(0, std::min(copy.num_frames - 1, frame_idx));
-    const uint8_t* base = (is_proc ? copy.d_proc_nv12 : copy.d_orig_nv12) + (size_t)idx * copy.frame_bytes;
-    size_t y_bytes = (size_t)copy.width * (size_t)copy.height;
-    return nv12_vram_to_bgr24_resize(
-        base, copy.width,
-        base + y_bytes, copy.width,
-        copy.width, copy.height,
-        h_bgr_dst, dst_w, dst_h,
-        copy.device_id
-    );
+    return eval_raw_vram_get_tap_frame_bgr(raw_session_id, is_proc ? -1 : 0, frame_idx, dst_w, dst_h, h_bgr_dst);
 }
 
 void eval_raw_vram_release(int64_t raw_session_id) {
@@ -1242,17 +1367,40 @@ void eval_raw_vram_release_all() {
     g_raw_eval_order.clear();
 }
 
-bool get_live_remaster_frame_bgr(uint8_t* h_bgr_dst, int dst_w, int dst_h, double* out_pts_sec) {
+std::string get_live_remaster_taps_json() {
+    std::lock_guard<std::mutex> lk(g_live_preview.mu);
+    nlohmann::json arr = nlohmann::json::array();
+    bool fresh = g_live_preview.valid &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - g_live_preview.updated_at).count() <= 15.0;
+    if (fresh) {
+        for (size_t i = 0; i < g_live_preview.taps.size(); ++i) {
+            arr.push_back({{"index", (int)i}, {"label", g_live_preview.taps[i].label}});
+        }
+    }
+    return nlohmann::json({
+        {"valid", fresh && !arr.empty()},
+        {"pts_sec", fresh ? g_live_preview.pts_sec : 0.0},
+        {"taps", arr},
+    }).dump();
+}
+
+bool get_live_remaster_tap_frame_bgr(int tap_idx, uint8_t* h_bgr_dst, int dst_w, int dst_h, double* out_pts_sec) {
     if (!h_bgr_dst || dst_w != kLivePrevW || dst_h != kLivePrevH) return false;
     std::lock_guard<std::mutex> lk(g_live_preview.mu);
-    if (!g_live_preview.valid || g_live_preview.bgr.size() != (size_t)kLivePrevW * kLivePrevH * 3) {
-        return false;
-    }
+    if (!g_live_preview.valid || g_live_preview.taps.empty()) return false;
     auto age = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_live_preview.updated_at).count();
     if (age > 15.0) return false;
-    std::memcpy(h_bgr_dst, g_live_preview.bgr.data(), g_live_preview.bgr.size());
+    int nt = (int)g_live_preview.taps.size();
+    int ti = (tap_idx < 0) ? (nt - 1) : std::max(0, std::min(nt - 1, tap_idx));
+    const auto& bgr = g_live_preview.taps[(size_t)ti].bgr;
+    if (bgr.size() != (size_t)kLivePrevW * kLivePrevH * 3) return false;
+    std::memcpy(h_bgr_dst, bgr.data(), bgr.size());
     if (out_pts_sec) *out_pts_sec = g_live_preview.pts_sec;
     return true;
+}
+
+bool get_live_remaster_frame_bgr(uint8_t* h_bgr_dst, int dst_w, int dst_h, double* out_pts_sec) {
+    return get_live_remaster_tap_frame_bgr(-1, h_bgr_dst, dst_w, dst_h, out_pts_sec);
 }
 
 } // namespace vidclean

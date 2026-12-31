@@ -194,6 +194,13 @@ def audit_all_installed_plugins(db: Any = None) -> dict[str, Any]:
         entry.setdefault("abi_version", 2)
         all_descs.append(entry)
 
+    try:
+        from .diagnostic_taps import get_diagnostic_tap_registry
+        for d in get_diagnostic_tap_registry().list_plugins():
+            all_descs.append(dict(d))
+    except Exception:
+        pass
+
     if db is not None and hasattr(db, "upsert_plugin_catalog"):
         try:
             db.upsert_plugin_catalog(all_descs)
