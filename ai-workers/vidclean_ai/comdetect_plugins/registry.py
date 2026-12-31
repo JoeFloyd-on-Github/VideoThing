@@ -149,13 +149,17 @@ class ComdetectPluginRegistry:
         """
         t0 = time.perf_counter()
         if detector_specs is None:
-            # Default ordered plugin chain: optional shared BUG scanner -> GPU scan -> logo -> fade/audio -> fingerprint
+            # Default V2 modular ComSkip + Fingerprint-First plugin chain (Req #6, #7, #8).
+            # Legacy `ad_gpu_scan@1.0.0` & `ad_resolver@1.0.0` remain installed & selectable for diff-runs!
             detector_specs = [
                 {"id": "bug_scanner", "version": "latest"},
-                {"id": "ad_gpu_scan", "version": "latest"},
-                {"id": "ad_logo", "version": "latest"},
-                {"id": "ad_fade_audio", "version": "latest"},
-                {"id": "ad_fingerprint", "version": "latest"},
+                {"id": "ad_black_fade", "version": "2.0.0"},
+                {"id": "ad_audio_silence_ch", "version": "2.0.0"},
+                {"id": "ad_logo", "version": "2.0.0"},
+                {"id": "ad_aspect_cc", "version": "1.0.0"},
+                {"id": "ad_scene_cadence", "version": "1.0.0"},
+                {"id": "ad_fingerprint", "version": "2.0.0"},
+                {"id": "comskip_blocks", "version": "1.0.0"},
             ]
 
         all_reports: list[DetectorReport] = []

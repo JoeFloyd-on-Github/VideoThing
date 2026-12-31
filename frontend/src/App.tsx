@@ -23,6 +23,7 @@ import {
   Zap,
 } from 'lucide-react';
 import AddGroupModal from './AddGroupModal';
+import AudioWaveformStrip from './AudioWaveformStrip';
 import CommercialArchivePanel from './CommercialArchivePanel';
 import DbInspectorPanel from './DbInspectorPanel';
 import PluginChainBuilder, {
@@ -520,6 +521,17 @@ function CutFilmstripRow({
               );
             })}
           </div>
+
+          {/* Row 3: Synchronized 60s GPU-VRAM Audio Waveform (-30s .. +30s) */}
+          {sourceAvailable && (
+            <AudioWaveformStrip
+              groupId={groupId}
+              ts={ts}
+              accentColor={accentColor}
+              windowSec={60}
+              onSeek={(nextTs) => onChangeTs(Math.max(0, Math.min(durationSec, nextTs)))}
+            />
+          )}
         </>
       )}
     </div>
