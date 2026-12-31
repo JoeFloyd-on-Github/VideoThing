@@ -51,6 +51,82 @@ char* vidclean_get_buffer_info(int64_t handle) {
     return dup_cstr(j.dump());
 }
 
+char* vidclean_list_buffers_json(void) {
+    auto items = vidclean::TieredVideoStore::instance().snapshot_all();
+    json arr = json::array();
+    int64_t total_vram = 0;
+    int64_t total_ram = 0;
+    for (const auto& kv : items) {
+        const auto& buf = kv.second;
+        if (!buf) continue;
+        if (buf->tier() == vidclean::MemoryTier::GPU_VRAM) total_vram += buf->size_bytes();
+        else if (buf->tier() == vidclean::MemoryTier::HOST_RAM) total_ram += buf->size_bytes();
+        arr.push_back({
+            {"handle", kv.first},
+            {"tier", vidclean::memory_tier_name(buf->tier())},
+            {"gpu_device", buf->gpu_device()},
+            {"size_bytes", buf->size_bytes()},
+            {"path", buf->source_path()},
+            {"ingest_elapsed_sec", buf->ingest_elapsed_sec()},
+        });
+    }
+    return dup_cstr(json({
+        {"count", arr.size()},
+        {"total_vram_bytes", total_vram},
+        {"total_ram_bytes", total_ram},
+        {"buffers", arr},
+    }).dump());
+}
+
+char* vidclean_audit_plugin_semver(void) {
+    try {
+        auto& mgr = vidclean::PluginManager::instance();
+        mgr.discover_plugins();
+        return dup_cstr(mgr.audit_semver_compatibility_json());
+    } catch (const std::exception& e) {
+        return dup_cstr(json({{"ok", false}, {"error", e.what()}}).dump());
+    }
+}
+
+int vidclean_vram_blob_put(
+    const char* key,
+    const uint8_t* data,
+    size_t byte_size,
+    int width,
+    int height,
+    int stride,
+    int dtype,
+    int device_id
+) {
+    if (!key || !data || byte_size == 0) return 0;
+    return vidclean::PluginManager::instance().vram_blob_put(
+        std::string(key), data, byte_size, width, height, stride, dtype, device_id
+    ) ? 1 : 0;
+}
+
+int vidclean_vram_blob_has(const char* key, int device_id) {
+    if (!key) return 0;
+    return vidclean::PluginManager::instance().vram_blob_has(std::string(key), device_id) ? 1 : 0;
+}
+
+int vidclean_vram_blob_delete(const char* key) {
+    if (!key) return 0;
+    return vidclean::PluginManager::instance().vram_blob_delete(std::string(key)) ? 1 : 0;
+}
+
+int vidclean_vram_blob_clear_prefix(const char* prefix) {
+    if (!prefix) return 0;
+    return vidclean::PluginManager::instance().vram_blob_clear_prefix(std::string(prefix));
+}
+
+char* vidclean_vram_blob_list_json(void) {
+    try {
+        return dup_cstr(vidclean::PluginManager::instance().vram_blob_list_json());
+    } catch (const std::exception& e) {
+        return dup_cstr(json({{"count", 0}, {"error", e.what()}}).dump());
+    }
+}
+
 int vidclean_release_buffer(int64_t handle) {
     return vidclean::TieredVideoStore::instance().release(handle) ? 1 : 0;
 }
@@ -491,6 +567,7 @@ void vidclean_eval_raw_release_all(void) {
 
 void vidclean_release_all_vram(void) {
     vidclean::eval_raw_vram_release_all();
+    vidclean::PluginManager::instance().vram_blob_clear_all();
     vidclean::TieredVideoStore::instance().release_all();
 }
 

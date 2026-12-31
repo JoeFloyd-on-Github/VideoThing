@@ -2924,6 +2924,92 @@ def re_resolve_group_commercials(group_id: str, body: dict[str, Any] | None = No
     return {"group_id": group_id, **resolved}
 
 
+# ============================================================================
+# VidClean V2 Comprehensive Database & Runtime Inspection API (Req #12)
+# ============================================================================
+@app.get("/api/inspect/summary")
+def inspect_db_summary() -> dict[str, Any]:
+    from vidclean_ai.db_inspector import VidCleanInspector
+    return VidCleanInspector(db.db_path).get_summary()
+
+
+@app.get("/api/inspect/runs")
+def inspect_pipeline_runs(
+    group_id: str | None = None,
+    run_kind: str | None = None,
+    limit: int = 30,
+) -> dict[str, Any]:
+    from vidclean_ai.db_inspector import VidCleanInspector
+    runs = VidCleanInspector(db.db_path).list_runs(group_id=group_id, run_kind=run_kind, limit=limit)
+    return {"count": len(runs), "runs": runs}
+
+
+@app.get("/api/inspect/runs/diff")
+def inspect_diff_runs(a: str, b: str) -> dict[str, Any]:
+    from vidclean_ai.db_inspector import VidCleanInspector
+    return VidCleanInspector(db.db_path).diff_runs(a, b)
+
+
+@app.get("/api/inspect/runs/{run_uid}")
+def inspect_pipeline_run_detail(run_uid: str) -> dict[str, Any]:
+    from vidclean_ai.db_inspector import VidCleanInspector
+    det = VidCleanInspector(db.db_path).get_run_detail(run_uid)
+    if not det:
+        raise HTTPException(status_code=404, detail=f"Pipeline run not found: {run_uid}")
+    return det
+
+
+@app.get("/api/inspect/groups/{group_id}/explain")
+def inspect_explain_timestamp(
+    group_id: str,
+    at_sec: float,
+    window_sec: float = 30.0,
+    run_uid: str | None = None,
+) -> dict[str, Any]:
+    from vidclean_ai.db_inspector import VidCleanInspector
+    return VidCleanInspector(db.db_path).explain_timestamp(
+        group_id, at_sec=at_sec, window_sec=window_sec, run_uid=run_uid
+    )
+
+
+@app.get("/api/inspect/templates")
+def inspect_stream_templates(stream_key: str | None = None, limit: int = 100) -> dict[str, Any]:
+    from vidclean_ai.db_inspector import VidCleanInspector
+    return VidCleanInspector(db.db_path).inspect_templates(stream_key=stream_key, limit=limit)
+
+
+@app.post("/api/inspect/templates/{stream_key}/{template_index}/approval")
+def set_template_approval(stream_key: str, template_index: int, body: dict[str, Any]) -> dict[str, Any]:
+    approved = bool((body or {}).get("approved", True))
+    ok = db.set_stream_template_approval(stream_key, template_index, approved)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Template not found")
+    return {"ok": True, "stream_key": stream_key, "template_index": template_index, "approved": approved}
+
+
+@app.get("/api/inspect/vram")
+def inspect_vram_state() -> dict[str, Any]:
+    from vidclean_ai.db_inspector import VidCleanInspector
+    return VidCleanInspector(db.db_path).inspect_vram()
+
+
+@app.get("/api/inspect/semver-audit")
+def inspect_semver_audit() -> dict[str, Any]:
+    from vidclean_ai.semver_contract import audit_all_installed_plugins
+    return audit_all_installed_plugins(db=db)
+
+
+@app.post("/api/inspect/sql")
+def inspect_readonly_sql(body: dict[str, Any]) -> dict[str, Any]:
+    from vidclean_ai.db_inspector import VidCleanInspector
+    sql = str((body or {}).get("sql") or "")
+    limit = int((body or {}).get("limit") or 200)
+    res = VidCleanInspector(db.db_path).execute_readonly_sql(sql, limit=limit)
+    if "error" in res:
+        raise HTTPException(status_code=400, detail=res["error"])
+    return res
+
+
 FRONTEND_LAB_DIST = ROOT_DIR / "frontend-lab" / "dist"
 if FRONTEND_LAB_DIST.exists():
     @app.get("/lab")

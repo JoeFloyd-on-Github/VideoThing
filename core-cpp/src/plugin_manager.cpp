@@ -50,9 +50,25 @@ json safe_parse_json(const std::string& s, const json& fallback) {
 
 } // namespace
 
+PluginManager::PluginManager() {
+    host_services_v2_.struct_size = sizeof(VcHostServicesV2);
+    host_services_v2_.get_vram_blob = &PluginManager::host_get_blob_trampoline;
+    host_services_v2_.blob_ctx = this;
+}
+
+PluginManager::~PluginManager() {
+    vram_blob_clear_all();
+}
+
 PluginManager& PluginManager::instance() {
     static PluginManager mgr;
     return mgr;
+}
+
+int PluginManager::host_get_blob_trampoline(void* user_data, const char* key, int device_id, VcGpuBlobView* out_blob) {
+    if (!user_data || !key || !out_blob) return 0;
+    auto* mgr = static_cast<const PluginManager*>(user_data);
+    return mgr->vram_blob_get(std::string(key), device_id, out_blob) ? 1 : 0;
 }
 
 void PluginManager::set_ai_inpaint_callback(VcHostAiInpaintFn cb, void* user_data) {
@@ -60,10 +76,163 @@ void PluginManager::set_ai_inpaint_callback(VcHostAiInpaintFn cb, void* user_dat
     host_services_.struct_size = sizeof(VcHostServices);
     host_services_.ai_inpaint = cb;
     host_services_.user_data = user_data;
+    host_services_v2_.struct_size = sizeof(VcHostServicesV2);
+    host_services_v2_.ai_inpaint = cb;
+    host_services_v2_.user_data = user_data;
+    host_services_v2_.get_vram_blob = &PluginManager::host_get_blob_trampoline;
+    host_services_v2_.blob_ctx = this;
 }
 
 const VcHostServices* PluginManager::host_services() const {
     return host_services_.ai_inpaint ? &host_services_ : nullptr;
+}
+
+const VcHostServicesV2* PluginManager::host_services_v2() const {
+    return &host_services_v2_;
+}
+
+bool PluginManager::vram_blob_put(
+    const std::string& key,
+    const void* host_data,
+    size_t byte_size,
+    int width,
+    int height,
+    int stride,
+    int dtype,
+    int device_id
+) {
+    if (key.empty() || !host_data || byte_size == 0) return false;
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    if (cudaSetDevice(device_id) != cudaSuccess) return false;
+
+    void* d_ptr = nullptr;
+    if (cudaMalloc(&d_ptr, byte_size) != cudaSuccess) {
+        if (prev_dev != device_id) cudaSetDevice(prev_dev);
+        return false;
+    }
+    if (cudaMemcpy(d_ptr, host_data, byte_size, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(d_ptr);
+        if (prev_dev != device_id) cudaSetDevice(prev_dev);
+        return false;
+    }
+    if (prev_dev != device_id) cudaSetDevice(prev_dev);
+
+    std::lock_guard<std::mutex> lk(blob_mu_);
+    auto it = vram_blobs_.find(key);
+    if (it != vram_blobs_.end() && it->second.d_ptr) {
+        int cur_dev = 0;
+        cudaGetDevice(&cur_dev);
+        cudaSetDevice(it->second.device_id);
+        cudaFree(it->second.d_ptr);
+        if (cur_dev != it->second.device_id) cudaSetDevice(cur_dev);
+    }
+    VramBlobRecord rec;
+    rec.key = key;
+    rec.d_ptr = d_ptr;
+    rec.byte_size = byte_size;
+    rec.width = width;
+    rec.height = height;
+    rec.stride = stride;
+    rec.dtype = dtype;
+    rec.device_id = device_id;
+    vram_blobs_[key] = std::move(rec);
+    return true;
+}
+
+bool PluginManager::vram_blob_get(const std::string& key, int device_id, VcGpuBlobView* out_blob) const {
+    if (!out_blob || key.empty()) return false;
+    std::lock_guard<std::mutex> lk(blob_mu_);
+    auto it = vram_blobs_.find(key);
+    if (it == vram_blobs_.end() || !it->second.d_ptr) return false;
+    if (device_id >= 0 && it->second.device_id != device_id) return false;
+    out_blob->name = it->second.key.c_str();
+    out_blob->d_ptr = it->second.d_ptr;
+    out_blob->byte_size = it->second.byte_size;
+    out_blob->width = it->second.width;
+    out_blob->height = it->second.height;
+    out_blob->stride = it->second.stride;
+    out_blob->dtype = it->second.dtype;
+    out_blob->device_id = it->second.device_id;
+    return true;
+}
+
+bool PluginManager::vram_blob_has(const std::string& key, int device_id) const {
+    std::lock_guard<std::mutex> lk(blob_mu_);
+    auto it = vram_blobs_.find(key);
+    if (it == vram_blobs_.end() || !it->second.d_ptr) return false;
+    if (device_id >= 0 && it->second.device_id != device_id) return false;
+    return true;
+}
+
+bool PluginManager::vram_blob_delete(const std::string& key) {
+    std::lock_guard<std::mutex> lk(blob_mu_);
+    auto it = vram_blobs_.find(key);
+    if (it == vram_blobs_.end()) return false;
+    if (it->second.d_ptr) {
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(it->second.device_id);
+        cudaFree(it->second.d_ptr);
+        if (prev_dev != it->second.device_id) cudaSetDevice(prev_dev);
+    }
+    vram_blobs_.erase(it);
+    return true;
+}
+
+int PluginManager::vram_blob_clear_prefix(const std::string& prefix) {
+    std::lock_guard<std::mutex> lk(blob_mu_);
+    int removed = 0;
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    for (auto it = vram_blobs_.begin(); it != vram_blobs_.end(); ) {
+        if (it->first.rfind(prefix, 0) == 0) {
+            if (it->second.d_ptr) {
+                cudaSetDevice(it->second.device_id);
+                cudaFree(it->second.d_ptr);
+            }
+            it = vram_blobs_.erase(it);
+            ++removed;
+        } else {
+            ++it;
+        }
+    }
+    cudaSetDevice(prev_dev);
+    return removed;
+}
+
+void PluginManager::vram_blob_clear_all() {
+    std::lock_guard<std::mutex> lk(blob_mu_);
+    if (vram_blobs_.empty()) return;
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    for (auto& kv : vram_blobs_) {
+        if (kv.second.d_ptr) {
+            cudaSetDevice(kv.second.device_id);
+            cudaFree(kv.second.d_ptr);
+        }
+    }
+    vram_blobs_.clear();
+    cudaSetDevice(prev_dev);
+}
+
+std::string PluginManager::vram_blob_list_json() const {
+    std::lock_guard<std::mutex> lk(blob_mu_);
+    json arr = json::array();
+    size_t total_bytes = 0;
+    for (const auto& kv : vram_blobs_) {
+        total_bytes += kv.second.byte_size;
+        arr.push_back({
+            {"key", kv.second.key},
+            {"byte_size", kv.second.byte_size},
+            {"width", kv.second.width},
+            {"height", kv.second.height},
+            {"stride", kv.second.stride},
+            {"dtype", kv.second.dtype},
+            {"device_id", kv.second.device_id},
+        });
+    }
+    return json({{"count", arr.size()}, {"total_bytes", total_bytes}, {"blobs", arr}}).dump();
 }
 
 std::string PluginManager::default_plugin_dir() {
@@ -112,26 +281,37 @@ int PluginManager::discover_plugins(const std::string& dir) {
             continue;
         }
 
-        auto describe_fn = reinterpret_cast<VcPluginDescribeFn>(dlsym(handle, "vidclean_plugin_describe"));
-        auto create_fn   = reinterpret_cast<VcPluginCreateFn>(dlsym(handle, "vidclean_plugin_create"));
-        auto reset_fn    = reinterpret_cast<VcPluginResetFn>(dlsym(handle, "vidclean_plugin_reset"));
-        auto process_fn  = reinterpret_cast<VcPluginProcessFn>(dlsym(handle, "vidclean_plugin_process"));
-        auto destroy_fn  = reinterpret_cast<VcPluginDestroyFn>(dlsym(handle, "vidclean_plugin_destroy"));
+        auto describe_fn   = reinterpret_cast<VcPluginDescribeFn>(dlsym(handle, "vidclean_plugin_describe"));
+        auto create_fn     = reinterpret_cast<VcPluginCreateFn>(dlsym(handle, "vidclean_plugin_create"));
+        auto reset_fn      = reinterpret_cast<VcPluginResetFn>(dlsym(handle, "vidclean_plugin_reset"));
+        auto process_fn    = reinterpret_cast<VcPluginProcessFn>(dlsym(handle, "vidclean_plugin_process"));
+        auto process_v2_fn = reinterpret_cast<VcPluginProcessV2Fn>(dlsym(handle, "vidclean_plugin_process_v2"));
+        auto destroy_fn    = reinterpret_cast<VcPluginDestroyFn>(dlsym(handle, "vidclean_plugin_destroy"));
 
-        if (!describe_fn || !create_fn || !reset_fn || !process_fn || !destroy_fn) {
+        if (!describe_fn || !create_fn || !reset_fn || (!process_fn && !process_v2_fn) || !destroy_fn) {
             std::cerr << "[vidclean-plugins] missing ABI symbols in " << full_path << "\n";
             dlclose(handle);
             continue;
         }
 
         const VcPluginDescriptor* desc = describe_fn();
-        if (!desc || desc->abi_version != VIDCLEAN_PLUGIN_ABI_VERSION || !desc->id || !desc->version) {
+        bool abi_ok = desc && (
+            desc->abi_version == VIDCLEAN_PLUGIN_ABI_VERSION_1 ||
+            desc->abi_version == VIDCLEAN_PLUGIN_ABI_VERSION_2
+        );
+        if (!abi_ok || !desc->id || !desc->version) {
             std::cerr << "[vidclean-plugins] incompatible ABI version in " << full_path << "\n";
+            dlclose(handle);
+            continue;
+        }
+        if (desc->abi_version == VIDCLEAN_PLUGIN_ABI_VERSION_2 && !process_v2_fn && !process_fn) {
+            std::cerr << "[vidclean-plugins] ABI v2 plugin missing process entry in " << full_path << "\n";
             dlclose(handle);
             continue;
         }
 
         LoadedPlugin lp;
+        lp.info.abi_version = desc->abi_version;
         lp.info.id = desc->id;
         lp.info.version = desc->version;
         lp.info.display_name = desc->display_name ? desc->display_name : desc->id;
@@ -149,6 +329,7 @@ int PluginManager::discover_plugins(const std::string& dir) {
         lp.create_fn = create_fn;
         lp.reset_fn = reset_fn;
         lp.process_fn = process_fn;
+        lp.process_v2_fn = process_v2_fn;
         lp.destroy_fn = destroy_fn;
 
         // Replace if same id@version already exists
@@ -187,12 +368,22 @@ std::string PluginManager::list_plugins_json() const {
     auto list = list_plugins();
     json arr = json::array();
     for (const auto& p : list) {
+        auto sv = parse_semver(p.version);
         arr.push_back({
+            {"abi_version", p.abi_version},
             {"id", p.id},
             {"version", p.version},
+            {"major_version", sv.empty() ? 1 : sv[0]},
             {"key", p.id + "@" + p.version},
             {"display_name", p.display_name},
             {"category", p.category},
+            {"filter_kind", "transform"},
+            {"pins", json::array({
+                {{"name", "video_in"},  {"direction", "input"},  {"media_type", "video/nv12_vram"}, {"optional", false}},
+                {{"name", "video_out"}, {"direction", "output"}, {"media_type", "video/nv12_vram"}, {"optional", false}},
+                {{"name", "audio_in"},  {"direction", "input"},  {"media_type", "audio/f32_vram"},  {"optional", true}},
+                {{"name", "audio_out"}, {"direction", "output"}, {"media_type", "audio/f32_vram"},  {"optional", true}},
+            })},
             {"stage_order", p.stage_order},
             {"description", p.description},
             {"lookback_frames", p.lookback_frames},
@@ -204,6 +395,98 @@ std::string PluginManager::list_plugins_json() const {
         });
     }
     return arr.dump();
+}
+
+std::string PluginManager::audit_semver_compatibility_json() const {
+    auto list = list_plugins();
+    // Group plugins by (id, major_version), sorted ascending by SemVer
+    std::map<std::pair<std::string, int>, std::vector<PluginInfo>> groups;
+    for (const auto& p : list) {
+        auto sv = parse_semver(p.version);
+        int maj = sv.empty() ? 1 : sv[0];
+        groups[{p.id, maj}].push_back(p);
+    }
+
+    json violations = json::array();
+    int checked_pairs = 0;
+
+    for (auto& kv : groups) {
+        auto& vec = kv.second;
+        std::sort(vec.begin(), vec.end(), [](const PluginInfo& a, const PluginInfo& b) {
+            return parse_semver(a.version) < parse_semver(b.version);
+        });
+        for (size_t i = 0; i + 1 < vec.size(); ++i) {
+            const auto& older = vec[i];
+            const auto& newer = vec[i + 1];
+            checked_pairs++;
+
+            if (older.category != newer.category) {
+                violations.push_back({
+                    {"plugin_id", older.id},
+                    {"older_version", older.version},
+                    {"newer_version", newer.version},
+                    {"rule", "category_changed"},
+                    {"message", "Category changed within same major version (" + older.category + " -> " + newer.category + ")"},
+                });
+            }
+            if (newer.abi_version < older.abi_version) {
+                violations.push_back({
+                    {"plugin_id", older.id},
+                    {"older_version", older.version},
+                    {"newer_version", newer.version},
+                    {"rule", "abi_downgraded"},
+                    {"message", "ABI version downgraded within same major version"},
+                });
+            }
+
+            json old_params = safe_parse_json(older.params_schema_json, json::array());
+            json new_params = safe_parse_json(newer.params_schema_json, json::array());
+            std::map<std::string, json> new_map;
+            if (new_params.is_array()) {
+                for (const auto& np : new_params) {
+                    std::string pname = np.value("key", np.value("name", ""));
+                    if (!pname.empty()) new_map[pname] = np;
+                }
+            }
+            if (old_params.is_array()) {
+                for (const auto& op : old_params) {
+                    std::string pname = op.value("key", op.value("name", ""));
+                    if (pname.empty()) continue;
+                    auto it = new_map.find(pname);
+                    if (it == new_map.end()) {
+                        violations.push_back({
+                            {"plugin_id", older.id},
+                            {"older_version", older.version},
+                            {"newer_version", newer.version},
+                            {"param", pname},
+                            {"rule", "param_removed"},
+                            {"message", "Parameter '" + pname + "' was removed within major version " + std::to_string(kv.first.second)},
+                        });
+                        continue;
+                    }
+                    std::string ot = op.value("type", "");
+                    std::string nt = it->second.value("type", "");
+                    if (!ot.empty() && !nt.empty() && ot != nt) {
+                        violations.push_back({
+                            {"plugin_id", older.id},
+                            {"older_version", older.version},
+                            {"newer_version", newer.version},
+                            {"param", pname},
+                            {"rule", "param_type_changed"},
+                            {"message", "Parameter '" + pname + "' type changed (" + ot + " -> " + nt + ")"},
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    return json({
+        {"ok", violations.empty()},
+        {"checked_pairs", checked_pairs},
+        {"total_plugins", list.size()},
+        {"violations", violations},
+    }).dump();
 }
 
 const LoadedPlugin* PluginManager::find_plugin(const std::string& id, const std::string& version) const {
@@ -560,7 +843,23 @@ bool PluginChainRunner::run_window_vram(
         req.host_services = PluginManager::instance().host_services();
 
         VcProcessTelemetry tel{};
-        int rc = st.plugin->process_fn(st.instance, &req, &tel);
+        int rc = 0;
+        if (st.plugin->info.abi_version >= VIDCLEAN_PLUGIN_ABI_VERSION_2 && st.plugin->process_v2_fn) {
+            VcProcessRequestV2 req2{};
+            req2.struct_size = sizeof(VcProcessRequestV2);
+            req2.video_window = req.window;
+            req2.video_window_len = req.window_len;
+            req2.video_center_idx = req.center_idx;
+            req2.video_output = req.output;
+            req2.audio_in = nullptr;
+            req2.audio_out = nullptr;
+            req2.cuda_stream = req.cuda_stream;
+            req2.device_id = req.device_id;
+            req2.host_services = PluginManager::instance().host_services_v2();
+            rc = st.plugin->process_v2_fn(st.instance, &req2, &tel);
+        } else {
+            rc = st.plugin->process_fn(st.instance, &req, &tel);
+        }
         if (rc != 0) {
             error_ = "Plugin process failed: " + st.plugin->info.id + "@" + st.plugin->info.version;
             return false;
@@ -818,7 +1117,23 @@ bool PluginChainRunner::process_nv12_vram(
         req.host_services = PluginManager::instance().host_services();
 
         VcProcessTelemetry tel{};
-        int rc = st.plugin->process_fn(st.instance, &req, &tel);
+        int rc = 0;
+        if (st.plugin->info.abi_version >= VIDCLEAN_PLUGIN_ABI_VERSION_2 && st.plugin->process_v2_fn) {
+            VcProcessRequestV2 req2{};
+            req2.struct_size = sizeof(VcProcessRequestV2);
+            req2.video_window = req.window;
+            req2.video_window_len = req.window_len;
+            req2.video_center_idx = req.center_idx;
+            req2.video_output = req.output;
+            req2.audio_in = nullptr;
+            req2.audio_out = nullptr;
+            req2.cuda_stream = req.cuda_stream;
+            req2.device_id = req.device_id;
+            req2.host_services = PluginManager::instance().host_services_v2();
+            rc = st.plugin->process_v2_fn(st.instance, &req2, &tel);
+        } else {
+            rc = st.plugin->process_fn(st.instance, &req, &tel);
+        }
         if (rc != 0) {
             error_ = "Plugin process failed: " + st.plugin->info.id + "@" + st.plugin->info.version;
             if (prev_dev != device_id_) cudaSetDevice(prev_dev);

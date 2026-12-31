@@ -16,6 +16,11 @@ import cv2
 import numpy as np
 
 from .gpu_store import GpuVideoStore
+from .template_store import (
+    load_or_hydrate_stream_templates,
+    make_stream_template_key,
+    save_and_hydrate_stream_templates,
+)
 
 # Explicit version of the shared BUG detection library (kept in sync with vidclean/logo_match.cuh)
 BUG_DETECT_LIB_VERSION = "1.2.0"
@@ -25,10 +30,11 @@ def prepare_bug_hints_for_video(
     video_path: str,
     bug_blueprint: dict[str, Any] | None = None,
     compute_gpu: int = 0,
+    db: Any = None,
 ) -> list[dict[str, Any]]:
     """
-    Build (and cache) full-native-resolution pixel-exact stroke priors & signed-gradient
-    templates for `bug_removal@1.0.0` purely from GPU VRAM frames.
+    Build (and cache in SQLite `stream_templates` BLOBs + GPU VRAM + RAM memfd, ZERO `/tmp` disk I/O!)
+    full-native-resolution pixel-exact stroke priors & signed-gradient templates purely from GPU VRAM.
 
     Approved BUGs from `bug_blueprint` act as hints (expanded slightly), AND all 4 perimeter
     corners are also checked so unhinted BUGs are caught automatically.
@@ -51,21 +57,18 @@ def prepare_bug_hints_for_video(
             if isinstance(bb, list) and len(bb) == 4:
                 approved_boxes.append((int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])))
 
-    cache_key_src = f"v15_lib{BUG_DETECT_LIB_VERSION}|{video_path}|{size_bytes}|{approved_boxes}"
-    cache_key = hashlib.sha256(cache_key_src.encode("utf-8")).hexdigest()[:20]
-    cache_dir = Path("/tmp/vidclean_bug_priors") / cache_key
-    hints_json_path = cache_dir / "hints.json"
-
-    if hints_json_path.exists():
-        try:
-            cached = json.loads(hints_json_path.read_text())
-            if isinstance(cached, list) and all(
-                Path(h["mask_path"]).exists() and Path(h["gx_path"]).exists() and Path(h["gy_path"]).exists()
-                for h in cached
-            ):
-                return cached
-        except Exception:
-            pass
+    stream_key = make_stream_template_key(
+        video_path, size_bytes, approved_boxes=approved_boxes, lib_version=BUG_DETECT_LIB_VERSION
+    )
+    cached_hints = load_or_hydrate_stream_templates(
+        stream_key,
+        db=db,
+        template_kind="corner_bug",
+        detector_version=BUG_DETECT_LIB_VERSION,
+        compute_gpu=compute_gpu,
+    )
+    if cached_hints:
+        return cached_hints
 
     # Probe stream dimensions & duration from VRAM via fast syntax scan header
     syn = store.scan_syntax_from_vram(video_path)
@@ -135,8 +138,7 @@ def prepare_bug_hints_for_video(
         if not covered:
             cand_rois.append((cx, cy, crw, crh))
 
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    hints_out: list[dict[str, Any]] = []
+    raw_templates: list[dict[str, Any]] = []
     n_fr = len(frames)
 
     for idx_r, (rx, ry, rw, rh) in enumerate(cand_rois):
@@ -164,7 +166,7 @@ def prepare_bug_hints_for_video(
         # vs "4 Days Until When Calls the Heart") NEVER contaminate or swallow each other!
         rem_indices = list(range(n_fr))
         for pass_k in range(5):
-            if len(rem_indices) < 3 or len(hints_out) >= 10:
+            if len(rem_indices) < 3 or len(raw_templates) >= 10:
                 break
             g_vecs = []
             for fi in rem_indices:
@@ -367,19 +369,7 @@ def prepare_bug_hints_for_video(
                         tx0, ty0, tx1, ty1 = ex0, ey0, ex1, ey1
                         tw, th = tx1 - tx0, ty1 - ty0
 
-            tag = f"{idx_r}_{pass_k}"
-            m_path = cache_dir / f"mask_{tag}.bin"
-            gx_path = cache_dir / f"gx_{tag}.bin"
-            gy_path = cache_dir / f"gy_{tag}.bin"
-            s_path = cache_dir / f"s_{tag}.bin"
-            cy_path = cache_dir / f"cy_{tag}.bin"
-            m_path.write_bytes(sub_mask.tobytes())
-            gx_path.write_bytes(sub_gx.tobytes())
-            gy_path.write_bytes(sub_gy.tobytes())
-            s_path.write_bytes(np.ascontiguousarray(s_map, dtype=np.float32).tobytes())
-            cy_path.write_bytes(np.ascontiguousarray(cy_map, dtype=np.float32).tobytes())
-
-            hints_out.append({
+            raw_templates.append({
                 "x": int(rx + tx0),
                 "y": int(ry + ty0),
                 "w": int(tw),
@@ -387,20 +377,26 @@ def prepare_bug_hints_for_video(
                 "alpha": round(est_alpha, 3),
                 "deblendable": deblendable,
                 "lib_version": BUG_DETECT_LIB_VERSION,
+                "template_kind": "corner_bug",
                 "coverage_frac": round(len(on_frames_k) / float(max(1, n_fr)), 3),
-                "mask_path": str(m_path),
-                "gx_path": str(gx_path),
-                "gy_path": str(gy_path),
-                "s_path": str(s_path),
-                "cy_path": str(cy_path),
+                "mask_bytes": sub_mask.tobytes(),
+                "gx_bytes": sub_gx.tobytes(),
+                "gy_bytes": sub_gy.tobytes(),
+                "s_bytes": np.ascontiguousarray(s_map, dtype=np.float32).tobytes(),
+                "cy_bytes": np.ascontiguousarray(cy_map, dtype=np.float32).tobytes(),
             })
             rem_indices = off_frames_k
 
-    try:
-        hints_json_path.write_text(json.dumps(hints_out, indent=2))
-    except Exception:
-        pass
-    return hints_out
+    if not raw_templates:
+        return []
+    return save_and_hydrate_stream_templates(
+        stream_key,
+        BUG_DETECT_LIB_VERSION,
+        raw_templates,
+        db=db,
+        template_kind="corner_bug",
+        compute_gpu=compute_gpu,
+    )
 
 
 def prepare_full_movie_bug_and_banner_hints(

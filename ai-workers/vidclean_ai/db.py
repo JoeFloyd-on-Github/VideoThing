@@ -16,6 +16,8 @@ import hashlib
 import json
 import os
 import sqlite3
+import uuid
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -354,8 +356,154 @@ class VidCleanDB:
                     FOREIGN KEY (ad_fp_id) REFERENCES commercial_fingerprints(ad_fp_id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_comm_aiq_status ON commercial_ai_queue(status, priority DESC, enqueued_at ASC);
+
+                -- ================================================================
+                -- VidClean V2 Normalized Control & Metadata Plane
+                -- ================================================================
+                CREATE TABLE IF NOT EXISTS plugin_catalog (
+                    plugin_key TEXT PRIMARY KEY,
+                    family TEXT NOT NULL,
+                    plugin_id TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    major_version INTEGER NOT NULL DEFAULT 1,
+                    abi_version INTEGER NOT NULL DEFAULT 1,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    params_schema_json TEXT NOT NULL DEFAULT '[]',
+                    compatibility_json TEXT NOT NULL DEFAULT '{}',
+                    source_path TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_plugin_catalog_family ON plugin_catalog(family, plugin_id, major_version);
+
+                CREATE TABLE IF NOT EXISTS pipeline_runs (
+                    run_uid TEXT PRIMARY KEY,
+                    group_id TEXT NOT NULL DEFAULT '',
+                    run_kind TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'running',
+                    config_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                    gpu_id INTEGER NOT NULL DEFAULT 0,
+                    duration_sec REAL,
+                    summary_json TEXT NOT NULL DEFAULT '{}',
+                    error_text TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_pipeline_runs_group ON pipeline_runs(group_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_pipeline_runs_kind ON pipeline_runs(run_kind, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS run_plugin_invocations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_uid TEXT NOT NULL,
+                    stage_index INTEGER NOT NULL DEFAULT 0,
+                    plugin_family TEXT NOT NULL,
+                    plugin_id TEXT NOT NULL,
+                    plugin_version TEXT NOT NULL,
+                    params_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'completed',
+                    elapsed_ms REAL NOT NULL DEFAULT 0.0,
+                    fps REAL NOT NULL DEFAULT 0.0,
+                    vram_mb_peak REAL NOT NULL DEFAULT 0.0,
+                    pixels_modified INTEGER NOT NULL DEFAULT 0,
+                    summary_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (run_uid) REFERENCES pipeline_runs(run_uid) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_rpi_run ON run_plugin_invocations(run_uid, stage_index);
+                CREATE INDEX IF NOT EXISTS idx_rpi_plugin ON run_plugin_invocations(plugin_id, plugin_version);
+
+                CREATE TABLE IF NOT EXISTS detector_evidence (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_uid TEXT NOT NULL DEFAULT '',
+                    group_id TEXT NOT NULL,
+                    detector_id TEXT NOT NULL,
+                    detector_version TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    start_sec REAL NOT NULL,
+                    end_sec REAL NOT NULL,
+                    says TEXT NOT NULL,
+                    score REAL NOT NULL DEFAULT 0.0,
+                    confidence REAL NOT NULL DEFAULT 0.5,
+                    edge_error_sec REAL NOT NULL DEFAULT 4.0,
+                    evidence_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_det_ev_group_time ON detector_evidence(group_id, start_sec, end_sec);
+                CREATE INDEX IF NOT EXISTS idx_det_ev_run ON detector_evidence(run_uid, detector_id);
+
+                CREATE TABLE IF NOT EXISTS resolver_decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_uid TEXT NOT NULL DEFAULT '',
+                    group_id TEXT NOT NULL,
+                    resolver_id TEXT NOT NULL,
+                    resolver_version TEXT NOT NULL,
+                    break_index INTEGER NOT NULL DEFAULT 0,
+                    start_sec REAL NOT NULL,
+                    end_sec REAL NOT NULL,
+                    duration_sec REAL NOT NULL,
+                    confidence REAL NOT NULL DEFAULT 0.5,
+                    needs_review INTEGER NOT NULL DEFAULT 0,
+                    start_pinned_by TEXT NOT NULL DEFAULT '',
+                    end_pinned_by TEXT NOT NULL DEFAULT '',
+                    fp_match_ids_json TEXT NOT NULL DEFAULT '[]',
+                    score_breakdown_json TEXT NOT NULL DEFAULT '{}',
+                    human_verified INTEGER NOT NULL DEFAULT 0,
+                    human_start_sec REAL,
+                    human_end_sec REAL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_res_dec_run ON resolver_decisions(run_uid, break_index);
+                CREATE INDEX IF NOT EXISTS idx_res_dec_group ON resolver_decisions(group_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS stream_templates (
+                    stream_key TEXT NOT NULL,
+                    template_index INTEGER NOT NULL,
+                    template_kind TEXT NOT NULL DEFAULT 'corner_bug',
+                    detector_version TEXT NOT NULL DEFAULT '1.2.0',
+                    x INTEGER NOT NULL,
+                    y INTEGER NOT NULL,
+                    w INTEGER NOT NULL,
+                    h INTEGER NOT NULL,
+                    alpha REAL NOT NULL DEFAULT 0.65,
+                    deblendable INTEGER NOT NULL DEFAULT 0,
+                    coverage_frac REAL NOT NULL DEFAULT 0.0,
+                    approved INTEGER NOT NULL DEFAULT 1,
+                    mask_blob BLOB,
+                    gx_blob BLOB,
+                    gy_blob BLOB,
+                    alpha_s_blob BLOB,
+                    alpha_cy_blob BLOB,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (stream_key, template_index)
+                );
+                CREATE INDEX IF NOT EXISTS idx_stream_tpl_key ON stream_templates(stream_key, approved, template_kind);
+
+                CREATE TABLE IF NOT EXISTS tap_metrics (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_uid TEXT NOT NULL,
+                    tap_a_index INTEGER NOT NULL DEFAULT 0,
+                    tap_b_index INTEGER NOT NULL DEFAULT 0,
+                    tap_a_label TEXT NOT NULL DEFAULT 'Tap 0: Source',
+                    tap_b_label TEXT NOT NULL DEFAULT 'Tap N: Final',
+                    diagnostic_plugin_id TEXT NOT NULL DEFAULT '',
+                    sample_sec REAL NOT NULL DEFAULT 0.0,
+                    ssim REAL,
+                    psnr REAL,
+                    sharpness_pct REAL,
+                    bad_edge_pct REAL,
+                    block_ratio REAL,
+                    seam_score REAL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (run_uid) REFERENCES pipeline_runs(run_uid) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_tap_metrics_run ON tap_metrics(run_uid, tap_a_index, tap_b_index);
                 """
             )
+            conn.execute("PRAGMA user_version = 2;")
             # Safe schema migration for existing DBs
             cols = {r[1] for r in conn.execute("PRAGMA table_info(commercial_fingerprints)").fetchall()}
             migrations = [
@@ -1824,3 +1972,630 @@ class VidCleanDB:
                 except Exception:
                     continue
             return out
+
+    # ==================================================================
+    # VidClean V2 Control & Metadata Plane APIs
+    # ==================================================================
+
+    @staticmethod
+    def _parse_major(version: str) -> int:
+        try:
+            return int(str(version or "1.0.0").split(".")[0])
+        except Exception:
+            return 1
+
+    def upsert_plugin_catalog(self, entries: list[dict[str, Any]]) -> int:
+        """Persist a snapshot of discovered plugins across all families into SQLite."""
+        now = _now_iso()
+        rows = []
+        for e in entries:
+            pid = str(e.get("id") or e.get("plugin_id") or "")
+            ver = str(e.get("version") or "1.0.0")
+            fam = str(e.get("family") or e.get("kind") or "media_processor")
+            if not pid:
+                continue
+            pkey = f"{fam}:{pid}@{ver}"
+            rows.append((
+                pkey,
+                fam,
+                pid,
+                ver,
+                self._parse_major(ver),
+                int(e.get("abi_version", 1)),
+                str(e.get("display_name") or e.get("name") or pid),
+                str(e.get("category") or fam),
+                str(e.get("description") or ""),
+                json.dumps(e.get("params_schema") or []),
+                json.dumps(e.get("compatibility") or {}),
+                str(e.get("library_path") or e.get("source_path") or ""),
+                1 if e.get("enabled", True) else 0,
+                now,
+            ))
+        with self._connect() as conn:
+            if rows:
+                conn.executemany(
+                    """
+                    INSERT INTO plugin_catalog (
+                        plugin_key, family, plugin_id, version, major_version, abi_version,
+                        display_name, category, description, params_schema_json,
+                        compatibility_json, source_path, enabled, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(plugin_key) DO UPDATE SET
+                        major_version = excluded.major_version,
+                        abi_version = excluded.abi_version,
+                        display_name = excluded.display_name,
+                        category = excluded.category,
+                        description = excluded.description,
+                        params_schema_json = excluded.params_schema_json,
+                        compatibility_json = excluded.compatibility_json,
+                        source_path = excluded.source_path,
+                        enabled = excluded.enabled,
+                        updated_at = excluded.updated_at
+                    """,
+                    rows,
+                )
+            conn.commit()
+        return len(rows)
+
+    def list_plugin_catalog(self, family: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if family:
+                rows = conn.execute(
+                    "SELECT * FROM plugin_catalog WHERE family = ? ORDER BY plugin_id ASC, major_version DESC, version DESC",
+                    (family,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM plugin_catalog ORDER BY family ASC, plugin_id ASC, major_version DESC, version DESC"
+                ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["params_schema"] = json.loads(d.pop("params_schema_json") or "[]")
+            except Exception:
+                d["params_schema"] = []
+            try:
+                d["compatibility"] = json.loads(d.pop("compatibility_json") or "{}")
+            except Exception:
+                d["compatibility"] = {}
+            d["enabled"] = bool(d.get("enabled", 1))
+            out.append(d)
+        return out
+
+    def create_pipeline_run(
+        self,
+        *,
+        run_kind: str,
+        group_id: str = "",
+        config_snapshot: dict[str, Any] | None = None,
+        gpu_id: int = 0,
+        run_uid: str | None = None,
+    ) -> str:
+        uid = run_uid or f"run_{uuid.uuid4().hex[:16]}"
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO pipeline_runs (
+                    run_uid, group_id, run_kind, status, config_snapshot_json,
+                    gpu_id, duration_sec, summary_json, error_text, created_at, finished_at
+                ) VALUES (?, ?, ?, 'running', ?, ?, NULL, '{}', '', ?, '')
+                """,
+                (uid, str(group_id or ""), str(run_kind), json.dumps(config_snapshot or {}), int(gpu_id), now),
+            )
+            conn.commit()
+        return uid
+
+    def finish_pipeline_run(
+        self,
+        run_uid: str,
+        *,
+        status: str = "completed",
+        summary: dict[str, Any] | None = None,
+        error_text: str = "",
+    ) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            row = conn.execute("SELECT created_at FROM pipeline_runs WHERE run_uid = ?", (run_uid,)).fetchone()
+            dur = None
+            if row and row["created_at"]:
+                try:
+                    t0 = datetime.datetime.fromisoformat(row["created_at"])
+                    t1 = datetime.datetime.fromisoformat(now)
+                    dur = round((t1 - t0).total_seconds(), 3)
+                except Exception:
+                    dur = None
+            conn.execute(
+                """
+                UPDATE pipeline_runs
+                SET status = ?, duration_sec = ?, summary_json = ?, error_text = ?, finished_at = ?
+                WHERE run_uid = ?
+                """,
+                (str(status), dur, json.dumps(summary or {}), str(error_text or ""), now, run_uid),
+            )
+            conn.commit()
+
+    def record_plugin_invocation(
+        self,
+        *,
+        run_uid: str,
+        stage_index: int,
+        plugin_family: str,
+        plugin_id: str,
+        plugin_version: str,
+        params: dict[str, Any] | None = None,
+        status: str = "completed",
+        elapsed_ms: float = 0.0,
+        fps: float = 0.0,
+        vram_mb_peak: float = 0.0,
+        pixels_modified: int = 0,
+        summary: dict[str, Any] | None = None,
+    ) -> int:
+        now = _now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO run_plugin_invocations (
+                    run_uid, stage_index, plugin_family, plugin_id, plugin_version,
+                    params_json, status, elapsed_ms, fps, vram_mb_peak,
+                    pixels_modified, summary_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_uid,
+                    int(stage_index),
+                    str(plugin_family),
+                    str(plugin_id),
+                    str(plugin_version),
+                    json.dumps(params or {}),
+                    str(status),
+                    round(float(elapsed_ms), 3),
+                    round(float(fps), 3),
+                    round(float(vram_mb_peak), 2),
+                    int(pixels_modified),
+                    json.dumps(summary or {}),
+                    now,
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+
+    def save_detector_evidence(
+        self,
+        *,
+        run_uid: str,
+        group_id: str,
+        reports: list[dict[str, Any]],
+        replace_group_latest: bool = False,
+    ) -> int:
+        """Persist standardized DetectorReport rows linked to a specific `pipeline_runs.run_uid`."""
+        now = _now_iso()
+        rows = []
+        for r in reports:
+            ev = r.get("evidence") or {}
+            score = float(r.get("score", ev.get("score", ev.get("total_score", r.get("confidence", 0.0)))))
+            rows.append((
+                str(run_uid or ""),
+                str(group_id),
+                str(r.get("detector") or r.get("detector_id") or ""),
+                str(r.get("version") or r.get("detector_version") or "1.0.0"),
+                str(r.get("kind") or "interval"),
+                float(r.get("start_sec", 0.0)),
+                float(r.get("end_sec", r.get("start_sec", 0.0))),
+                str(r.get("says") or "ad"),
+                round(score, 4),
+                float(r.get("confidence", 0.5)),
+                float(r.get("edge_error_sec", 4.0)),
+                json.dumps(ev),
+                now,
+            ))
+        with self._connect() as conn:
+            if replace_group_latest:
+                conn.execute("DELETE FROM detector_evidence WHERE group_id = ? AND run_uid = ?", (group_id, run_uid))
+            if rows:
+                conn.executemany(
+                    """
+                    INSERT INTO detector_evidence (
+                        run_uid, group_id, detector_id, detector_version, kind,
+                        start_sec, end_sec, says, score, confidence,
+                        edge_error_sec, evidence_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+            conn.commit()
+        return len(rows)
+
+    def load_detector_evidence(
+        self,
+        *,
+        run_uid: str | None = None,
+        group_id: str | None = None,
+        detector_id: str | None = None,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        args: list[Any] = []
+        if run_uid:
+            clauses.append("run_uid = ?")
+            args.append(run_uid)
+        if group_id:
+            clauses.append("group_id = ?")
+            args.append(group_id)
+        if detector_id:
+            clauses.append("detector_id = ?")
+            args.append(detector_id)
+        if start_sec is not None:
+            clauses.append("end_sec >= ?")
+            args.append(float(start_sec))
+        if end_sec is not None:
+            clauses.append("start_sec <= ?")
+            args.append(float(end_sec))
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM detector_evidence {where} ORDER BY start_sec ASC, end_sec ASC, id ASC",
+                args,
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["evidence"] = json.loads(d.pop("evidence_json") or "{}")
+            except Exception:
+                d["evidence"] = {}
+            out.append(d)
+        return out
+
+    def save_resolver_decisions(
+        self,
+        *,
+        run_uid: str,
+        group_id: str,
+        resolver_id: str,
+        resolver_version: str,
+        commercials: list[dict[str, Any]],
+    ) -> int:
+        now = _now_iso()
+        rows = []
+        for idx, c in enumerate(commercials):
+            s = float(c.get("start_sec", 0.0))
+            e = float(c.get("end_sec", s))
+            pinned = c.get("pinned_by") or {}
+            fp_ids = c.get("fp_match_ids") or c.get("matched_ad_fp_ids") or []
+            breakdown = {
+                "detectors_agreed": c.get("detectors_agreed") or [],
+                "disagreements": c.get("disagreements") or [],
+                "reasoning": c.get("reasoning") or "",
+                "signals": c.get("signals") or {},
+                "origin": c.get("origin") or "auto",
+            }
+            rows.append((
+                str(run_uid or ""),
+                str(group_id),
+                str(resolver_id),
+                str(resolver_version),
+                idx,
+                round(s, 3),
+                round(e, 3),
+                round(max(0.0, e - s), 3),
+                float(c.get("confidence", 0.5)),
+                1 if c.get("needs_review") else 0,
+                str(pinned.get("start", "")),
+                str(pinned.get("end", "")),
+                json.dumps(fp_ids),
+                json.dumps(breakdown),
+                1 if c.get("human_verified") else 0,
+                float(c["reviewed_start_sec"]) if c.get("reviewed_start_sec") is not None else None,
+                float(c["reviewed_end_sec"]) if c.get("reviewed_end_sec") is not None else None,
+                now,
+            ))
+        with self._connect() as conn:
+            conn.execute("DELETE FROM resolver_decisions WHERE run_uid = ?", (run_uid,))
+            if rows:
+                conn.executemany(
+                    """
+                    INSERT INTO resolver_decisions (
+                        run_uid, group_id, resolver_id, resolver_version, break_index,
+                        start_sec, end_sec, duration_sec, confidence, needs_review,
+                        start_pinned_by, end_pinned_by, fp_match_ids_json, score_breakdown_json,
+                        human_verified, human_start_sec, human_end_sec, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+            conn.commit()
+        return len(rows)
+
+    def load_resolver_decisions(
+        self,
+        *,
+        run_uid: str | None = None,
+        group_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if run_uid:
+                rows = conn.execute(
+                    "SELECT * FROM resolver_decisions WHERE run_uid = ? ORDER BY break_index ASC",
+                    (run_uid,),
+                ).fetchall()
+            elif group_id:
+                latest = conn.execute(
+                    "SELECT run_uid FROM resolver_decisions WHERE group_id = ? ORDER BY id DESC LIMIT 1",
+                    (group_id,),
+                ).fetchone()
+                if not latest:
+                    return []
+                rows = conn.execute(
+                    "SELECT * FROM resolver_decisions WHERE run_uid = ? ORDER BY break_index ASC",
+                    (latest["run_uid"],),
+                ).fetchall()
+            else:
+                return []
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["fp_match_ids"] = json.loads(d.pop("fp_match_ids_json") or "[]")
+            except Exception:
+                d["fp_match_ids"] = []
+            try:
+                d["score_breakdown"] = json.loads(d.pop("score_breakdown_json") or "{}")
+            except Exception:
+                d["score_breakdown"] = {}
+            d["needs_review"] = bool(d.get("needs_review"))
+            d["human_verified"] = bool(d.get("human_verified"))
+            out.append(d)
+        return out
+
+    # ------------------------------------------------------------------
+    # Zero-Disk Stream Templates (Zlib-Compressed BLOBs in SQLite -> VRAM)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _pack_blob(raw: bytes | None) -> bytes | None:
+        if raw is None or len(raw) == 0:
+            return None
+        return zlib.compress(raw, level=3)
+
+    @staticmethod
+    def _unpack_blob(blob: bytes | None) -> bytes | None:
+        if blob is None or len(blob) == 0:
+            return None
+        return zlib.decompress(blob)
+
+    def save_stream_templates(
+        self,
+        stream_key: str,
+        detector_version: str,
+        templates: list[dict[str, Any]],
+        *,
+        template_kind: str | None = None,
+    ) -> int:
+        """
+        Persist BUG / banner templates directly as zlib-compressed SQLite BLOBs (ZERO `/tmp/*.bin` disk I/O!).
+        Each template dict may supply raw bytes in `mask_bytes`, `gx_bytes`, `gy_bytes`, `s_bytes`, `cy_bytes`
+        (or legacy `mask_path`/`gx_path`... which will be read into BLOBs automatically).
+        Preserves existing `approved=0` rejections for matching bounding boxes across rescans!
+        """
+        now = _now_iso()
+        with self._connect() as conn:
+            # Remember user rejections (`approved = 0`) so rescans never silently resurrect rejected false positives
+            prev_rejected = conn.execute(
+                "SELECT x, y, w, h, template_kind FROM stream_templates WHERE stream_key = ? AND approved = 0",
+                (stream_key,),
+            ).fetchall()
+            rej_boxes = [(int(r["x"]), int(r["y"]), int(r["w"]), int(r["h"])) for r in prev_rejected]
+
+            if template_kind:
+                conn.execute(
+                    "DELETE FROM stream_templates WHERE stream_key = ? AND template_kind = ?",
+                    (stream_key, template_kind),
+                )
+            else:
+                conn.execute("DELETE FROM stream_templates WHERE stream_key = ?", (stream_key,))
+
+            def _get_raw(t: dict[str, Any], bkey: str, pkey: str) -> bytes | None:
+                val = t.get(bkey)
+                if isinstance(val, (bytes, bytearray, memoryview)):
+                    return bytes(val)
+                pth = t.get(pkey)
+                if pth and Path(str(pth)).exists():
+                    try:
+                        return Path(str(pth)).read_bytes()
+                    except Exception:
+                        return None
+                return None
+
+            def _overlaps_rejected(x: int, y: int, w: int, h: int) -> bool:
+                area = max(1, w * h)
+                for rx, ry, rw, rh in rej_boxes:
+                    ox = max(0, min(x + w, rx + rw) - max(x, rx))
+                    oy = max(0, min(y + h, ry + rh) - max(y, ry))
+                    if (ox * oy) / float(area) >= 0.40:
+                        return True
+                return False
+
+            rows = []
+            # If appending a specific kind, offset template_index cleanly after existing rows
+            idx_base = 0
+            if template_kind:
+                mx = conn.execute(
+                    "SELECT COALESCE(MAX(template_index), -1) FROM stream_templates WHERE stream_key = ?",
+                    (stream_key,),
+                ).fetchone()[0]
+                idx_base = int(mx) + 1
+
+            for i, t in enumerate(templates):
+                x, y, w, h = int(t.get("x", 0)), int(t.get("y", 0)), int(t.get("w", 0)), int(t.get("h", 0))
+                tkind = str(template_kind or t.get("template_kind") or ("banner_experimental" if t.get("role") == "banner" else "corner_bug"))
+                approved = 0 if _overlaps_rejected(x, y, w, h) else (1 if t.get("approved", True) else 0)
+                meta = {
+                    k: v for k, v in t.items()
+                    if k not in ("mask_bytes", "gx_bytes", "gy_bytes", "s_bytes", "cy_bytes",
+                                 "mask_path", "gx_path", "gy_path", "s_path", "cy_path")
+                }
+                rows.append((
+                    str(stream_key),
+                    idx_base + i,
+                    tkind,
+                    str(detector_version),
+                    x, y, w, h,
+                    float(t.get("alpha", 0.65)),
+                    int(t.get("deblendable", 0)),
+                    float(t.get("coverage_frac", 0.0)),
+                    approved,
+                    self._pack_blob(_get_raw(t, "mask_bytes", "mask_path")),
+                    self._pack_blob(_get_raw(t, "gx_bytes", "gx_path")),
+                    self._pack_blob(_get_raw(t, "gy_bytes", "gy_path")),
+                    self._pack_blob(_get_raw(t, "s_bytes", "s_path")),
+                    self._pack_blob(_get_raw(t, "cy_bytes", "cy_path")),
+                    json.dumps(meta),
+                    now,
+                ))
+            if rows:
+                conn.executemany(
+                    """
+                    INSERT INTO stream_templates (
+                        stream_key, template_index, template_kind, detector_version,
+                        x, y, w, h, alpha, deblendable, coverage_frac, approved,
+                        mask_blob, gx_blob, gy_blob, alpha_s_blob, alpha_cy_blob,
+                        meta_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+            conn.commit()
+            return len(rows)
+
+    def load_stream_templates(
+        self,
+        stream_key: str,
+        *,
+        approved_only: bool = True,
+        template_kind: str | None = None,
+        detector_version: str | None = None,
+        include_blobs: bool = True,
+    ) -> list[dict[str, Any]]:
+        clauses = ["stream_key = ?"]
+        args: list[Any] = [str(stream_key)]
+        if approved_only:
+            clauses.append("approved = 1")
+        if template_kind:
+            clauses.append("template_kind = ?")
+            args.append(template_kind)
+        if detector_version:
+            clauses.append("detector_version = ?")
+            args.append(detector_version)
+        cols = (
+            "stream_key, template_index, template_kind, detector_version, x, y, w, h, "
+            "alpha, deblendable, coverage_frac, approved, meta_json, updated_at, "
+            "LENGTH(mask_blob) AS mask_zbytes, LENGTH(gx_blob) AS gx_zbytes"
+        )
+        if include_blobs:
+            cols += ", mask_blob, gx_blob, gy_blob, alpha_s_blob, alpha_cy_blob"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {cols} FROM stream_templates WHERE {' AND '.join(clauses)} ORDER BY template_index ASC",
+                args,
+            ).fetchall()
+        out = []
+        for r in rows:
+            d: dict[str, Any] = {
+                "stream_key": str(r["stream_key"]),
+                "template_index": int(r["template_index"]),
+                "template_kind": str(r["template_kind"]),
+                "lib_version": str(r["detector_version"]),
+                "detector_version": str(r["detector_version"]),
+                "x": int(r["x"]),
+                "y": int(r["y"]),
+                "w": int(r["w"]),
+                "h": int(r["h"]),
+                "alpha": float(r["alpha"]),
+                "deblendable": int(r["deblendable"]),
+                "coverage_frac": float(r["coverage_frac"]),
+                "approved": bool(r["approved"]),
+                "blob_compressed_bytes": int((r["mask_zbytes"] or 0) + (r["gx_zbytes"] or 0)),
+                "updated_at": str(r["updated_at"]),
+            }
+            try:
+                meta = json.loads(r["meta_json"] or "{}")
+                if isinstance(meta, dict):
+                    for k, v in meta.items():
+                        d.setdefault(k, v)
+            except Exception:
+                pass
+            if include_blobs:
+                d["mask_bytes"] = self._unpack_blob(r["mask_blob"])
+                d["gx_bytes"] = self._unpack_blob(r["gx_blob"])
+                d["gy_bytes"] = self._unpack_blob(r["gy_blob"])
+                d["s_bytes"] = self._unpack_blob(r["alpha_s_blob"])
+                d["cy_bytes"] = self._unpack_blob(r["alpha_cy_blob"])
+            out.append(d)
+        return out
+
+    def set_stream_template_approval(self, stream_key: str, template_index: int, approved: bool) -> bool:
+        now = _now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE stream_templates SET approved = ?, updated_at = ? WHERE stream_key = ? AND template_index = ?",
+                (1 if approved else 0, now, str(stream_key), int(template_index)),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def record_tap_metrics(
+        self,
+        *,
+        run_uid: str,
+        tap_a_index: int,
+        tap_b_index: int,
+        tap_a_label: str,
+        tap_b_label: str,
+        diagnostic_plugin_id: str = "",
+        sample_sec: float = 0.0,
+        ssim: float | None = None,
+        psnr: float | None = None,
+        sharpness_pct: float | None = None,
+        bad_edge_pct: float | None = None,
+        block_ratio: float | None = None,
+        seam_score: float | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> int:
+        now = _now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO tap_metrics (
+                    run_uid, tap_a_index, tap_b_index, tap_a_label, tap_b_label,
+                    diagnostic_plugin_id, sample_sec, ssim, psnr, sharpness_pct,
+                    bad_edge_pct, block_ratio, seam_score, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_uid, int(tap_a_index), int(tap_b_index),
+                    str(tap_a_label), str(tap_b_label), str(diagnostic_plugin_id),
+                    round(float(sample_sec), 3),
+                    ssim, psnr, sharpness_pct, bad_edge_pct, block_ratio, seam_score,
+                    json.dumps(payload or {}), now,
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+
+    def load_tap_metrics(self, run_uid: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tap_metrics WHERE run_uid = ? ORDER BY id ASC",
+                (run_uid,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["payload"] = json.loads(d.pop("payload_json") or "{}")
+            except Exception:
+                d["payload"] = {}
+            out.append(d)
+        return out

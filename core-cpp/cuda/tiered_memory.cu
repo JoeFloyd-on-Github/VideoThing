@@ -570,6 +570,16 @@ std::shared_ptr<TieredMemoryBuffer> TieredVideoStore::get(int64_t handle) {
     return (it != by_handle_.end()) ? it->second : nullptr;
 }
 
+std::vector<std::pair<int64_t, std::shared_ptr<TieredMemoryBuffer>>> TieredVideoStore::snapshot_all() {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::pair<int64_t, std::shared_ptr<TieredMemoryBuffer>>> out;
+    out.reserve(by_handle_.size());
+    for (const auto& kv : by_handle_) {
+        out.emplace_back(kv.first, kv.second);
+    }
+    return out;
+}
+
 bool TieredVideoStore::release(int64_t handle) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_handle_.find(handle);

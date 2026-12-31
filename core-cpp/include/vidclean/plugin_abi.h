@@ -7,7 +7,9 @@
 extern "C" {
 #endif
 
-#define VIDCLEAN_PLUGIN_ABI_VERSION 1u
+#define VIDCLEAN_PLUGIN_ABI_VERSION_1 1u
+#define VIDCLEAN_PLUGIN_ABI_VERSION_2 2u
+#define VIDCLEAN_PLUGIN_ABI_VERSION   VIDCLEAN_PLUGIN_ABI_VERSION_1
 
 // A single NV12 frame resident in GPU VRAM (zero host copies).
 typedef struct VcGpuFrameView {
@@ -20,6 +22,75 @@ typedef struct VcGpuFrameView {
     double pts_sec;
     int64_t frame_index;
 } VcGpuFrameView;
+
+// An audio chunk resident in GPU VRAM (interleaved float32 PCM, zero disk I/O).
+typedef struct VcGpuAudioView {
+    float*   d_pcm;          // Device pointer: [num_samples * channels] float32 in [-1, 1]
+    int      num_samples;    // Samples per channel in this chunk
+    int      channels;       // e.g. 2 (stereo) or 6 (5.1 AC3)
+    int      sample_rate;    // e.g. 48000
+    uint64_t channel_layout; // FFmpeg AVChannelLayout bitmask (tracks 5.1 <-> 2.0 switches)
+    double   pts_sec;
+    double   duration_sec;
+} VcGpuAudioView;
+
+typedef enum VcBlobDtype {
+    VC_BLOB_BYTES = 0,
+    VC_BLOB_U8    = 1,
+    VC_BLOB_F32   = 2,
+    VC_BLOB_I32   = 3
+} VcBlobDtype;
+
+// DirectShow-inspired Filter Graph Model (ABI v2):
+// Every plugin is a Filter with typed Input/Output Pins connected by the Graph Manager
+// over shared GPU VRAM Media Samples, with zero-copy SampleGrabber Taps attachable on any pin.
+typedef enum VcFilterKind {
+    VC_FILTER_TRANSFORM   = 1, // Media processor (Video/Audio in -> Video/Audio out)
+    VC_FILTER_ANALYZER    = 2, // Read-only detector sink (VRAM media in -> SQLite evidence)
+    VC_FILTER_DIAGNOSTIC  = 3, // SampleGrabber / diagnostic renderer (1 or 2 taps -> RGB + metrics)
+    VC_FILTER_SOURCE      = 4, // Demux / NVDEC / Audio source -> VRAM pins
+    VC_FILTER_RENDERER    = 5  // NVENC / Live preview / Stream sink
+} VcFilterKind;
+
+typedef enum VcMediaMajorType {
+    VC_MEDIA_VIDEO_NV12_VRAM = 1,
+    VC_MEDIA_AUDIO_F32_VRAM  = 2,
+    VC_MEDIA_VIDEO_RGB_VRAM  = 3,
+    VC_MEDIA_METADATA_DB     = 4
+} VcMediaMajorType;
+
+typedef enum VcPinDirection {
+    VC_PIN_INPUT  = 0,
+    VC_PIN_OUTPUT = 1
+} VcPinDirection;
+
+typedef struct VcPinDescriptor {
+    const char*      name;       // e.g. "video_in", "video_out", "audio_in", "tap_b"
+    VcPinDirection   direction;
+    VcMediaMajorType media_type;
+    int              optional;   // 1 if pin may remain unconnected (e.g. audio passthrough)
+} VcPinDescriptor;
+
+// Zero-copy SampleGrabber / Tap callback invoked when a VRAM media sample crosses any pin edge.
+typedef void (*VcSampleGrabberFn)(
+    void*                  user_data,
+    int                    tap_index,
+    const char*            tap_label,
+    const VcGpuFrameView*  video_sample, // nullptr if audio-only tap
+    const VcGpuAudioView*  audio_sample  // nullptr if video-only tap
+);
+
+// Immutable VRAM blob handle (e.g. BUG mask, gx/gy gradient template, LUT) — zero /tmp files!
+typedef struct VcGpuBlobView {
+    const char* name;
+    const void* d_ptr;       // GPU device pointer managed by Host VramBlobPool
+    size_t      byte_size;
+    int         width;
+    int         height;
+    int         stride;
+    int         dtype;       // VcBlobDtype
+    int         device_id;
+} VcGpuBlobView;
 
 // Local crop + mask repaint request sent from a GPU plugin to the Host AI service
 typedef struct VcAiInpaintRequest {
@@ -59,7 +130,21 @@ typedef struct VcHostServices {
     void* user_data;
 } VcHostServices;
 
-// Multi-frame VRAM processing request passed from host to plugin.
+// ABI v2 Host callbacks: zero-copy VRAM template lookup + structured control-plane event emission.
+typedef int (*VcHostGetBlobFn)(void* user_data, const char* key, int device_id, VcGpuBlobView* out_blob);
+typedef int (*VcHostEmitEventFn)(void* user_data, const char* event_json);
+
+typedef struct VcHostServicesV2 {
+    uint32_t          struct_size;   // sizeof(VcHostServicesV2)
+    VcHostAiInpaintFn ai_inpaint;    // Preserved at identical offset to VcHostServices
+    void*             user_data;     // Host AI user_data
+    VcHostGetBlobFn   get_vram_blob; // Fetch immutable template/LUT directly from GPU VRAM
+    void*             blob_ctx;      // Opaque host pointer for get_vram_blob
+    VcHostEmitEventFn emit_event;    // Optional structured JSON event sink (-> SQLite)
+    void*             event_ctx;     // Opaque host pointer for emit_event
+} VcHostServicesV2;
+
+// Multi-frame VRAM processing request passed from host to plugin (ABI v1).
 // `window[center_idx]` is the current frame; indices < center_idx are past frames
 // and indices > center_idx are future frames (up to plugin's declared lookback/lookahead).
 typedef struct VcProcessRequest {
@@ -71,6 +156,20 @@ typedef struct VcProcessRequest {
     int device_id;
     const VcHostServices* host_services; // Optional host callbacks (nullptr if none registered)
 } VcProcessRequest;
+
+// ABI v2 multi-frame VRAM processing request (video + audio + VRAM blobs).
+typedef struct VcProcessRequestV2 {
+    uint32_t                struct_size;      // sizeof(VcProcessRequestV2)
+    const VcGpuFrameView*   video_window;
+    int                     video_window_len;
+    int                     video_center_idx;
+    VcGpuFrameView          video_output;
+    const VcGpuAudioView*   audio_in;         // nullptr when video-only
+    VcGpuAudioView*         audio_out;        // nullptr when audio passthrough
+    void*                   cuda_stream;      // cudaStream_t
+    int                     device_id;
+    const VcHostServicesV2* host_services;    // Always populated by ABI v2 host
+} VcProcessRequestV2;
 
 // Per-frame telemetry returned by a processor plugin.
 typedef struct VcProcessTelemetry {
@@ -100,6 +199,7 @@ typedef const VcPluginDescriptor* (*VcPluginDescribeFn)(void);
 typedef void* (*VcPluginCreateFn)(int device_id, const char* params_json);
 typedef void (*VcPluginResetFn)(void* instance);
 typedef int (*VcPluginProcessFn)(void* instance, const VcProcessRequest* req, VcProcessTelemetry* out_telemetry);
+typedef int (*VcPluginProcessV2Fn)(void* instance, const VcProcessRequestV2* req, VcProcessTelemetry* out_telemetry);
 typedef void (*VcPluginDestroyFn)(void* instance);
 
 #ifdef __cplusplus

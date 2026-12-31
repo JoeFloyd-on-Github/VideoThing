@@ -106,6 +106,7 @@ public:
     int64_t store_memory(const uint8_t* data, size_t size, const std::string& label, int prefer_storage_gpu = -1);
     int64_t store_chunks(const std::vector<std::vector<uint8_t>>& chunks, size_t total_size, const std::string& label, int prefer_storage_gpu = -1);
     std::shared_ptr<TieredMemoryBuffer> get(int64_t handle);
+    std::vector<std::pair<int64_t, std::shared_ptr<TieredMemoryBuffer>>> snapshot_all();
     bool release(int64_t handle);
     void release_all();
 

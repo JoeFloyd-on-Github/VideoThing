@@ -19,6 +19,19 @@ int64_t vidclean_ingest_file(const char* path, int prefer_storage_gpu);
 // Return JSON metadata for a resident buffer handle (caller must free with vidclean_free_string).
 char* vidclean_get_buffer_info(int64_t handle);
 
+// Return JSON list of ALL resident buffers in TieredVideoStore (for VRAM / DB Inspector).
+char* vidclean_list_buffers_json(void);
+
+// Audit strict SemVer major-version backwards compatibility across all loaded `.so` plugins.
+char* vidclean_audit_plugin_semver(void);
+
+// GPU VRAM Blob Pool C API (zero-disk template/LUT storage backed by SQLite BLOBs -> VRAM).
+int   vidclean_vram_blob_put(const char* key, const uint8_t* data, size_t byte_size, int width, int height, int stride, int dtype, int device_id);
+int   vidclean_vram_blob_has(const char* key, int device_id);
+int   vidclean_vram_blob_delete(const char* key);
+int   vidclean_vram_blob_clear_prefix(const char* prefix);
+char* vidclean_vram_blob_list_json(void);
+
 // Release a resident buffer from GPU VRAM / Host RAM. Returns 1 if released, 0 if not found.
 int vidclean_release_buffer(int64_t handle);
 

@@ -161,7 +161,25 @@ class ComdetectPluginRegistry:
         all_reports: list[DetectorReport] = []
         detector_runs: list[dict[str, Any]] = []
 
-        for spec in detector_specs:
+        # Create a V2 pipeline_runs record whenever SQLite is attached (req #11 & #12)
+        run_uid: str | None = None
+        if persist_reports and ctx.db is not None and hasattr(ctx.db, "create_pipeline_run"):
+            try:
+                run_uid = ctx.db.create_pipeline_run(
+                    run_kind="comdetect_scan",
+                    group_id=str(ctx.group_id or ""),
+                    config_snapshot={
+                        "detectors": detector_specs,
+                        "resolver_id": resolver_id,
+                        "resolver_version": resolver_version,
+                        "video_path": ctx.video_path,
+                    },
+                    gpu_id=int(ctx.gpu_id or 0),
+                )
+            except Exception:
+                run_uid = None
+
+        for stage_i, spec in enumerate(detector_specs):
             if ctx.cancel_check:
                 ctx.cancel_check()
             pid = str(spec.get("id", ""))
@@ -176,37 +194,83 @@ class ComdetectPluginRegistry:
             try:
                 reps = det.run(ctx) or []
                 all_reports.extend(reps)
+                el_ms = round((time.perf_counter() - dt0) * 1000.0, 3)
                 detector_runs.append({
                     "detector": desc.id,
                     "version": desc.version,
                     "report_count": len(reps),
-                    "elapsed_sec": round(time.perf_counter() - dt0, 3),
+                    "elapsed_sec": round(el_ms / 1000.0, 3),
                     "status": "ok",
                 })
+                if run_uid and ctx.db is not None and hasattr(ctx.db, "record_plugin_invocation"):
+                    ctx.db.record_plugin_invocation(
+                        run_uid=run_uid,
+                        stage_index=stage_i,
+                        plugin_family="analyzer_detector",
+                        plugin_id=desc.id,
+                        plugin_version=desc.version,
+                        params=ctx.params,
+                        status="completed",
+                        elapsed_ms=el_ms,
+                        summary={"report_count": len(reps)},
+                    )
             except Exception as exc:
+                el_ms = round((time.perf_counter() - dt0) * 1000.0, 3)
                 detector_runs.append({
                     "detector": desc.id,
                     "version": desc.version,
                     "report_count": 0,
-                    "elapsed_sec": round(time.perf_counter() - dt0, 3),
+                    "elapsed_sec": round(el_ms / 1000.0, 3),
                     "status": "error",
                     "error": str(exc),
                 })
+                if run_uid and ctx.db is not None and hasattr(ctx.db, "record_plugin_invocation"):
+                    ctx.db.record_plugin_invocation(
+                        run_uid=run_uid,
+                        stage_index=stage_i,
+                        plugin_family="analyzer_detector",
+                        plugin_id=desc.id,
+                        plugin_version=desc.version,
+                        params=ctx.params,
+                        status="failed",
+                        elapsed_ms=el_ms,
+                        summary={"error": str(exc)},
+                    )
             finally:
                 ctx.params = prev_params
 
+        rep_dicts = [r.to_dict() for r in all_reports]
         if persist_reports and ctx.db is not None and ctx.group_id:
             try:
-                ctx.db.save_comdetect_reports(ctx.group_id, [r.to_dict() for r in all_reports])
+                ctx.db.save_comdetect_reports(ctx.group_id, rep_dicts)
+                if run_uid and hasattr(ctx.db, "save_detector_evidence"):
+                    ctx.db.save_detector_evidence(run_uid=run_uid, group_id=ctx.group_id, reports=rep_dicts)
             except Exception as exc:
                 print(f"[comdetect_plugins] failed saving reports to DB: {exc}", flush=True)
 
+        rt0 = time.perf_counter()
         result = self.resolve_reports(
             all_reports,
             ctx,
             resolver_id=resolver_id,
             resolver_version=resolver_version,
+            run_uid=run_uid,
+            stage_index=len(detector_specs),
         )
+        if run_uid and ctx.db is not None and hasattr(ctx.db, "finish_pipeline_run"):
+            try:
+                ctx.db.finish_pipeline_run(
+                    run_uid,
+                    status="completed",
+                    summary={
+                        "breaks": len(result.get("commercials") or []),
+                        "reports": len(all_reports),
+                        "resolve_ms": round((time.perf_counter() - rt0) * 1000.0, 2),
+                    },
+                )
+            except Exception:
+                pass
+        result["run_uid"] = run_uid or ""
         result["detector_runs"] = detector_runs
         result["detector_report_count"] = len(all_reports)
         result["plugin_pipeline_elapsed_sec"] = round(time.perf_counter() - t0, 3)
@@ -219,12 +283,62 @@ class ComdetectPluginRegistry:
         *,
         resolver_id: str = "ad_resolver",
         resolver_version: str = "latest",
+        run_uid: str | None = None,
+        stage_index: int = 0,
     ) -> dict[str, Any]:
         """Run a resolver plugin on existing DetectorReports (zero video rescanning!)."""
         resolver = self.get_resolver(resolver_id, resolver_version)
         if resolver is None:
             raise RuntimeError(f"Commercial resolver plugin not found: {resolver_id}@{resolver_version}")
-        return resolver.resolve(reports, ctx)
+        desc = resolver.describe()
+        created_own_run = False
+        active_run_uid = run_uid
+        if not active_run_uid and ctx.db is not None and ctx.group_id and hasattr(ctx.db, "create_pipeline_run"):
+            try:
+                active_run_uid = ctx.db.create_pipeline_run(
+                    run_kind="re_resolve",
+                    group_id=str(ctx.group_id),
+                    config_snapshot={"resolver_id": desc.id, "resolver_version": desc.version, "params": ctx.params},
+                    gpu_id=int(ctx.gpu_id or 0),
+                )
+                created_own_run = True
+            except Exception:
+                active_run_uid = None
+        t0 = time.perf_counter()
+        out = resolver.resolve(reports, ctx)
+        el_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        if active_run_uid and ctx.db is not None:
+            try:
+                if hasattr(ctx.db, "record_plugin_invocation"):
+                    ctx.db.record_plugin_invocation(
+                        run_uid=active_run_uid,
+                        stage_index=stage_index,
+                        plugin_family="resolver",
+                        plugin_id=desc.id,
+                        plugin_version=desc.version,
+                        params=ctx.params,
+                        status="completed",
+                        elapsed_ms=el_ms,
+                        summary={"breaks": len(out.get("commercials") or []), "reports_in": len(reports)},
+                    )
+                if ctx.group_id and hasattr(ctx.db, "save_resolver_decisions"):
+                    ctx.db.save_resolver_decisions(
+                        run_uid=active_run_uid,
+                        group_id=str(ctx.group_id),
+                        resolver_id=desc.id,
+                        resolver_version=desc.version,
+                        commercials=list(out.get("commercials") or []),
+                    )
+                if created_own_run and hasattr(ctx.db, "finish_pipeline_run"):
+                    ctx.db.finish_pipeline_run(
+                        active_run_uid,
+                        status="completed",
+                        summary={"breaks": len(out.get("commercials") or []), "resolve_ms": el_ms},
+                    )
+            except Exception:
+                pass
+        out["run_uid"] = active_run_uid or ""
+        return out
 
 
 _GLOBAL_REGISTRY: ComdetectPluginRegistry | None = None

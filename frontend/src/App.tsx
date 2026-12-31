@@ -5,6 +5,7 @@ import {
   AudioWaveform,
   CheckCircle2,
   Cpu,
+  Database,
   Download,
   FileText,
   Film,
@@ -23,13 +24,14 @@ import {
 } from 'lucide-react';
 import AddGroupModal from './AddGroupModal';
 import CommercialArchivePanel from './CommercialArchivePanel';
+import DbInspectorPanel from './DbInspectorPanel';
 import PluginChainBuilder, {
   type ChainValidation,
   type PluginChainStep,
   type PluginInfo,
 } from './PluginChainBuilder';
 
-type TabId = 'commercials' | 'processing' | 'output' | 'lipsync' | 'diagnostics' | 'ad_archive';
+type TabId = 'commercials' | 'processing' | 'output' | 'lipsync' | 'diagnostics' | 'ad_archive' | 'inspector';
 
 interface GroupSummary {
   group_id: string;
@@ -1766,9 +1768,10 @@ export default function App() {
                     ['output', '4. Remaster & Output', Cpu],
                     ['lipsync', '5. Lip-Sync Report', AudioWaveform],
                     ['ad_archive', '6. Ad Archive', FileText],
+                    ['inspector', '7. DB Inspector', Database],
                   ] as const
                 ).map(([id, label, Icon]) => {
-                  const lockedByScan = isScanning && id !== 'commercials' && id !== 'ad_archive';
+                  const lockedByScan = isScanning && id !== 'commercials' && id !== 'ad_archive' && id !== 'inspector';
                   return (
                     <button
                       key={id}
@@ -3382,6 +3385,9 @@ export default function App() {
 
             {/* TAB 6: COMMERCIAL ARCHIVE (AI SUMMARIES, TRANSCRIPTS & AIRINGS) */}
             {tab === 'ad_archive' && <CommercialArchivePanel onStatusMessage={setBusyMsg} />}
+
+            {/* TAB 7: V2 DATABASE & RUNTIME INSPECTOR */}
+            {tab === 'inspector' && <DbInspectorPanel groupId={group?.group_id} />}
           </div>
         ) : (
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 12, color: '#94a3b8' }}>

@@ -61,6 +61,43 @@ class GpuVideoStore:
             lib.vidclean_get_buffer_info.argtypes = [ctypes.c_int64]
             lib.vidclean_get_buffer_info.restype = ctypes.c_void_p
 
+            if hasattr(lib, "vidclean_list_buffers_json"):
+                lib.vidclean_list_buffers_json.argtypes = []
+                lib.vidclean_list_buffers_json.restype = ctypes.c_void_p
+
+            if hasattr(lib, "vidclean_audit_plugin_semver"):
+                lib.vidclean_audit_plugin_semver.argtypes = []
+                lib.vidclean_audit_plugin_semver.restype = ctypes.c_void_p
+
+            if hasattr(lib, "vidclean_vram_blob_put"):
+                lib.vidclean_vram_blob_put.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ]
+                lib.vidclean_vram_blob_put.restype = ctypes.c_int
+
+            if hasattr(lib, "vidclean_vram_blob_has"):
+                lib.vidclean_vram_blob_has.argtypes = [ctypes.c_char_p, ctypes.c_int]
+                lib.vidclean_vram_blob_has.restype = ctypes.c_int
+
+            if hasattr(lib, "vidclean_vram_blob_delete"):
+                lib.vidclean_vram_blob_delete.argtypes = [ctypes.c_char_p]
+                lib.vidclean_vram_blob_delete.restype = ctypes.c_int
+
+            if hasattr(lib, "vidclean_vram_blob_clear_prefix"):
+                lib.vidclean_vram_blob_clear_prefix.argtypes = [ctypes.c_char_p]
+                lib.vidclean_vram_blob_clear_prefix.restype = ctypes.c_int
+
+            if hasattr(lib, "vidclean_vram_blob_list_json"):
+                lib.vidclean_vram_blob_list_json.argtypes = []
+                lib.vidclean_vram_blob_list_json.restype = ctypes.c_void_p
+
             lib.vidclean_release_buffer.argtypes = [ctypes.c_int64]
             lib.vidclean_release_buffer.restype = ctypes.c_int
 
@@ -838,3 +875,62 @@ class GpuVideoStore:
         for h in to_release:
             self.release_handle(h)
         return len(to_release)
+
+    # ------------------------------------------------------------------
+    # VidClean V2: VRAM Blob Pool, Buffer Telemetry & SemVer Audit
+    # ------------------------------------------------------------------
+    def list_resident_buffers(self) -> dict[str, Any]:
+        if not self._lib or not hasattr(self._lib, "vidclean_list_buffers_json"):
+            return {"count": 0, "total_vram_bytes": 0, "total_ram_bytes": 0, "buffers": []}
+        return self._take_json_ptr(self._lib.vidclean_list_buffers_json())
+
+    def audit_plugin_semver(self) -> dict[str, Any]:
+        if not self._lib or not hasattr(self._lib, "vidclean_audit_plugin_semver"):
+            return {"ok": True, "checked_pairs": 0, "total_plugins": 0, "violations": []}
+        return self._take_json_ptr(self._lib.vidclean_audit_plugin_semver())
+
+    def vram_blob_put(
+        self,
+        key: str,
+        raw_bytes: bytes | bytearray | memoryview,
+        *,
+        width: int = 0,
+        height: int = 0,
+        stride: int = 0,
+        dtype: int = 0,
+        device_id: int = 0,
+    ) -> bool:
+        if not self._lib or not hasattr(self._lib, "vidclean_vram_blob_put") or not raw_bytes:
+            return False
+        b = bytes(raw_bytes)
+        arr = (ctypes.c_uint8 * len(b)).from_buffer_copy(b)
+        return bool(self._lib.vidclean_vram_blob_put(
+            key.encode("utf-8"),
+            arr,
+            ctypes.c_size_t(len(b)),
+            ctypes.c_int(int(width)),
+            ctypes.c_int(int(height)),
+            ctypes.c_int(int(stride)),
+            ctypes.c_int(int(dtype)),
+            ctypes.c_int(int(device_id)),
+        ))
+
+    def vram_blob_has(self, key: str, device_id: int = -1) -> bool:
+        if not self._lib or not hasattr(self._lib, "vidclean_vram_blob_has"):
+            return False
+        return bool(self._lib.vidclean_vram_blob_has(key.encode("utf-8"), ctypes.c_int(int(device_id))))
+
+    def vram_blob_delete(self, key: str) -> bool:
+        if not self._lib or not hasattr(self._lib, "vidclean_vram_blob_delete"):
+            return False
+        return bool(self._lib.vidclean_vram_blob_delete(key.encode("utf-8")))
+
+    def vram_blob_clear_prefix(self, prefix: str) -> int:
+        if not self._lib or not hasattr(self._lib, "vidclean_vram_blob_clear_prefix"):
+            return 0
+        return int(self._lib.vidclean_vram_blob_clear_prefix(prefix.encode("utf-8")))
+
+    def vram_blob_list(self) -> dict[str, Any]:
+        if not self._lib or not hasattr(self._lib, "vidclean_vram_blob_list_json"):
+            return {"count": 0, "total_bytes": 0, "blobs": []}
+        return self._take_json_ptr(self._lib.vidclean_vram_blob_list_json())

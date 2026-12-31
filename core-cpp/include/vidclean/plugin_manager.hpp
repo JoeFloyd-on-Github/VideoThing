@@ -5,11 +5,13 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vidclean {
 
 struct PluginInfo {
+    uint32_t abi_version = VIDCLEAN_PLUGIN_ABI_VERSION_1;
     std::string id;
     std::string version;
     std::string display_name;
@@ -45,6 +47,7 @@ struct LoadedPlugin {
     VcPluginCreateFn create_fn = nullptr;
     VcPluginResetFn reset_fn = nullptr;
     VcPluginProcessFn process_fn = nullptr;
+    VcPluginProcessV2Fn process_v2_fn = nullptr;
     VcPluginDestroyFn destroy_fn = nullptr;
 };
 
@@ -75,21 +78,59 @@ public:
     ChainValidationResult validate_chain(const std::vector<PluginChainStep>& chain) const;
     std::string validate_chain_json(const std::string& chain_json) const;
 
+    // Audit strict SemVer major-version backwards compatibility across all loaded `.so` plugins.
+    std::string audit_semver_compatibility_json() const;
+
     static std::vector<PluginChainStep> parse_chain_json(const std::string& chain_json);
     static std::string default_plugin_dir();
 
-    // Register / query bidirectional Host AI service callback for plugins
+    // Register / query bidirectional Host AI & VRAM Blob service callbacks for plugins (ABI v1 & v2)
     void set_ai_inpaint_callback(VcHostAiInpaintFn cb, void* user_data);
     const VcHostServices* host_services() const;
+    const VcHostServicesV2* host_services_v2() const;
+
+    // GPU VRAM Blob Pool (replaces `/tmp/*.bin` template sidecars with zero-disk VRAM storage)
+    bool vram_blob_put(
+        const std::string& key,
+        const void* host_data,
+        size_t byte_size,
+        int width,
+        int height,
+        int stride,
+        int dtype,
+        int device_id
+    );
+    bool vram_blob_get(const std::string& key, int device_id, VcGpuBlobView* out_blob) const;
+    bool vram_blob_has(const std::string& key, int device_id = -1) const;
+    bool vram_blob_delete(const std::string& key);
+    int  vram_blob_clear_prefix(const std::string& prefix);
+    void vram_blob_clear_all();
+    std::string vram_blob_list_json() const;
 
 private:
-    PluginManager() = default;
-    ~PluginManager() = default;
+    struct VramBlobRecord {
+        std::string key;
+        void* d_ptr = nullptr;
+        size_t byte_size = 0;
+        int width = 0;
+        int height = 0;
+        int stride = 0;
+        int dtype = 0;
+        int device_id = 0;
+    };
+
+    PluginManager();
+    ~PluginManager();
+
+    static int host_get_blob_trampoline(void* user_data, const char* key, int device_id, VcGpuBlobView* out_blob);
 
     mutable std::mutex mu_;
+    mutable std::mutex blob_mu_;
     std::vector<LoadedPlugin> plugins_;
+    std::unordered_map<std::string, VramBlobRecord> vram_blobs_;
     bool discovered_ = false;
     VcHostServices host_services_{sizeof(VcHostServices), nullptr, nullptr};
+    VcHostServicesV2 host_services_v2_{sizeof(VcHostServicesV2), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 };
 
 // Executes a validated chain of versioned GPU processor plugins purely in GPU VRAM.
