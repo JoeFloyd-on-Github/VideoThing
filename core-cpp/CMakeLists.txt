@@ -39,6 +39,7 @@ if(VIDCLEAN_ENABLE_CUDA)
         cuda/tiered_memory.cu
         cuda/remaster_kernels.cu
         cuda/banner_scan_kernels.cu
+        cuda/logo_learn_kernels.cu
         src/comdetect.cpp
         src/diagnostics.cpp
         src/gpu_remaster.cpp
@@ -98,6 +99,8 @@ if(VIDCLEAN_ENABLE_CUDA)
     add_vidclean_cuda_plugin(vc_bug_removal_v2 plugins/bug_removal_v2.cu)
     add_vidclean_cuda_plugin(vc_bug_removal_v3 plugins/bug_removal_v3.cu)
     add_vidclean_cuda_plugin(vc_bug_removal_v4 plugins/bug_removal_v4.cu)
+    add_vidclean_cuda_plugin(vc_bug_removal_v5 plugins/bug_removal_v5.cu)
+    add_vidclean_cuda_plugin(vc_banner_removal_v1 plugins/banner_removal_v1.cu)
 endif()
 
 add_executable(vidclean-core ${CORE_SOURCES})

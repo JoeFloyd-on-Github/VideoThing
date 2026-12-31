@@ -86,6 +86,25 @@ class GpuVideoStore:
                 lib.vidclean_vram_blob_has.argtypes = [ctypes.c_char_p, ctypes.c_int]
                 lib.vidclean_vram_blob_has.restype = ctypes.c_int
 
+            if hasattr(lib, "vidclean_vram_blob_read"):
+                lib.vidclean_vram_blob_read.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                ]
+                lib.vidclean_vram_blob_read.restype = ctypes.c_int64
+
+            if hasattr(lib, "vidclean_learn_corner_templates_vram"):
+                lib.vidclean_learn_corner_templates_vram.argtypes = [
+                    ctypes.c_int64,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ]
+                lib.vidclean_learn_corner_templates_vram.restype = ctypes.c_void_p
+
             if hasattr(lib, "vidclean_vram_blob_delete"):
                 lib.vidclean_vram_blob_delete.argtypes = [ctypes.c_char_p]
                 lib.vidclean_vram_blob_delete.restype = ctypes.c_int
@@ -481,15 +500,27 @@ class GpuVideoStore:
                 params = dict(st_copy.get("params") or {})
                 if not params.get("bug_hints"):
                     try:
-                        from .logo_detect import BUG_DETECT_LIB_VERSION
+                        from .logo_detect import BUG_DETECT_LIB_VERSION, prepare_bug_hints_for_video
                         from .template_store import load_or_hydrate_stream_templates, make_stream_template_key
                         skey = make_stream_template_key(video_path, size_bytes, lib_version=BUG_DETECT_LIB_VERSION)
                         hints = load_or_hydrate_stream_templates(skey, template_kind="corner_bug", compute_gpu=compute_gpu)
-                        if not hints and bool(params.get("learn_if_missing", False)):
-                            from .logo_detect import prepare_bug_hints_for_video
+                        if not hints and bool(params.get("learn_if_missing", True)):
                             hints = prepare_bug_hints_for_video(video_path, compute_gpu=compute_gpu)
                         if hints:
                             params["bug_hints"] = hints
+                    except Exception:
+                        pass
+                st_copy["params"] = params
+            elif st_copy.get("id") == "banner_removal":
+                params = dict(st_copy.get("params") or {})
+                if not params.get("banner_hints") and not params.get("bug_hints"):
+                    try:
+                        from .logo_detect import BUG_DETECT_LIB_VERSION
+                        from .template_store import load_or_hydrate_stream_templates, make_stream_template_key
+                        skey = make_stream_template_key(video_path, size_bytes, lib_version=BUG_DETECT_LIB_VERSION)
+                        bhints = load_or_hydrate_stream_templates(skey, template_kind="banner_experimental", compute_gpu=compute_gpu)
+                        if bhints:
+                            params["banner_hints"] = bhints
                     except Exception:
                         pass
                 st_copy["params"] = params
@@ -562,15 +593,27 @@ class GpuVideoStore:
                 params = dict(st_copy.get("params") or {})
                 if not params.get("bug_hints"):
                     try:
-                        from .logo_detect import BUG_DETECT_LIB_VERSION
+                        from .logo_detect import BUG_DETECT_LIB_VERSION, prepare_bug_hints_for_video
                         from .template_store import load_or_hydrate_stream_templates, make_stream_template_key
                         skey = make_stream_template_key(video_path, size_bytes, lib_version=BUG_DETECT_LIB_VERSION)
                         hints = load_or_hydrate_stream_templates(skey, template_kind="corner_bug", compute_gpu=compute_gpu)
-                        if not hints and bool(params.get("learn_if_missing", False)):
-                            from .logo_detect import prepare_bug_hints_for_video
+                        if not hints and bool(params.get("learn_if_missing", True)):
                             hints = prepare_bug_hints_for_video(video_path, compute_gpu=compute_gpu)
                         if hints:
                             params["bug_hints"] = hints
+                    except Exception:
+                        pass
+                st_copy["params"] = params
+            elif st_copy.get("id") == "banner_removal":
+                params = dict(st_copy.get("params") or {})
+                if not params.get("banner_hints") and not params.get("bug_hints"):
+                    try:
+                        from .logo_detect import BUG_DETECT_LIB_VERSION
+                        from .template_store import load_or_hydrate_stream_templates, make_stream_template_key
+                        skey = make_stream_template_key(video_path, size_bytes, lib_version=BUG_DETECT_LIB_VERSION)
+                        bhints = load_or_hydrate_stream_templates(skey, template_kind="banner_experimental", compute_gpu=compute_gpu)
+                        if bhints:
+                            params["banner_hints"] = bhints
                     except Exception:
                         pass
                 st_copy["params"] = params
@@ -1001,6 +1044,40 @@ class GpuVideoStore:
         if not self._lib or not hasattr(self._lib, "vidclean_vram_blob_has"):
             return False
         return bool(self._lib.vidclean_vram_blob_has(key.encode("utf-8"), ctypes.c_int(int(device_id))))
+
+    def vram_blob_read(self, key: str, device_id: int = -1) -> bytes | None:
+        if not self._lib or not hasattr(self._lib, "vidclean_vram_blob_read"):
+            return None
+        kb = key.encode("utf-8")
+        sz = int(self._lib.vidclean_vram_blob_read(kb, ctypes.c_int(int(device_id)), None, ctypes.c_size_t(0)))
+        if sz <= 0:
+            return None
+        buf = (ctypes.c_uint8 * sz)()
+        got = int(self._lib.vidclean_vram_blob_read(kb, ctypes.c_int(int(device_id)), buf, ctypes.c_size_t(sz)))
+        if got != sz:
+            return None
+        return bytes(memoryview(buf))
+
+    def learn_corner_templates_vram(
+        self,
+        handle: int,
+        stream_key: str,
+        approved_boxes: list[tuple[int, int, int, int]] | None = None,
+        compute_gpu: int = 0,
+        num_samples: int = 48,
+    ) -> dict[str, Any]:
+        """Run fast GPU CUDA corner BUG template learner directly on a VRAM-resident stream."""
+        if not self._lib or not hasattr(self._lib, "vidclean_learn_corner_templates_vram"):
+            return {"ok": False, "error": "unavailable"}
+        boxes_json = json.dumps([[int(a), int(b), int(c), int(d)] for a, b, c, d in (approved_boxes or [])]).encode("utf-8")
+        ptr = self._lib.vidclean_learn_corner_templates_vram(
+            ctypes.c_int64(int(handle)),
+            str(stream_key).encode("utf-8"),
+            boxes_json,
+            ctypes.c_int(int(compute_gpu)),
+            ctypes.c_int(int(num_samples)),
+        )
+        return self._take_json_ptr(ptr)
 
     def vram_blob_delete(self, key: str) -> bool:
         if not self._lib or not hasattr(self._lib, "vidclean_vram_blob_delete"):

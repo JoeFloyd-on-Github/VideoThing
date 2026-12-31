@@ -157,6 +157,25 @@ bool PluginManager::vram_blob_get(const std::string& key, int device_id, VcGpuBl
     return true;
 }
 
+int64_t PluginManager::vram_blob_read(const std::string& key, int device_id, void* host_dst, size_t max_bytes) const {
+    if (key.empty()) return -1;
+    std::lock_guard<std::mutex> lk(blob_mu_);
+    auto it = vram_blobs_.find(key);
+    if (it == vram_blobs_.end() || !it->second.d_ptr) return -1;
+    if (device_id >= 0 && it->second.device_id != device_id) return -1;
+    size_t sz = it->second.byte_size;
+    if (!host_dst || max_bytes == 0) {
+        return static_cast<int64_t>(sz);
+    }
+    if (max_bytes < sz) return -1;
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    cudaSetDevice(it->second.device_id);
+    cudaError_t err = cudaMemcpy(host_dst, it->second.d_ptr, sz, cudaMemcpyDeviceToHost);
+    if (prev_dev != it->second.device_id) cudaSetDevice(prev_dev);
+    return (err == cudaSuccess) ? static_cast<int64_t>(sz) : -1;
+}
+
 bool PluginManager::vram_blob_has(const std::string& key, int device_id) const {
     std::lock_guard<std::mutex> lk(blob_mu_);
     auto it = vram_blobs_.find(key);

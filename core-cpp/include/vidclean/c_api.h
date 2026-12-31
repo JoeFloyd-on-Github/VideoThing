@@ -212,6 +212,18 @@ int vidclean_eval_raw_get_tap_frame_bgr(
     uint8_t* h_bgr_dst
 );
 
+// Read bytes of a VRAM blob back to host (pass host_dst=nullptr to query exact byte size).
+int64_t vidclean_vram_blob_read(const char* key, int device_id, void* host_dst, size_t max_bytes);
+
+// Fast GPU CUDA corner BUG template learner (stores blobs directly into GPU VRAM Blob Pool).
+char* vidclean_learn_corner_templates_vram(
+    int64_t handle,
+    const char* stream_key,
+    const char* approved_boxes_json,
+    int compute_gpu,
+    int num_samples
+);
+
 // Free a JSON string allocated by libvidclean_core.so.
 void vidclean_free_string(char* ptr);
 

@@ -25,6 +25,9 @@ import sys
 from pathlib import Path
 
 _REPO = Path(__file__).resolve().parents[1]
+_VENV_PY = _REPO / ".venv" / "bin" / "python"
+if _VENV_PY.exists() and Path(sys.executable).resolve() != _VENV_PY.resolve():
+    os.execv(str(_VENV_PY), [str(_VENV_PY), __file__, *sys.argv[1:]])
 for p in (str(_REPO / "ai-workers"), str(_REPO / "backend")):
     if p not in sys.path:
         sys.path.insert(0, p)

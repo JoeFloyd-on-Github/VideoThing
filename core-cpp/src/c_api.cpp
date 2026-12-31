@@ -3,6 +3,7 @@
 #include "vidclean/commercial_kernels.hpp"
 #include "vidclean/diagnostics.hpp"
 #include "vidclean/gpu_remaster.hpp"
+#include "vidclean/logo_learn.hpp"
 #include "vidclean/plugin_manager.hpp"
 #include "vidclean/tiered_memory.hpp"
 
@@ -107,6 +108,35 @@ int vidclean_vram_blob_put(
 int vidclean_vram_blob_has(const char* key, int device_id) {
     if (!key) return 0;
     return vidclean::PluginManager::instance().vram_blob_has(std::string(key), device_id) ? 1 : 0;
+}
+
+int64_t vidclean_vram_blob_read(const char* key, int device_id, void* host_dst, size_t max_bytes) {
+    if (!key) return -1;
+    return vidclean::PluginManager::instance().vram_blob_read(std::string(key), device_id, host_dst, max_bytes);
+}
+
+char* vidclean_learn_corner_templates_vram(
+    int64_t handle,
+    const char* stream_key,
+    const char* approved_boxes_json,
+    int compute_gpu,
+    int num_samples
+) {
+    auto buf = vidclean::TieredVideoStore::instance().get(handle);
+    if (!buf) {
+        return dup_cstr(json({{"ok", false}, {"error", "Invalid VRAM buffer handle"}}).dump());
+    }
+    try {
+        return dup_cstr(vidclean::learn_corner_templates_vram_json(
+            *buf,
+            stream_key ? std::string(stream_key) : std::string("stream"),
+            approved_boxes_json ? std::string(approved_boxes_json) : std::string("[]"),
+            compute_gpu,
+            num_samples > 0 ? num_samples : 48
+        ));
+    } catch (const std::exception& e) {
+        return dup_cstr(json({{"ok", false}, {"error", e.what()}}).dump());
+    }
 }
 
 int vidclean_vram_blob_delete(const char* key) {

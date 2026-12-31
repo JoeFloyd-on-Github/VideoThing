@@ -101,6 +101,7 @@ public:
         int device_id
     );
     bool vram_blob_get(const std::string& key, int device_id, VcGpuBlobView* out_blob) const;
+    int64_t vram_blob_read(const std::string& key, int device_id, void* host_dst, size_t max_bytes) const;
     bool vram_blob_has(const std::string& key, int device_id = -1) const;
     bool vram_blob_delete(const std::string& key);
     int  vram_blob_clear_prefix(const std::string& prefix);
