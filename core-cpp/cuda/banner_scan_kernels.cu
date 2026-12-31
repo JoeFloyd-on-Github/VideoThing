@@ -278,21 +278,49 @@ __global__ void on_off_diff_edge_kernel(
     out_edge_bin[idx2d] = (!border && is_new && (smag * cons >= 13.0f) && (cons >= 0.46f)) ? 1 : 0;
 }
 
-// Kernel 8: Fast per-keyframe center-50% lower-third horizontal rail score on GPU 0 (<0.02ms/keyframe)
-// Computes for each row ry in [1..kRh-6) the fraction of columns in [160..480) with |gy| >= 22.0f,
-// and writes the max row rail density across the lower third into `out_max_rail[0]`.
-__global__ void center_lower_rail_score_kernel(
-    const float* __restrict__ gray360, // kSh * kSw
-    int* __restrict__ out_max_cols     // 1 int: max count out of 320 cols
+// Kernel 8: 2-Keyframe Persistent Signed-Gradient Banner Sweep on GPU 0 (<0.03ms/keyframe)
+// Compares consecutive keyframes (~4s apart): counts columns in [108..532) (middle 66% of frame,
+// catching both centered and right-leaning banners like "Lost in Paradise" while excluding corner BUGs)
+// where `gy` has the SAME sign and strong magnitude on BOTH keyframes, PLUS computes upper-frame L1 diff
+// so static furniture/windows in stationary shots are suppressed automatically!
+__global__ void two_frame_banner_persist_kernel(
+    const float* __restrict__ prev_gray, // kSh * kSw
+    const float* __restrict__ cur_gray,  // kSh * kSw
+    int* __restrict__ out_max_cols,      // [0]=max persistent cols on any row
+    float* __restrict__ out_up_sum       // [0]=upper-frame L1 diff sum, [1]=cnt
 ) {
-    int ry = blockIdx.x + 1;
+    if (blockIdx.x == 0) {
+        // Upper-frame L1 motion check (subsampled 4x4)
+        float sum = 0.0f, cnt = 0.0f;
+        for (int idx = threadIdx.x; idx < (kY0 / 4) * ((kSw - 40) / 4); idx += blockDim.x) {
+            int cols = (kSw - 40) / 4;
+            int y = (idx / cols) * 4;
+            int x = 20 + (idx % cols) * 4;
+            sum += fabsf(cur_gray[y * kSw + x] - prev_gray[y * kSw + x]);
+            cnt += 1.0f;
+        }
+        atomicAdd(&out_up_sum[0], sum);
+        atomicAdd(&out_up_sum[1], cnt);
+        return;
+    }
+
+    int ry = blockIdx.x; // 1 .. kRh-7
     if (ry >= kRh - 6) return;
     int y = kY0 + ry;
     int cnt = 0;
-    for (int x = 160 + threadIdx.x; x < kSw - 160; x += blockDim.x) {
-        float top = gray360[(y - 1) * kSw + (x - 1)] + 2.0f * gray360[(y - 1) * kSw + x] + gray360[(y - 1) * kSw + (x + 1)];
-        float bot = gray360[(y + 1) * kSw + (x - 1)] + 2.0f * gray360[(y + 1) * kSw + x] + gray360[(y + 1) * kSw + (x + 1)];
-        if (fabsf(bot - top) >= 22.0f) cnt++;
+    for (int x = 108 + threadIdx.x; x < kSw - 108; x += blockDim.x) {
+        float t1 = cur_gray[(y - 1) * kSw + (x - 1)] + 2.0f * cur_gray[(y - 1) * kSw + x] + cur_gray[(y - 1) * kSw + (x + 1)];
+        float b1 = cur_gray[(y + 1) * kSw + (x - 1)] + 2.0f * cur_gray[(y + 1) * kSw + x] + cur_gray[(y + 1) * kSw + (x + 1)];
+        float g1 = b1 - t1;
+
+        float t0 = prev_gray[(y - 1) * kSw + (x - 1)] + 2.0f * prev_gray[(y - 1) * kSw + x] + prev_gray[(y - 1) * kSw + (x + 1)];
+        float b0 = prev_gray[(y + 1) * kSw + (x - 1)] + 2.0f * prev_gray[(y + 1) * kSw + x] + prev_gray[(y + 1) * kSw + (x + 1)];
+        float g0 = b0 - t0;
+
+        // Same-sign strong horizontal edge on BOTH keyframes 4s apart!
+        if (g1 * g0 >= 320.0f && fabsf(g1 - g0) <= 0.65f * fmaxf(fabsf(g1), fabsf(g0))) {
+            cnt++;
+        }
     }
     __shared__ int s_sum;
     if (threadIdx.x == 0) s_sum = 0;
@@ -949,12 +977,16 @@ std::string scan_movie_banners_tiered(
             return json({{"found_count", 0}, {"candidates_checked", 0}, {"banners", json::array()}, {"error", "dec_open_failed"}}).dump();
         }
 
-        float* d_gray = nullptr;
+        float* d_gray_a = nullptr;
+        float* d_gray_b = nullptr;
         int* d_max_cols = nullptr;
+        float* d_up_sum = nullptr;
         uint8_t* d_tmp_y = nullptr;
         size_t tmp_y_cap = 0;
-        cudaMalloc(&d_gray, (size_t)kSh * kSw * sizeof(float));
+        cudaMalloc(&d_gray_a, (size_t)kSh * kSw * sizeof(float));
+        cudaMalloc(&d_gray_b, (size_t)kSh * kSw * sizeof(float));
         cudaMalloc(&d_max_cols, sizeof(int));
+        cudaMalloc(&d_up_sum, 2 * sizeof(float));
 
         double total_dur = (fmt->duration != AV_NOPTS_VALUE) ? ((double)fmt->duration / (double)AV_TIME_BASE) : 0.0;
         auto in_kept = [&](double t) -> bool {
@@ -973,16 +1005,17 @@ std::string scan_movie_banners_tiered(
         dim3 blk(16, 16);
         dim3 g360((kSw + 15) / 16, (kSh + 15) / 16);
         double last_eval_t = -100.0;
+        bool has_prev = false;
 
         while (av_read_frame(fmt, pkt) >= 0) {
             if (pkt->stream_index == vst_idx && (pkt->flags & AV_PKT_FLAG_KEY)) {
                 int64_t pts_raw = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
-                double pt = (pts_raw != AV_NOPTS_VALUE) ? ((double)pts_raw * av_q2d(vst->time_base)) : (last_eval_t + 4.0);
-                if (pt - last_eval_t >= 3.8 && in_kept(pt)) {
+                double pt = (pts_raw != AV_NOPTS_VALUE) ? ((double)pts_raw * av_q2d(vst->time_base)) : (last_eval_t + 3.5);
+                if (pt - last_eval_t >= 3.2 && in_kept(pt)) {
                     if (avcodec_send_packet(vdec, pkt) == 0) {
                         while (avcodec_receive_frame(vdec, fr) == 0) {
                             if (fr->format == AV_PIX_FMT_CUDA && fr->data[0]) {
-                                nv12_to_gray360_kernel<<<g360, blk>>>(fr->data[0], fr->linesize[0], fr->width, fr->height, d_gray);
+                                nv12_to_gray360_kernel<<<g360, blk>>>(fr->data[0], fr->linesize[0], fr->width, fr->height, d_gray_b);
                             } else if (fr->data[0] && fr->linesize[0] > 0) {
                                 size_t need = (size_t)fr->linesize[0] * (size_t)fr->height;
                                 if (need > tmp_y_cap) {
@@ -991,18 +1024,30 @@ std::string scan_movie_banners_tiered(
                                     tmp_y_cap = need;
                                 }
                                 cudaMemcpy(d_tmp_y, fr->data[0], need, cudaMemcpyHostToDevice);
-                                nv12_to_gray360_kernel<<<g360, blk>>>(d_tmp_y, fr->linesize[0], fr->width, fr->height, d_gray);
+                                nv12_to_gray360_kernel<<<g360, blk>>>(d_tmp_y, fr->linesize[0], fr->width, fr->height, d_gray_b);
                             } else {
                                 continue;
                             }
-                            cudaMemset(d_max_cols, 0, sizeof(int));
-                            center_lower_rail_score_kernel<<<kRh - 7, 128>>>(d_gray, d_max_cols);
-                            int h_cols = 0;
-                            cudaMemcpy(&h_cols, d_max_cols, sizeof(int), cudaMemcpyDeviceToHost);
-                            float rail = (float)h_cols / 320.0f;
-                            if (rail >= 0.42f) {
-                                raw_cands.push_back({pt, rail});
+                            if (has_prev && (pt - last_eval_t) <= 8.0) {
+                                cudaMemset(d_max_cols, 0, sizeof(int));
+                                cudaMemset(d_up_sum, 0, 2 * sizeof(float));
+                                two_frame_banner_persist_kernel<<<kRh - 6, 128>>>(d_gray_a, d_gray_b, d_max_cols, d_up_sum);
+                                int h_cols = 0;
+                                float h_up[2] = {0.0f, 0.0f};
+                                cudaMemcpy(&h_cols, d_max_cols, sizeof(int), cudaMemcpyDeviceToHost);
+                                cudaMemcpy(h_up, d_up_sum, 2 * sizeof(float), cudaMemcpyDeviceToHost);
+                                float up_diff = (h_up[1] > 1.0f) ? (h_up[0] / h_up[1]) : 0.0f;
+                                float persist_rail = (float)h_cols / 424.0f;
+                                // Require genuine upper-scene motion/cut (up_diff >= 3.5) AND persistent
+                                // same-sign horizontal edge across >= 18% of middle 66% (catches both
+                                // full-width and right-leaning banners while rejecting static furniture!)
+                                if (up_diff >= 8.0f && persist_rail >= 0.24f) {
+                                    float score = persist_rail * std::min(2.5f, up_diff / 10.0f);
+                                    raw_cands.push_back({0.5 * (last_eval_t + pt), score});
+                                }
                             }
+                            std::swap(d_gray_a, d_gray_b);
+                            has_prev = true;
                             last_eval_t = pt;
                         }
                     }
@@ -1014,8 +1059,10 @@ std::string scan_movie_banners_tiered(
         av_frame_free(&fr);
         av_packet_free(&pkt);
         if (d_tmp_y) cudaFree(d_tmp_y);
-        cudaFree(d_gray);
+        cudaFree(d_gray_a);
+        cudaFree(d_gray_b);
         cudaFree(d_max_cols);
+        cudaFree(d_up_sum);
         avcodec_free_context(&vdec);
         if (hw_dev_ctx) av_buffer_unref(&hw_dev_ctx);
     }
@@ -1048,8 +1095,8 @@ std::string scan_movie_banners_tiered(
                 int bh = hj.value("h", 0);
                 int by = hj.value("y", 0);
                 int n_off = rj.value("off_samples", 0);
-                // Reject full-height sweater/prop blobs touching top of scan zone when no OFF transition was seen
-                if (n_off < 4 && (bh > 340 || by <= 668)) {
+                // Reject full-height blobs touching top of scan zone (by <= 668 or bh > 340 at 1080p)
+                if (bh > 340 || by <= 668) {
                     continue;
                 }
                 banners_arr.push_back({

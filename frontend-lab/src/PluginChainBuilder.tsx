@@ -3,7 +3,7 @@ import React from 'react';
 export interface PluginParamSchema {
   name: string;
   label?: string;
-  type: 'number' | 'boolean' | 'select' | 'string';
+  type: 'number' | 'float' | 'int' | 'boolean' | 'select' | 'string';
   default: unknown;
   min?: number;
   max?: number;
@@ -338,6 +338,8 @@ export default function PluginChainBuilder({
                               i === idx ? { ...s, params: { ...s.params, [sc.name]: newVal } } : s,
                             ),
                           );
+                        const isNumeric = sc.type === 'number' || sc.type === 'float' || sc.type === 'int';
+                        const isBinaryToggle = isNumeric && sc.min === 0 && sc.max === 1 && sc.step === 1;
                         return (
                           <div key={sc.name} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                             <label
@@ -346,19 +348,41 @@ export default function PluginChainBuilder({
                                 color: '#cbd5e1',
                                 display: 'flex',
                                 justifyContent: 'space-between',
+                                alignItems: 'center',
                               }}
+                              title={sc.description}
                             >
                               <span>{sc.label || sc.name}</span>
-                              <span className="mono">{String(val)}</span>
+                              {isBinaryToggle ? (
+                                <button
+                                  type="button"
+                                  onClick={() => updateParam(Number(val) > 0.5 ? 0 : 1)}
+                                  className="mono"
+                                  style={{
+                                    fontSize: 10.5,
+                                    padding: '1px 8px',
+                                    borderRadius: 4,
+                                    cursor: 'pointer',
+                                    border: `1px solid ${Number(val) > 0.5 ? '#34d399' : 'rgba(148,163,184,0.35)'}`,
+                                    background: Number(val) > 0.5 ? 'rgba(16,185,129,0.2)' : 'rgba(15,23,42,0.7)',
+                                    color: Number(val) > 0.5 ? '#6ee7b7' : '#94a3b8',
+                                  }}
+                                >
+                                  {Number(val) > 0.5 ? 'ON' : 'OFF'}
+                                </button>
+                              ) : (
+                                <span className="mono">{String(val)}</span>
+                              )}
                             </label>
-                            {sc.type === 'number' && (
+                            {isNumeric && !isBinaryToggle && (
                               <input
                                 type="range"
                                 min={sc.min ?? 0}
                                 max={sc.max ?? 100}
-                                step={sc.step ?? 1}
+                                step={sc.step ?? 0.05}
                                 value={Number(val)}
                                 onChange={(e) => updateParam(Number(e.target.value))}
+                                style={{ width: '100%', accentColor: '#38bdf8', cursor: 'pointer' }}
                               />
                             )}
                             {sc.type === 'boolean' && (
