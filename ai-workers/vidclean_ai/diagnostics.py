@@ -23,6 +23,7 @@ import numpy as np
 
 from .db import VidCleanDB
 from .gpu_store import GpuVideoStore
+from .logo_detect import prepare_bug_hints_for_video  # noqa: F401  (moved; shared with the commercial scan)
 
 
 def _now_iso() -> str:
@@ -569,6 +570,85 @@ def run_diagnostics_suite(
 
             max_simul = max(per_frame_active) if per_frame_active else 0
 
+        # Also run the GPU-VRAM Full-Movie Edge-Rail Banner Scanner across non-commercial show
+        # segments so transient lower-third / 1/3-screen banners appear in Tab 2 (`bug_blueprint`)
+        # for human review and are immediately available to Processing Lab & Stage 4 remastering!
+        banner_count = 0
+        if duration_sec >= 30.0 and hasattr(store, "scan_movie_banners_vram"):
+            try:
+                from .logo_detect import BUG_DETECT_LIB_VERSION
+
+                # Build kept show segments from known commercials (if any)
+                keep_segs: list[tuple[float, float]] = []
+                if comm_list:
+                    cur_t = 0.0
+                    for c in sorted(comm_list, key=lambda x: float(x.get("start_sec", 0.0))):
+                        cs = float(c.get("start_sec", 0.0))
+                        ce = float(c.get("end_sec", 0.0))
+                        if cs > cur_t + 10.0:
+                            keep_segs.append((cur_t, cs))
+                        cur_t = max(cur_t, ce)
+                    if duration_sec > cur_t + 10.0:
+                        keep_segs.append((cur_t, duration_sec))
+                else:
+                    keep_segs = [(0.0, duration_sec)]
+
+                b_key = hashlib.sha256(f"diag_ban|{BUG_DETECT_LIB_VERSION}|{video_path}|{stream_uid}".encode("utf-8")).hexdigest()[:16]
+                b_dir = Path("/tmp/vidclean_bug_priors") / f"diag_ban_{b_key}"
+                b_res = store.scan_movie_banners_vram(handle, keep_segs, str(b_dir), compute_gpu=0, max_candidates=12)
+                for b_item in (b_res.get("banners") or []):
+                    h = b_item.get("hint") or {}
+                    bx, by, bw, bh = int(h.get("x", 0)), int(h.get("y", 0)), int(h.get("w", 0)), int(h.get("h", 0))
+                    if bw < 64 or bh < 24:
+                        continue
+                    peak_s = float(b_item.get("peak_sec", 0.0))
+                    iv_s = round(max(0.0, peak_s - 8.0), 2)
+                    iv_e = round(min(duration_sec, peak_s + 10.0), 2)
+                    iv_dur = round(max(1.0, iv_e - iv_s), 2)
+
+                    b_mask_b64 = ""
+                    mp = str(h.get("mask_path") or "")
+                    if mp and Path(mp).exists():
+                        try:
+                            m_raw = np.frombuffer(Path(mp).read_bytes(), dtype=np.uint8).reshape(bh, bw)
+                            pw = min(320, bw)
+                            ph = max(16, int(round(bh * (pw / float(bw)))))
+                            m_prev = cv2.resize(m_raw, (pw, ph), interpolation=cv2.INTER_AREA)
+                            ok_p, enc_p = cv2.imencode(".png", m_prev)
+                            if ok_p:
+                                b_mask_b64 = "data:image/png;base64," + base64.b64encode(bytes(enc_p)).decode("ascii")
+                        except Exception:
+                            pass
+
+                    bugs_out.append({
+                        "bug_id": f"bug_{len(bugs_out) + 1}",
+                        "classification": "promo_banner",
+                        "region": "banner_bottom",
+                        "bbox_px": [bx, by, bw, bh],
+                        "bbox_norm": [
+                            round(bx / float(max(1, src_w)), 4),
+                            round(by / float(max(1, src_h)), 4),
+                            round(bw / float(max(1, src_w)), 4),
+                            round(bh / float(max(1, src_h)), 4),
+                        ],
+                        "estimated_alpha": float(h.get("alpha", 0.92)),
+                        "presence_pct": round(min(100.0, 100.0 * iv_dur / max(1.0, duration_sec)), 2),
+                        "strength_score": round(float(b_item.get("rail_score", 0.9)) * 100.0, 1),
+                        "mask_png_b64": b_mask_b64,
+                        "intervals": [{"start_sec": iv_s, "end_sec": iv_e, "duration_sec": iv_dur}],
+                        "lib_version": BUG_DETECT_LIB_VERSION,
+                        "banner_mask_pct": b_item.get("mask_pct"),
+                        "hint_paths": {
+                            "mask_path": mp,
+                            "gx_path": str(h.get("gx_path") or ""),
+                            "gy_path": str(h.get("gy_path") or ""),
+                        },
+                    })
+                    banner_count += 1
+                    max_simul = max(max_simul, 1)
+            except Exception as exc:
+                print(f"[diagnostics] GPU banner scan error: {exc}", flush=True)
+
         bugs_out.sort(key=lambda b: (b["presence_pct"], b["strength_score"]), reverse=True)
         for idx_b, b in enumerate(bugs_out, start=1):
             b["bug_id"] = f"bug_{idx_b}"
@@ -583,6 +663,7 @@ def run_diagnostics_suite(
             "summary": {
                 "status": "none_detected" if not bugs_out else "bugs_detected",
                 "total_bugs": len(bugs_out),
+                "banner_count": banner_count,
                 "max_simultaneous_bugs": max_simul,
                 "regions": sorted({b["region"] for b in bugs_out}),
                 "frames_inspected": len(sampled_frames),
@@ -612,371 +693,3 @@ def run_diagnostics_suite(
         "elapsed_sec": round(time.perf_counter() - t_all0, 3),
         "reports": db.get_diagnostic_reports(group_id),
     }
-
-
-def prepare_bug_hints_for_video(
-    video_path: str,
-    bug_blueprint: dict[str, Any] | None = None,
-    compute_gpu: int = 0,
-) -> list[dict[str, Any]]:
-    """
-    Build (and cache) full-native-resolution pixel-exact stroke priors & signed-gradient
-    templates for `bug_removal@1.0.0` purely from GPU VRAM frames.
-
-    Approved BUGs from `bug_blueprint` act as hints (expanded slightly), AND all 4 perimeter
-    corners are also checked so unhinted BUGs are caught automatically.
-    """
-    store = GpuVideoStore.instance()
-    if not store.available:
-        return []
-
-    info = store.ingest_file(video_path)
-    handle = int(info["handle"])
-    size_bytes = int(info.get("size_bytes") or 0)
-
-    # Pull approved hint boxes (if any) from bug_blueprint
-    approved_boxes: list[tuple[int, int, int, int]] = []
-    if isinstance(bug_blueprint, dict):
-        for b in (bug_blueprint.get("bugs") or []):
-            if str(b.get("review_status") or "pending") == "rejected":
-                continue
-            bb = b.get("bbox_px")
-            if isinstance(bb, list) and len(bb) == 4:
-                approved_boxes.append((int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])))
-
-    cache_key_src = f"v13|{video_path}|{size_bytes}|{approved_boxes}"
-    cache_key = hashlib.sha256(cache_key_src.encode("utf-8")).hexdigest()[:20]
-    cache_dir = Path("/tmp/vidclean_bug_priors") / cache_key
-    hints_json_path = cache_dir / "hints.json"
-
-    if hints_json_path.exists():
-        try:
-            cached = json.loads(hints_json_path.read_text())
-            if isinstance(cached, list) and all(
-                Path(h["mask_path"]).exists() and Path(h["gx_path"]).exists() and Path(h["gy_path"]).exists()
-                for h in cached
-            ):
-                return cached
-        except Exception:
-            pass
-
-    # Probe stream dimensions & duration from VRAM via fast syntax scan header
-    syn = store.scan_syntax_from_vram(video_path)
-    sinfo = syn.get("stream_info") or {}
-    duration_sec = float(sinfo.get("duration_sec") or 0.0)
-    src_w = int(sinfo.get("width") or 1920)
-    src_h = int(sinfo.get("height") or 1080)
-    if duration_sec < 2.0 or src_w < 64 or src_h < 64:
-        return []
-
-    # Sample 36 diverse native-resolution frames across the video using 4-way parallel NVDEC in VRAM
-    from concurrent.futures import ThreadPoolExecutor
-
-    margin = min(30.0, duration_sec * 0.04)
-    sample_ts = [float(t) for t in np.linspace(margin, max(margin + 1.0, duration_sec - margin), 64)]
-
-    def _grab_native(ts: float) -> np.ndarray | None:
-        try:
-            arr = store.extract_video_bgr24(
-                handle, max(0.0, ts - 0.02), 0.12,
-                target_fps=10.0, width=src_w, height=src_h, compute_gpu=compute_gpu,
-            )
-            if arr is not None and len(arr) > 0:
-                fr = arr[0]
-                if float(np.mean(fr)) >= 16.0:
-                    return fr
-        except Exception:
-            pass
-        return None
-
-    frames: list[np.ndarray] = []
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        for fr in ex.map(_grab_native, sample_ts):
-            if fr is not None:
-                frames.append(fr)
-
-    if len(frames) < 8:
-        return []
-
-    # Candidate ROIs: approved hint boxes (padded) + 4 standard perimeter corners (deduplicated)
-    cand_rois: list[tuple[int, int, int, int]] = []
-    for bx, by, bw, bh in approved_boxes:
-        x0 = max(0, bx - 24)
-        y0 = max(0, by - 24)
-        x1 = min(src_w, bx + bw + 24)
-        y1 = min(src_h, by + bh + 24)
-        if x1 - x0 >= 24 and y1 - y0 >= 16:
-            cand_rois.append((x0, y0, x1 - x0, y1 - y0))
-
-    cw = max(120, int(src_w * 0.30))
-    ch = max(80, int(src_h * 0.24))
-    corners = [
-        (src_w - cw, src_h - ch, cw, ch),  # BR
-        (0,          src_h - ch, cw, ch),  # BL
-        (0,          0,          cw, ch),  # TL
-        (src_w - cw, 0,          cw, ch),  # TR
-    ]
-    for cx, cy, crw, crh in corners:
-        # Check if already mostly covered by an approved hint box
-        covered = False
-        for ax, ay, aw, ah in cand_rois:
-            ox0, oy0 = max(cx, ax), max(cy, ay)
-            ox1, oy1 = min(cx + crw, ax + aw), min(cy + crh, ay + ah)
-            if ox1 > ox0 and oy1 > oy0 and (ox1 - ox0) * (oy1 - oy0) > (aw * ah) // 2:
-                covered = True
-                break
-        if not covered:
-            cand_rois.append((cx, cy, crw, crh))
-
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    hints_out: list[dict[str, Any]] = []
-    n_fr = len(frames)
-
-    for idx_r, (rx, ry, rw, rh) in enumerate(cand_rois):
-        gx_stack: list[np.ndarray] = []
-        gy_stack: list[np.ndarray] = []
-        mag_stack: list[np.ndarray] = []
-        grays: list[np.ndarray] = []
-
-        for fr in frames:
-            roi_g = cv2.cvtColor(fr[ry : ry + rh, rx : rx + rw], cv2.COLOR_BGR2GRAY).astype(np.float32)
-            grays.append(roi_g)
-            gx = cv2.Sobel(roi_g, cv2.CV_32F, 1, 0, ksize=3)
-            gy = cv2.Sobel(roi_g, cv2.CV_32F, 0, 1, ksize=3)
-            gx_stack.append(gx)
-            gy_stack.append(gy)
-            mag_stack.append(np.sqrt(gx * gx + gy * gy))
-
-        gx_arr = np.stack(gx_stack, axis=0)   # (N, rh, rw)
-        gy_arr = np.stack(gy_stack, axis=0)   # (N, rh, rw)
-        mag_arr = np.stack(mag_stack, axis=0) # (N, rh, rw)
-
-        # Iterative cosine-cluster peeling (up to 3 distinct overlays per corner!):
-        # Clusters remaining frames by pairwise Sobel-gradient cosine similarity (sim >= 0.45)
-        # across the full corner ROI so overlapping swapped promos (e.g. "Countdown to Christmas"
-        # vs "4 Days Until When Calls the Heart") NEVER contaminate or swallow each other!
-        rem_indices = list(range(n_fr))
-        for pass_k in range(3):
-            if len(rem_indices) < 3 or len(hints_out) >= 10:
-                break
-            g_vecs = []
-            for fi in rem_indices:
-                gx_s = gx_arr[fi][::2, ::2].ravel()
-                gy_s = gy_arr[fi][::2, ::2].ravel()
-                v = np.concatenate([gx_s, gy_s])
-                nrm = float(np.linalg.norm(v)) + 1e-6
-                g_vecs.append(v / nrm)
-            G = np.stack(g_vecs, axis=0)  # (M, D)
-            sim = G @ G.T  # (M, M)
-            np.fill_diagonal(sim, 0.0)
-            best_cluster: list[int] = []
-            for ci in range(len(rem_indices)):
-                nbrs = [ci] + [cj for cj in range(len(rem_indices)) if sim[ci, cj] >= 0.42]
-                if len(nbrs) > len(best_cluster):
-                    best_cluster = nbrs
-            if len(best_cluster) < (4 if pass_k == 0 else 3):
-                break
-            work_indices = [rem_indices[ci] for ci in best_cluster]
-
-            sub_gx_a = gx_arr[work_indices]
-            sub_gy_a = gy_arr[work_indices]
-            sub_mag_a = mag_arr[work_indices]
-
-            mgx = np.median(sub_gx_a, axis=0).astype(np.float32)
-            mgy = np.median(sub_gy_a, axis=0).astype(np.float32)
-            mmag = np.median(sub_mag_a, axis=0).astype(np.float32)
-            smag = np.sqrt(mgx * mgx + mgy * mgy)
-            cons = smag / (mmag + 6.0)
-            persist = smag * cons
-
-            dot_all = sub_gx_a * mgx[None, :, :] + sub_gy_a * mgy[None, :, :]
-            agree_frac = np.mean(dot_all > (smag[None, :, :] * 5.0), axis=0)
-
-            min_persist = 14.0 if pass_k == 0 else 16.0
-            min_cons = 0.44 if pass_k == 0 else 0.48
-            min_agree = 0.55
-            edge_bin = ((persist >= min_persist) & (cons >= min_cons) & (agree_frac >= min_agree)).astype(np.uint8)
-            if ry == 0:
-                edge_bin[:10, :] = 0
-            if ry + rh >= src_h:
-                edge_bin[-10:, :] = 0
-            if rx == 0:
-                edge_bin[:, :10] = 0
-            if rx + rw >= src_w:
-                edge_bin[:, -10:] = 0
-
-            if int(edge_bin.sum()) < 60:
-                break
-
-            stroke = cv2.morphologyEx(edge_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-            stroke = cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
-            # Temporarily close bottom border during hole-fill so bottom-touching solid graphics
-            # (e.g. red stocking / gift boxes) still have their solid interiors detected as enclosed holes!
-            stroke_for_holes = stroke.copy()
-            if ry + rh >= src_h:
-                stroke_for_holes[-11:, :] = np.maximum(stroke_for_holes[-11:, :], stroke_for_holes[-12:-11, :])
-            inv = (stroke_for_holes == 0).astype(np.uint8)
-            nh, h_lbls, h_stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=4)
-            # Identify largest background component so we never fill the open surround
-            bg_lbl = max(range(1, nh), key=lambda k: int(h_stats[k, cv2.CC_STAT_AREA])) if nh > 1 else -1
-            for hl in range(1, nh):
-                if hl == bg_lbl:
-                    continue
-                hx = int(h_stats[hl, cv2.CC_STAT_LEFT])
-                hy = int(h_stats[hl, cv2.CC_STAT_TOP])
-                hw = int(h_stats[hl, cv2.CC_STAT_WIDTH])
-                hh = int(h_stats[hl, cv2.CC_STAT_HEIGHT])
-                h_area = int(h_stats[hl, cv2.CC_STAT_AREA])
-                touches_outer = (hx <= 0 or hy <= 0 or (hx + hw) >= rw)
-                if h_area < 140 or (not touches_outer and h_area < 4500):
-                    stroke[h_lbls == hl] = 1
-            n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(stroke, connectivity=8)
-            clean_mask = np.zeros_like(stroke)
-            for l in range(1, n_lbl):
-                if stats[l, cv2.CC_STAT_AREA] >= 55:
-                    clean_mask[lbls == l] = 255
-            # Prevent morphological dilation from bleeding back into VBI / letterbox border rows
-            if ry + rh >= src_h:
-                clean_mask[-8:, :] = 0
-            if ry == 0:
-                clean_mask[:8, :] = 0
-
-            ys, xs = np.where(clean_mask > 0)
-            if len(xs) < 120 or (pass_k > 0 and len(xs) > int(0.45 * rw * rh)):
-                break
-
-            tx0 = max(0, int(xs.min()) - 12)
-            ty0 = max(0, int(ys.min()) - 12)
-            tx1 = min(rw, int(xs.max()) + 13)
-            ty1 = min(rh, int(ys.max()) + 13)
-            tw, th = tx1 - tx0, ty1 - ty0
-
-            sub_mask = np.ascontiguousarray(clean_mask[ty0:ty1, tx0:tx1], dtype=np.uint8)
-            sub_gx = np.ascontiguousarray(mgx[ty0:ty1, tx0:tx1], dtype=np.float32)
-            sub_gy = np.ascontiguousarray(mgy[ty0:ty1, tx0:tx1], dtype=np.float32)
-
-            # Remove ONLY this cluster's frames (and frames matching this exact template at corr >= 0.58)
-            # so overlapping secondary promos stay in `off_frames_k` for the next pass!
-            work_set = set(work_indices)
-            m_bool = sub_mask > 32
-            ref_sq = float(np.sum((sub_gx[m_bool] ** 2) + (sub_gy[m_bool] ** 2))) + 1e-5
-            on_frames_k: list[int] = []
-            off_frames_k: list[int] = []
-            for fi in rem_indices:
-                if fi in work_set:
-                    on_frames_k.append(fi)
-                    continue
-                fgx = gx_arr[fi, ty0:ty1, tx0:tx1][m_bool]
-                fgy = gy_arr[fi, ty0:ty1, tx0:tx1][m_bool]
-                dot_f = float(np.sum(fgx * sub_gx[m_bool] + fgy * sub_gy[m_bool]))
-                cur_sq = float(np.sum(fgx * fgx + fgy * fgy)) + 1e-5
-                corr_f = dot_f / float(np.sqrt(cur_sq * ref_sq))
-                if corr_f >= 0.58:
-                    on_frames_k.append(fi)
-                else:
-                    off_frames_k.append(fi)
-
-            if len(on_frames_k) < (5 if pass_k == 0 else 2):
-                break
-
-            # Fit exact per-pixel ON-frame linear alpha transmission s_y(x,y) = 1 - alpha(x,y)
-            # and additive luma term C_y(x,y) = alpha*L_y using Telea clean-surround anchors!
-            i_list, b_list = [], []
-            for fi in on_frames_k:
-                sg = grays[fi][ty0:ty1, tx0:tx1]
-                b_hat = cv2.inpaint(np.clip(sg, 0, 255).astype(np.uint8), sub_mask, 3, cv2.INPAINT_TELEA).astype(np.float32)
-                i_list.append(sg)
-                b_list.append(b_hat)
-            I_st = np.stack(i_list, axis=0)
-            B_st = np.stack(b_list, axis=0)
-            Ic = I_st - I_st.mean(axis=0, keepdims=True)
-            Bc = B_st - B_st.mean(axis=0, keepdims=True)
-            s_map = np.clip(np.sum(Ic * Bc, axis=0) / (np.sum(Bc * Bc, axis=0) + 1.0), 0.12, 1.0).astype(np.float32)
-            s_map = np.where(sub_mask > 0, s_map, 1.0).astype(np.float32)
-            cy_map = np.where(sub_mask > 0, I_st.mean(axis=0) - s_map * B_st.mean(axis=0), 0.0).astype(np.float32)
-
-            alpha_vals = (1.0 - s_map)[sub_mask > 0]
-            est_alpha = float(np.clip(np.percentile(alpha_vals, 85), 0.20, 0.98))
-            p95_alpha = float(np.percentile(alpha_vals, 95))
-            # Semi-transparent BUGs (like Hallmark, p95_alpha ~ 0.51) use exact inverse-alpha de-blending!
-            deblendable = 1 if (p95_alpha <= 0.68 and est_alpha >= 0.22) else 0
-
-            # v12: For opaque BUGs (deblendable == 0), detect any persistent translucent radial white/dark
-            # glow halo around the hard strokes (e.g., Hallmark drop-shadow glow on Boyfriend for Christmas).
-            # Encode halo pixels as sub_mask == 96 (hard opaque strokes stay 255) and fit (s_map, cy_map)
-            # against outer clean anchors so bug_removal@3.1+ can inverse-alpha de-glow while keeping real texture!
-            if deblendable == 0 and len(on_frames_k) >= 4:
-                ex0 = max(0, tx0 - 36)
-                ey0 = max(0, ty0 - 36)
-                ex1 = min(rw, tx1 + 36)
-                ey1 = min(rh, ty1 + 36)
-                exp_mask = np.ascontiguousarray(clean_mask[ey0:ey1, ex0:ex1], dtype=np.uint8)
-                full_dil = cv2.dilate(exp_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (65, 65)), iterations=1)
-                halo_cand = (full_dil > 0) & (exp_mask == 0)
-                if int(halo_cand.sum()) >= 200:
-                    ie_list, be_list = [], []
-                    for fi in on_frames_k:
-                        sge = grays[fi][ey0:ey1, ex0:ex1]
-                        b_out = cv2.inpaint(np.clip(sge, 0, 255).astype(np.uint8), full_dil, 5, cv2.INPAINT_TELEA).astype(np.float32)
-                        ie_list.append(sge)
-                        be_list.append(b_out)
-                    Ie = np.stack(ie_list, axis=0)
-                    Be = np.stack(be_list, axis=0)
-                    diff_e = Ie - Be
-                    med_lift = np.median(diff_e, axis=0)
-                    p25_lift = np.percentile(diff_e, 25, axis=0)
-                    p75_lift = np.percentile(diff_e, 75, axis=0)
-                    # Detect either consistent bright radial glow (white) OR consistent dark drop-shadow
-                    glow_bin = (halo_cand & (((med_lift > 9.0) & (p25_lift > 3.5)) | ((med_lift < -9.0) & (p75_lift < -3.5)))).astype(np.uint8)
-                    glow_bin = cv2.morphologyEx(glow_bin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-                    glow_bin = cv2.morphologyEx(glow_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
-                    glow_bin = cv2.dilate(glow_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)), iterations=1)
-                    glow_bin = (glow_bin > 0) & (exp_mask == 0)
-                    if ry + ey1 >= src_h:
-                        glow_bin[-8:, :] = False
-                    if int(glow_bin.sum()) >= 300:
-                        Iec = Ie - Ie.mean(axis=0, keepdims=True)
-                        Bec = Be - Be.mean(axis=0, keepdims=True)
-                        s_exp = np.clip(np.sum(Iec * Bec, axis=0) / (np.sum(Bec * Bec, axis=0) + 1.0), 0.25, 1.0).astype(np.float32)
-                        cy_exp = (Ie.mean(axis=0) - s_exp * Be.mean(axis=0)).astype(np.float32)
-                        active_exp = (exp_mask > 0) | glow_bin
-                        s_map = np.where(active_exp, s_exp, 1.0).astype(np.float32)
-                        cy_map = np.where(active_exp, cy_exp, 0.0).astype(np.float32)
-                        sub_mask = np.where(exp_mask > 0, 255, np.where(glow_bin, 96, 0)).astype(np.uint8)
-                        sub_gx = np.ascontiguousarray(mgx[ey0:ey1, ex0:ex1], dtype=np.float32)
-                        sub_gy = np.ascontiguousarray(mgy[ey0:ey1, ex0:ex1], dtype=np.float32)
-                        tx0, ty0, tx1, ty1 = ex0, ey0, ex1, ey1
-                        tw, th = tx1 - tx0, ty1 - ty0
-
-            tag = f"{idx_r}_{pass_k}"
-            m_path = cache_dir / f"mask_{tag}.bin"
-            gx_path = cache_dir / f"gx_{tag}.bin"
-            gy_path = cache_dir / f"gy_{tag}.bin"
-            s_path = cache_dir / f"s_{tag}.bin"
-            cy_path = cache_dir / f"cy_{tag}.bin"
-            m_path.write_bytes(sub_mask.tobytes())
-            gx_path.write_bytes(sub_gx.tobytes())
-            gy_path.write_bytes(sub_gy.tobytes())
-            s_path.write_bytes(np.ascontiguousarray(s_map, dtype=np.float32).tobytes())
-            cy_path.write_bytes(np.ascontiguousarray(cy_map, dtype=np.float32).tobytes())
-
-            hints_out.append({
-                "x": int(rx + tx0),
-                "y": int(ry + ty0),
-                "w": int(tw),
-                "h": int(th),
-                "alpha": round(est_alpha, 3),
-                "deblendable": deblendable,
-                "mask_path": str(m_path),
-                "gx_path": str(gx_path),
-                "gy_path": str(gy_path),
-                "s_path": str(s_path),
-                "cy_path": str(cy_path),
-            })
-            rem_indices = off_frames_k
-
-    try:
-        hints_json_path.write_text(json.dumps(hints_out, indent=2))
-    except Exception:
-        pass
-    return hints_out
