@@ -1,4 +1,5 @@
 #include "vidclean/plugin_abi.h"
+#include "vidclean/logo_match.cuh"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -11,6 +12,8 @@
 #include <vector>
 
 namespace {
+
+using vidclean::logo::sobel3x3;
 
 static constexpr int kMaxHints = 8;
 static constexpr int kMaxRois  = 8;
@@ -31,6 +34,7 @@ struct BugHint {
     bool mask_loaded = false;
     bool has_grad_prior = false;
     bool has_deblend_maps = false;
+    int  last_strong_frame = -10000; // Per-stream hysteresis lock for known static BUGs
     // Per-hint independent GPU VRAM buffers (w*h) so overlapping corner BUGs/promos NEVER collide!
     uint8_t* d_mask   = nullptr;
     float*   d_gx     = nullptr;
@@ -287,24 +291,6 @@ __device__ __forceinline__ float sample_f_bilinear(
     return (v00 + wx * (v10 - v00)) * (1.0f - wy) + (v01 + wx * (v11 - v01)) * wy;
 }
 
-__device__ __forceinline__ void sobel3x3(
-    const uint8_t* __restrict__ y_plane, int stride, int w, int h, int x, int y,
-    float& gx, float& gy
-) {
-    int xm = max(0, x - 1), xp = min(w - 1, x + 1);
-    int ym = max(0, y - 1), yp = min(h - 1, y + 1);
-    float tl = (float)y_plane[ym * stride + xm];
-    float tc = (float)y_plane[ym * stride + x];
-    float tr = (float)y_plane[ym * stride + xp];
-    float ml = (float)y_plane[y  * stride + xm];
-    float mr = (float)y_plane[y  * stride + xp];
-    float bl = (float)y_plane[yp * stride + xm];
-    float bc = (float)y_plane[yp * stride + x];
-    float br = (float)y_plane[yp * stride + xp];
-    gx = (tr + 2.0f * mr + br) - (tl + 2.0f * ml + bl);
-    gy = (bl + 2.0f * bc + br) - (tl + 2.0f * tc + tr);
-}
-
 // Kernel 1a: Fast subsampled scene-change detector (16x16 stride -> <0.02ms)
 __global__ void scene_diff_kernel(
     const uint8_t* __restrict__ cur_y, int cur_stride,
@@ -383,43 +369,6 @@ __global__ void update_ema_and_discover_kernel(
         }
     }
     out_bin[idx] = disc;
-}
-
-// Kernel 2: Measure per-frame signed-gradient correlation inside a hinted BUG/banner ROI
-// Supports (slide_dx, slide_dy) offsets for animated/sliding banners!
-__global__ void hint_presence_corr_kernel(
-    const uint8_t* __restrict__ cur_y, int cur_stride,
-    const uint8_t* __restrict__ hint_mask,
-    const float* __restrict__ hint_gx,
-    const float* __restrict__ hint_gy,
-    int hx, int hy, int hw, int hh,
-    int slide_dx, int slide_dy,
-    int w, int h,
-    float* __restrict__ acc // [0]=dot, [1]=cur_sq, [2]=ref_sq, [3]=cnt
-) {
-    int rx = blockIdx.x * blockDim.x + threadIdx.x;
-    int ry = blockIdx.y * blockDim.y + threadIdx.y;
-    if (rx >= hw || ry >= hh) return;
-
-    int x = hx + slide_dx + rx;
-    int y = hy + slide_dy + ry;
-    if (x < 1 || y < 1 || x >= w - 1 || y >= h - 1) return;
-
-    int ridx = ry * hw + rx;
-    if (hint_mask[ridx] < 180) return;
-
-    float rgx = hint_gx[ridx];
-    float rgy = hint_gy[ridx];
-    float rsq = rgx * rgx + rgy * rgy;
-    if (rsq < 25.0f) return;
-
-    float cgx = 0.0f, cgy = 0.0f;
-    sobel3x3(cur_y, cur_stride, w, h, x, y, cgx, cgy);
-
-    atomicAdd(&acc[0], cgx * rgx + cgy * rgy);
-    atomicAdd(&acc[1], cgx * cgx + cgy * cgy);
-    atomicAdd(&acc[2], rsq);
-    atomicAdd(&acc[3], 1.0f);
 }
 
 // Kernel 2b: Stamp a verified per-hint mask/grad into the active W*H scratch planes (supports slide_dx/dy!)
@@ -2548,7 +2497,7 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
     int active_hints = 0;
 
     for (int hi = 0; hi < (int)st->hints.size(); ++hi) {
-        const auto& hint = st->hints[hi];
+        auto& hint = st->hints[hi];
         if (!hint.mask_loaded || !hint.d_mask) continue;
         ActiveRoi r;
         r.x0 = std::max(0, hint.x - 12);
@@ -2559,52 +2508,42 @@ int vidclean_plugin_process(void* instance, const VcProcessRequest* req, VcProce
         r.gate = 1.0f;
         r.hint_idx = hi;
 
-        // Per-frame signed-gradient presence verification using this hint's own independent VRAM template!
-        // For wide banner hints (w >= 30% frame width), also probes GPU slide-in/slide-out offsets!
+        // Per-frame presence check with this hint's own template (shared versioned library `logo_match.cuh` v1.1.0).
         if (hint.has_grad_prior && hint.d_gx && hint.d_gy) {
-            dim3 hgrid((hint.w + 15) / 16, (hint.h + 15) / 16);
-            auto eval_slide = [&](int sdx, int sdy) -> float {
-                cudaMemsetAsync(st->d_corr_acc, 0, 4 * sizeof(float), stream);
-                hint_presence_corr_kernel<<<hgrid, blk, 0, stream>>>(
-                    cur.d_y, cur.y_stride,
-                    hint.d_mask, hint.d_gx, hint.d_gy,
-                    hint.x, hint.y, hint.w, hint.h,
-                    sdx, sdy, w, h,
-                    st->d_corr_acc
-                );
-                float h_acc[4] = {0, 0, 0, 0};
-                cudaMemcpyAsync(h_acc, st->d_corr_acc, 4 * sizeof(float), cudaMemcpyDeviceToHost, stream);
-                cudaStreamSynchronize(stream);
-                float denom = sqrtf(std::max(1e-5f, h_acc[1] * h_acc[2]));
-                return (h_acc[3] > 20.0f) ? (h_acc[0] / denom) : 0.0f;
-            };
-
-            float best_corr = eval_slide(0, 0);
-            int best_sdx = 0, best_sdy = 0;
-            if (hint.w >= (int)(w * 0.30f) && best_corr < 0.38f) {
-                const int cand_dy[5] = {16, 32, 56, 88, 128};
-                const int cand_dx[4] = {-48, 48, -96, 96};
-                for (int dy : cand_dy) {
-                    float c = eval_slide(0, dy);
-                    if (c > best_corr) { best_corr = c; best_sdx = 0; best_sdy = dy; }
-                }
-                if (best_corr < 0.38f) {
-                    for (int dx : cand_dx) {
-                        float c = eval_slide(dx, 0);
-                        if (c > best_corr) { best_corr = c; best_sdx = dx; best_sdy = 0; }
+            const vidclean::logo::Template tpl{hint.d_mask, hint.d_gx, hint.d_gy, hint.x, hint.y, hint.w, hint.h};
+            const vidclean::logo::Location at =
+                vidclean::logo::locate(cur.d_y, cur.y_stride, w, h, tpl, st->d_corr_acc, stream);
+            r.slide_dx = at.dx;
+            r.slide_dy = at.dy;
+            if (at.dx != 0 || at.dy != 0) {
+                r.x0 = std::max(0, hint.x + at.dx - 12);
+                r.y0 = std::max(0, hint.y + at.dy - 12);
+                r.x1 = std::min(w, hint.x + at.dx + hint.w + 12);
+                r.y1 = std::min(h, hint.y + at.dy + hint.h + 12);
+            }
+            if (at.corr >= 0.30f) {
+                hint.last_strong_frame = st->frames_seen;
+            }
+            // Known static BUG temporal hysteresis: if a white jacket / matching-color background
+            // briefly lowers single-frame contrast, check +-12f in the VRAM window & recent lock!
+            float eff_corr = at.corr;
+            bool recently_locked = (st->frames_seen - hint.last_strong_frame) <= 60;
+            if (hint.w < (int)(w * 0.30f) && eff_corr < 0.24f && req->window_len > 1) {
+                const int nb_offs[2] = {-12, 12};
+                for (int noff : nb_offs) {
+                    int nbi = c_idx + noff;
+                    if (nbi < 0 || nbi >= req->window_len || !req->window[nbi].d_y) continue;
+                    float nc = vidclean::logo::match(
+                        req->window[nbi].d_y, req->window[nbi].y_stride, w, h, tpl, 0, 0, st->d_corr_acc, stream
+                    );
+                    if (nc >= 0.28f) {
+                        recently_locked = true;
+                        hint.last_strong_frame = st->frames_seen;
                     }
+                    eff_corr = std::max(eff_corr, 0.80f * nc);
                 }
             }
-            r.slide_dx = best_sdx;
-            r.slide_dy = best_sdy;
-            if (best_sdx != 0 || best_sdy != 0) {
-                r.x0 = std::max(0, hint.x + best_sdx - 12);
-                r.y0 = std::max(0, hint.y + best_sdy - 12);
-                r.x1 = std::min(w, hint.x + best_sdx + hint.w + 12);
-                r.y1 = std::min(h, hint.y + best_sdy + hint.h + 12);
-            }
-            float t = std::max(0.0f, std::min(1.0f, (best_corr - 0.16f) / 0.18f));
-            r.gate = t * t * (3.0f - 2.0f * t);
+            r.gate = vidclean::logo::strength_known(eff_corr, recently_locked);
         }
         if (r.gate > 0.02f) {
             active_hints++;

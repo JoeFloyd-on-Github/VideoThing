@@ -33,6 +33,7 @@ def test_builtin_plugins_discovered():
     reg = get_comdetect_registry()
     plugins = reg.list_plugins()
     ids = {(p["id"], p["kind"]) for p in plugins}
+    assert ("bug_scanner", "detector") in ids
     assert ("ad_gpu_scan", "detector") in ids
     assert ("ad_logo", "detector") in ids
     assert ("ad_fade_audio", "detector") in ids

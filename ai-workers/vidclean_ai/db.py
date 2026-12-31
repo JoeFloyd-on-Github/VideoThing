@@ -132,6 +132,23 @@ class VidCleanDB:
                 );
                 CREATE INDEX IF NOT EXISTS idx_comdetect_reports_group ON comdetect_reports(group_id, detector);
 
+                CREATE TABLE IF NOT EXISTS stream_bugs (
+                    stream_key TEXT NOT NULL,
+                    bug_index INTEGER NOT NULL,
+                    lib_version TEXT NOT NULL,
+                    x INTEGER NOT NULL,
+                    y INTEGER NOT NULL,
+                    w INTEGER NOT NULL,
+                    h INTEGER NOT NULL,
+                    alpha REAL NOT NULL DEFAULT 0.65,
+                    deblendable INTEGER NOT NULL DEFAULT 0,
+                    coverage_frac REAL NOT NULL DEFAULT 0.0,
+                    hint_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (stream_key, bug_index)
+                );
+                CREATE INDEX IF NOT EXISTS idx_stream_bugs_key ON stream_bugs(stream_key, lib_version);
+
                 CREATE TABLE IF NOT EXISTS versions (
                     group_id TEXT NOT NULL,
                     version_id TEXT NOT NULL,
@@ -1747,3 +1764,63 @@ class VidCleanDB:
                     prec = hits.get(det, 0) / float(tot)
                     weights[det] = round(max(0.40, min(1.35, 0.40 + 0.95 * prec)), 3)
             return weights
+
+    # ------------------------------------------------------------------
+    # Per-Stream Known-BUG Table (Shared between bug_scanner, ad_logo & bug_removal)
+    # ------------------------------------------------------------------
+    def save_stream_bugs(self, stream_key: str, lib_version: str, hints: list[dict[str, Any]]) -> int:
+        """Persist all discovered BUG templates for a stream so later passes reuse them with higher sensitivity."""
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM stream_bugs WHERE stream_key = ?", (stream_key,))
+            rows = []
+            for idx, h in enumerate(hints):
+                rows.append((
+                    stream_key,
+                    idx,
+                    str(lib_version),
+                    int(h.get("x", 0)),
+                    int(h.get("y", 0)),
+                    int(h.get("w", 0)),
+                    int(h.get("h", 0)),
+                    float(h.get("alpha", 0.65)),
+                    int(h.get("deblendable", 0)),
+                    float(h.get("coverage_frac", 0.0)),
+                    json.dumps(h),
+                    now,
+                ))
+            if rows:
+                conn.executemany(
+                    """
+                    INSERT INTO stream_bugs (
+                        stream_key, bug_index, lib_version, x, y, w, h,
+                        alpha, deblendable, coverage_frac, hint_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+            conn.commit()
+            return len(rows)
+
+    def load_stream_bugs(self, stream_key: str, lib_version: str | None = None) -> list[dict[str, Any]]:
+        """Load the per-stream Known-BUG Table (verifying cached binary mask/grad files still exist)."""
+        with self._connect() as conn:
+            if lib_version:
+                rows = conn.execute(
+                    "SELECT hint_json FROM stream_bugs WHERE stream_key = ? AND lib_version = ? ORDER BY bug_index ASC",
+                    (stream_key, lib_version),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT hint_json FROM stream_bugs WHERE stream_key = ? ORDER BY bug_index ASC",
+                    (stream_key,),
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                try:
+                    h = json.loads(r["hint_json"])
+                    if Path(h.get("mask_path", "")).exists() and Path(h.get("gx_path", "")).exists():
+                        out.append(h)
+                except Exception:
+                    continue
+            return out

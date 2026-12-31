@@ -2844,6 +2844,20 @@ def get_group_comdetect_reports(group_id: str, detector: str | None = None) -> d
     }
 
 
+@app.get("/api/groups/{group_id}/stream-bugs")
+def get_group_stream_bugs(group_id: str) -> dict[str, Any]:
+    """Inspect the per-stream Known-BUG Table populated by the versioned shared BUG detection library."""
+    from vidclean_ai.logo_detect import BUG_DETECT_LIB_VERSION
+
+    bugs = db.load_stream_bugs(group_id)
+    return {
+        "group_id": group_id,
+        "lib_version": BUG_DETECT_LIB_VERSION,
+        "bug_count": len(bugs),
+        "bugs": bugs,
+    }
+
+
 @app.post("/api/groups/{group_id}/re-resolve")
 def re_resolve_group_commercials(group_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
     """

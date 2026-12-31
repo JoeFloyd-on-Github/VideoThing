@@ -149,8 +149,9 @@ class ComdetectPluginRegistry:
         """
         t0 = time.perf_counter()
         if detector_specs is None:
-            # Default ordered plugin chain: primary GPU scan -> logo -> fade/audio -> fingerprint
+            # Default ordered plugin chain: optional shared BUG scanner -> GPU scan -> logo -> fade/audio -> fingerprint
             detector_specs = [
+                {"id": "bug_scanner", "version": "latest"},
                 {"id": "ad_gpu_scan", "version": "latest"},
                 {"id": "ad_logo", "version": "latest"},
                 {"id": "ad_fade_audio", "version": "latest"},
