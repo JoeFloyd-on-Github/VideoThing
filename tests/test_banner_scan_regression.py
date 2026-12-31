@@ -36,6 +36,7 @@ BANNER_CASES = [
     ("make_or_break_150s_qr_banner",    str(CLIPS / "make_or_break_2025_qr_code_banner_150s.mp4"),             0.0, 15.0, True),
     ("silver_bells_5125s_candycane",    str(CLIPS / "silver_bells_2016_sliding_ribbon_banner_5125s.mp4"),      0.0, 15.0, True),
     ("keller_5129s_hallmarkplus_qr",    str(CLIPS / "keller_vacation_2025_hallmarkplus_qr_banner_5129s.mp4"),  0.0, 22.0, True),
+    ("keller_1968s_hallmarkplus_red_qr", str(CLIPS / "keller_vacation_2025_hallmarkplus_red_qr_banner_1968s.mp4"), 0.0, 25.0, True),
     # Clean negative control -> MUST reject (expect=False)
     ("mrs_miracle_2720s_clean_control", str(CLIPS / "call_me_mrs_miracle_2022_clean_no_bug_control_2720s.mp4"), 0.0, 15.0, False),
     # Corner-BUG-only scenes with stationary props -> MUST reject (expect=False)
