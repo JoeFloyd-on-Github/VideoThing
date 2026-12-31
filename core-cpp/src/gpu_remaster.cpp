@@ -29,6 +29,36 @@ namespace vidclean {
 
 namespace {
 
+// Thread-safe latest PROCESSED GPU output frame (960x540 BGR24) for the Mastering tab live preview
+static constexpr int kLivePrevW = 960;
+static constexpr int kLivePrevH = 540;
+struct LiveRemasterPreview {
+    std::mutex mu;
+    std::vector<uint8_t> bgr;
+    double pts_sec = 0.0;
+    std::chrono::steady_clock::time_point updated_at{};
+    bool valid = false;
+};
+static LiveRemasterPreview g_live_preview;
+
+static void publish_live_remaster_preview(
+    const uint8_t* d_y, int y_stride,
+    const uint8_t* d_uv, int uv_stride,
+    int src_w, int src_h,
+    double pts_sec,
+    int compute_gpu
+) {
+    std::vector<uint8_t> tmp((size_t)kLivePrevW * kLivePrevH * 3);
+    if (!nv12_vram_to_bgr24_resize(d_y, y_stride, d_uv, uv_stride, src_w, src_h, tmp.data(), kLivePrevW, kLivePrevH, compute_gpu)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_live_preview.mu);
+    g_live_preview.bgr.swap(tmp);
+    g_live_preview.pts_sec = pts_sec;
+    g_live_preview.updated_at = std::chrono::steady_clock::now();
+    g_live_preview.valid = true;
+}
+
 enum AVPixelFormat pick_cuda_fmt(AVCodecContext* /*ctx*/, const enum AVPixelFormat* pix_fmts) {
     for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
         if (*p == AV_PIX_FMT_CUDA) return *p;
@@ -409,18 +439,26 @@ RemasterResult remaster_tiered_segments(
                         if (avcodec_send_frame(venc, out_fr) == 0) {
                             drain_encoder(venc, ofmt, out_vst, enc_pkt);
                             frames_encoded++;
-                            if (opts.progress_cb && (frames_encoded % 60 == 0)) {
+                            if (frames_encoded == 1 || (frames_encoded % 15 == 0)) {
                                 auto now = std::chrono::steady_clock::now();
-                                if (std::chrono::duration<double>(now - last_cb_t).count() >= 0.4) {
-                                    double el = std::max(0.05, std::chrono::duration<double>(now - t0).count());
-                                    opts.progress_cb(
-                                        frames_encoded,
-                                        std::max(frames_encoded, est_total_frames),
-                                        (double)frames_encoded / el,
-                                        t,
-                                        total_keep_dur,
-                                        "GPU Remaster (NVDEC -> CUDA Repair -> NVENC)"
+                                if (frames_encoded == 1 || std::chrono::duration<double>(now - last_cb_t).count() >= 0.4) {
+                                    // Snapshot live PROCESSED GPU output frame at exact source `proc_pts`!
+                                    publish_live_remaster_preview(
+                                        out_fr->data[0], out_fr->linesize[0],
+                                        out_fr->data[1], out_fr->linesize[1],
+                                        width, height, proc_pts, opts.compute_gpu
                                     );
+                                    if (opts.progress_cb) {
+                                        double el = std::max(0.05, std::chrono::duration<double>(now - t0).count());
+                                        opts.progress_cb(
+                                            frames_encoded,
+                                            std::max(frames_encoded, est_total_frames),
+                                            (double)frames_encoded / el,
+                                            proc_pts,
+                                            total_keep_dur,
+                                            "GPU Remaster (NVDEC -> CUDA Repair -> NVENC)"
+                                        );
+                                    }
                                     last_cb_t = now;
                                 }
                             }
@@ -1202,6 +1240,19 @@ void eval_raw_vram_release_all() {
     }
     g_raw_eval_sessions.clear();
     g_raw_eval_order.clear();
+}
+
+bool get_live_remaster_frame_bgr(uint8_t* h_bgr_dst, int dst_w, int dst_h, double* out_pts_sec) {
+    if (!h_bgr_dst || dst_w != kLivePrevW || dst_h != kLivePrevH) return false;
+    std::lock_guard<std::mutex> lk(g_live_preview.mu);
+    if (!g_live_preview.valid || g_live_preview.bgr.size() != (size_t)kLivePrevW * kLivePrevH * 3) {
+        return false;
+    }
+    auto age = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_live_preview.updated_at).count();
+    if (age > 15.0) return false;
+    std::memcpy(h_bgr_dst, g_live_preview.bgr.data(), g_live_preview.bgr.size());
+    if (out_pts_sec) *out_pts_sec = g_live_preview.pts_sec;
+    return true;
 }
 
 } // namespace vidclean

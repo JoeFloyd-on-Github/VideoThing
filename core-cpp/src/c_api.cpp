@@ -498,6 +498,15 @@ void vidclean_request_cancel(void) {
     vidclean::request_gpu_remaster_cancel();
 }
 
+int vidclean_get_live_remaster_frame_bgr(
+    uint8_t* h_bgr_dst,
+    int dst_w,
+    int dst_h,
+    double* out_pts_sec
+) {
+    return vidclean::get_live_remaster_frame_bgr(h_bgr_dst, dst_w, dst_h, out_pts_sec) ? 1 : 0;
+}
+
 void vidclean_free_string(char* ptr) {
     if (ptr) std::free(ptr);
 }

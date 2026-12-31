@@ -103,6 +103,15 @@ bool nv12_vram_to_bgr24_resize(
     int device_id = 0
 );
 
+// Retrieve the most recent live PROCESSED GPU output frame (960x540 BGR24) captured during
+// `remaster_tiered_segments` (returns true if a fresh processed frame is available).
+bool get_live_remaster_frame_bgr(
+    uint8_t* h_bgr_dst,
+    int dst_w,
+    int dst_h,
+    double* out_pts_sec = nullptr
+);
+
 // Extract mono float32 audio directly from a VRAM-resident TieredMemoryBuffer (zero ffmpeg subprocesses!)
 int64_t extract_audio_f32_tiered(
     const TieredMemoryBuffer& buf,

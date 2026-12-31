@@ -170,6 +170,15 @@ int vidclean_extract_video_bgr24(
 // Request immediate cancellation of any active in-process GPU VRAM remaster loop.
 void vidclean_request_cancel(void);
 
+// Retrieve the latest live PROCESSED GPU output frame (960x540 BGR24) during remastering.
+// Returns 1 if a fresh processed frame was copied, 0 otherwise.
+int vidclean_get_live_remaster_frame_bgr(
+    uint8_t* h_bgr_dst,
+    int dst_w,
+    int dst_h,
+    double* out_pts_sec
+);
+
 // Free a JSON string allocated by libvidclean_core.so.
 void vidclean_free_string(char* ptr);
 

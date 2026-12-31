@@ -163,6 +163,15 @@ class GpuVideoStore:
                 ]
                 lib.vidclean_scan_movie_banners_handle.restype = ctypes.c_void_p
 
+            if hasattr(lib, "vidclean_get_live_remaster_frame_bgr"):
+                lib.vidclean_get_live_remaster_frame_bgr.argtypes = [
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_double),
+                ]
+                lib.vidclean_get_live_remaster_frame_bgr.restype = ctypes.c_int
+
             if hasattr(lib, "vidclean_eval_raw_vram"):
                 lib.vidclean_eval_raw_vram.argtypes = [
                     ctypes.c_int64,
@@ -793,6 +802,28 @@ class GpuVideoStore:
             ctypes.c_int(int(max_candidates)),
         )
         return self._take_json_ptr(ptr)
+
+    def get_live_remaster_frame_jpeg(
+        self, width: int = 960, height: int = 540, quality: int = 86
+    ) -> tuple[bytes, float] | None:
+        """Return (jpeg_bytes, proc_pts_sec) of the latest live PROCESSED GPU output frame during remastering."""
+        if not self._lib or not hasattr(self._lib, "vidclean_get_live_remaster_frame_bgr"):
+            return None
+        import cv2
+        import numpy as np
+
+        buf = np.empty((height, width, 3), dtype=np.uint8)
+        pts = ctypes.c_double(0.0)
+        ok = int(self._lib.vidclean_get_live_remaster_frame_bgr(
+            buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.c_int(width),
+            ctypes.c_int(height),
+            ctypes.byref(pts),
+        ))
+        if not ok:
+            return None
+        enc_ok, enc = cv2.imencode(".jpg", buf, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        return (bytes(enc), float(pts.value)) if enc_ok else None
 
     def release_all_live_master_streams(self, keep_group_ids: set[str] | None = None) -> int:
         """Release all live VRAM master stream handles not in `keep_group_ids`."""

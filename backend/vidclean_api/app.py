@@ -1337,10 +1337,14 @@ def get_tapered_frame_strip(group_id: str, ts: float, mode: str = "full"):
 
 
 @app.get("/api/groups/{group_id}/live-frame")
-def get_live_processing_frame(group_id: str):
+def get_live_processing_frame(group_id: str, which: str = "processed"):
     """
-    Return the live 480x270 preview frame at the exact timestamp (`current_pts_sec`) where
-    the GPU is currently working, decoded directly from GPU VRAM.
+    Return the live preview frame where the GPU is currently working:
+      - `which=processed` (default): returns the actual PROCESSED 960x540 GPU output
+        frame (post-deinterlace, post-color, post-BUG/banner-removal) directly from VRAM!
+      - `which=original`: returns the exact `proc_pts`-aligned original source frame so
+        the Mastering tab A/B split slider compares identical frames!
+      - During Stage 2 Commercial Scanning (no remaster active): returns the source frame.
     """
     g = db.load_full_group_state(group_id)
     if not g:
@@ -1349,10 +1353,27 @@ def get_live_processing_frame(group_id: str):
     if not versions:
         raise HTTPException(status_code=404, detail="No source video")
     telem = get_live_telemetry(group_id) or {}
+    stage = str(telem.get("stage") or "").lower()
     pts = float(telem.get("current_pts_sec") or 0.0)
     from vidclean_ai.gpu_store import GpuVideoStore
     store = GpuVideoStore.instance()
-    jpg = store.extract_frame_jpeg(str(versions[0]["path"]), pts, width=480, height=270, ingest_if_missing=False) if store.available else None
+
+    is_mastering = any(k in stage for k in ("remaster", "master", "stage4", "restor", "lipsync"))
+    jpg = None
+    live_pts = pts
+
+    if store.available and is_mastering:
+        live_proc = store.get_live_remaster_frame_jpeg(width=960, height=540, quality=86)
+        if live_proc is not None:
+            proc_jpg, proc_pts = live_proc
+            live_pts = proc_pts
+            if str(which).lower() != "original":
+                jpg = proc_jpg
+
+    if not jpg and store.available:
+        w_out = 960 if is_mastering else 480
+        h_out = 540 if is_mastering else 270
+        jpg = store.extract_frame_jpeg(str(versions[0]["path"]), live_pts, width=w_out, height=h_out, ingest_if_missing=False)
     if not jpg:
         raise HTTPException(status_code=404, detail="Live preview not ready")
     return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})

@@ -163,6 +163,7 @@ interface FullGroup {
   versions?: Array<{
     version_id: string;
     path: string;
+    cuts_reviewed_at?: string;
     duration_sec?: number;
     fps?: number;
     width?: number;
@@ -706,6 +707,8 @@ export default function App() {
 
   // Live stream preview tick & fullscreen live monitor
   const [liveTick, setLiveTick] = useState<number>(0);
+  const [masterPreviewMode, setMasterPreviewMode] = useState<'processed' | 'split' | 'original'>('processed');
+  const [masterSplitPct, setMasterSplitPct] = useState<number>(50);
   const [fullscreenLive, setFullscreenLive] = useState<boolean>(false);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
 
@@ -971,6 +974,32 @@ export default function App() {
       setTimeout(() => setBusyMsg((prev) => (prev?.startsWith('Saved Break #') ? null : prev)), 3000);
     } catch (e: unknown) {
       setBusyMsg(`Failed to save cut: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const toggleCutsReviewed = async () => {
+    if (!group) return;
+    const reviewed = !v0?.cuts_reviewed_at;
+    if (
+      reviewed &&
+      activeBreak &&
+      (Math.abs(draftStart - activeBreak.start_sec) > 0.05 || Math.abs(draftEnd - activeBreak.end_sec) > 0.05)
+    ) {
+      await saveCurrentBreak();
+    }
+    try {
+      const r = await fetch(`/api/groups/${encodeURIComponent(group.group_id)}/review-cuts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reviewed }),
+      });
+      if (!r.ok) {
+        setBusyMsg(`Could not save the reviewed mark (HTTP ${r.status}).`);
+        return;
+      }
+      await fetchGroupDetail(group.group_id);
+    } catch (e: unknown) {
+      setBusyMsg(`Could not save the reviewed mark: ${e instanceof Error ? e.message : String(e)}`);
     }
   };
 
@@ -1922,6 +1951,18 @@ export default function App() {
                         {recheckLoading ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
                         {recheckLoading ? 'Checking GPU...' : 'Re-run Commercial Check'}
                       </button>
+                      <button
+                        className="btn btn-ghost"
+                        onClick={toggleCutsReviewed}
+                        title={
+                          v0?.cuts_reviewed_at
+                            ? `Reviewed ${new Date(v0.cuts_reviewed_at).toLocaleString()}. Click to clear the mark.`
+                            : 'Record that you have checked every ad cut in this file'
+                        }
+                        style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, borderColor: 'rgba(52,211,153,0.45)', color: '#6ee7b7' }}
+                      >
+                        <CheckCircle2 size={13} /> {v0?.cuts_reviewed_at ? 'Cuts Reviewed' : 'Mark Cuts Reviewed'}
+                      </button>
                       <button className="btn btn-ghost" onClick={addNewBreak} style={{ fontSize: 12 }}>
                         <Plus size={13} /> Add Break
                       </button>
@@ -2828,6 +2869,44 @@ export default function App() {
                       <span>{fmtTime(telem?.output_duration_sec ?? expectedRuntimeSec)}</span>
                     </div>
 
+                    {/* Preview Mode Switcher: Processed (Default) · A/B Split Slider · Original */}
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', maxWidth: 960, width: '100%', margin: '4px auto 0', gap: 10, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                        <span style={{ fontSize: 11.5, color: '#94a3b8' }}>Live Preview:</span>
+                        {(['processed', 'split', 'original'] as const).map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => setMasterPreviewMode(m)}
+                            className="btn"
+                            style={{
+                              fontSize: 11.5,
+                              padding: '3px 10px',
+                              background: masterPreviewMode === m ? 'rgba(56,189,248,0.22)' : 'rgba(15,23,42,0.65)',
+                              border: `1px solid ${masterPreviewMode === m ? '#38bdf8' : 'rgba(148,163,184,0.25)'}`,
+                              color: masterPreviewMode === m ? '#e0f2fe' : '#94a3b8',
+                            }}
+                          >
+                            {m === 'processed' ? 'Processed' : m === 'split' ? 'A/B Split' : 'Original'}
+                          </button>
+                        ))}
+                      </div>
+                      {masterPreviewMode === 'split' && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: '#94a3b8' }}>
+                          <span>Orig</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            value={masterSplitPct}
+                            onChange={(e) => setMasterSplitPct(Number(e.target.value))}
+                            style={{ width: 160, accentColor: '#38bdf8', cursor: 'ew-resize' }}
+                          />
+                          <span style={{ color: '#34d399' }}>Proc ({masterSplitPct}%)</span>
+                        </div>
+                      )}
+                    </div>
+
                     {/* Large Live GPU Stream Preview Window — Double-click for Fullscreen */}
                     <div
                       onDoubleClick={() => setFullscreenLive(true)}
@@ -2842,14 +2921,82 @@ export default function App() {
                         overflow: 'hidden',
                         background: '#020617',
                         border: '1.5px solid rgba(56,189,248,0.45)',
-                        cursor: 'zoom-in',
+                        cursor: masterPreviewMode === 'split' ? 'ew-resize' : 'zoom-in',
                       }}
                     >
-                      <img
-                        src={`/api/groups/${group.group_id}/live-frame?t=${liveTick}`}
-                        alt="Live Mastering Output Preview"
-                        style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
-                      />
+                      {masterPreviewMode === 'split' ? (
+                        <>
+                          <img
+                            src={`/api/groups/${group.group_id}/live-frame?which=processed&t=${liveTick}`}
+                            alt="Live Mastering Processed Output"
+                            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
+                          />
+                          <img
+                            src={`/api/groups/${group.group_id}/live-frame?which=original&t=${liveTick}`}
+                            alt="Live Mastering Original Source"
+                            style={{
+                              position: 'absolute',
+                              inset: 0,
+                              width: '100%',
+                              height: '100%',
+                              objectFit: 'contain',
+                              display: 'block',
+                              clipPath: `inset(0 ${100 - masterSplitPct}% 0 0)`,
+                            }}
+                          />
+                          <div
+                            style={{
+                              position: 'absolute',
+                              top: 0,
+                              bottom: 0,
+                              left: `${masterSplitPct}%`,
+                              width: 2,
+                              background: '#38bdf8',
+                              boxShadow: '0 0 8px rgba(56,189,248,0.85)',
+                              pointerEvents: 'none',
+                            }}
+                          />
+                          <div
+                            className="mono"
+                            style={{
+                              position: 'absolute',
+                              top: 10,
+                              left: 12,
+                              fontSize: 11,
+                              padding: '3px 8px',
+                              borderRadius: 5,
+                              background: 'rgba(2, 6, 23, 0.82)',
+                              color: '#cbd5e1',
+                            }}
+                          >
+                            ORIGINAL | <span style={{ color: '#34d399' }}>PROCESSED</span>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <img
+                            src={`/api/groups/${group.group_id}/live-frame?which=${masterPreviewMode}&t=${liveTick}`}
+                            alt={`Live Mastering ${masterPreviewMode} Preview`}
+                            style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
+                          />
+                          <div
+                            className="mono"
+                            style={{
+                              position: 'absolute',
+                              top: 10,
+                              left: 12,
+                              fontSize: 11,
+                              padding: '3px 8px',
+                              borderRadius: 5,
+                              background: 'rgba(2, 6, 23, 0.82)',
+                              border: `1px solid ${masterPreviewMode === 'processed' ? 'rgba(52,211,153,0.5)' : 'rgba(148,163,184,0.4)'}`,
+                              color: masterPreviewMode === 'processed' ? '#34d399' : '#cbd5e1',
+                            }}
+                          >
+                            {masterPreviewMode === 'processed' ? 'PROCESSED GPU OUTPUT' : 'ORIGINAL SOURCE'}
+                          </div>
+                        </>
+                      )}
                       <div
                         className="mono"
                         style={{
