@@ -169,7 +169,8 @@ __global__ void window_median_persist_kernel(
 
     if (strong) {
         atomicAdd(out_px_cnt, 1);
-        if (x >= 40 && x < kSw - 40) {
+        // Track column occupancy across the CENTER 50% of the frame [160..480] (excludes BL/BR corner BUGs!)
+        if (x >= 160 && x < kSw - 160) {
             out_col_has[x] = 1;
         }
     }
@@ -571,10 +572,12 @@ done_decode:
         if (h_px < 450) continue;
         cudaMemcpy(h_col.data(), d_col_has, (size_t)kSw * sizeof(int), cudaMemcpyDeviceToHost);
         int col_sum = 0;
-        for (int x = 40; x < kSw - 40; ++x) col_sum += (h_col[x] > 0 ? 1 : 0);
-        float h_span = (float)col_sum / (float)(kSw - 80);
-        float score = (float)h_px * h_span;
-        if (h_span >= 0.30f && score > best_score) {
+        // Require strong horizontal span across the CENTER 50% [160..480] so BL/BR corner BUGs
+        // with an empty center NEVER falsely trigger the banner scanner!
+        for (int x = 160; x < kSw - 160; ++x) col_sum += (h_col[x] > 0 ? 1 : 0);
+        float center_span = (float)col_sum / (float)(kSw - 320);
+        float score = (float)h_px * center_span;
+        if (center_span >= 0.36f && score > best_score) {
             best_score = score;
             best_s = s;
             best_e = e;
@@ -638,12 +641,16 @@ done_decode:
     cudaFree(d_var);
 
     float up_span_diff = (h_var[1] > 1.0f) ? (h_var[0] / h_var[1]) : 0.0f;
-    if (up_span_diff < 5.5f) {
+    // If the overlay never turned OFF in the scan window (n_off < 4), require stronger
+    // multi-scene upper-frame change (>= 11.0) so a single locked-off dialogue shot with
+    // permanent corner BUGs + stationary background props (e.g. Christmas tree/lights) is rejected!
+    float min_up_var = (off_ks.size() < 4) ? 11.0f : 5.5f;
+    if (up_span_diff < min_up_var) {
         if (d_on_ks) cudaFree(d_on_ks);
         if (d_off_ks) cudaFree(d_off_ks);
         double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         cleanup_all();
-        return json({{"found", false}, {"reason", "static_scene_not_banner"}, {"up_var", up_span_diff}, {"elapsed_sec", elapsed}}).dump();
+        return json({{"found", false}, {"reason", "static_scene_not_banner"}, {"up_var", up_span_diff}, {"off_samples", off_ks.size()}, {"elapsed_sec", elapsed}}).dump();
     }
 
     // 6. Final ON-vs-OFF differential edge map on GPU 0
@@ -726,6 +733,14 @@ done_decode:
         if (sc > best_body_score) { best_body_score = sc; best_l = l; }
     }
     const CompBox& bb = c_boxes[best_l];
+    // Final geometric sanity check: a real wide banner MUST span >= 34% of the frame width
+    // AND cross into the center 40% [192..448] (never a lone corner BUG + nearby tree/prop!).
+    int bb_w = bb.x1 - bb.x0 + 1;
+    bool crosses_center = (bb.x0 < 380) && (bb.x1 > 260);
+    if (bb_w < (int)(kSw * 0.34f) || !crosses_center) {
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return json({{"found", false}, {"reason", "not_wide_center_banner"}, {"bb_w", bb_w}, {"elapsed_sec", elapsed}}).dump();
+    }
     std::vector<uint8_t> clean_small((size_t)kRh * kSw, 0);
     int clean_cnt = 0;
     int min_x = kSw, min_y = kRh, max_x = -1, max_y = -1;
