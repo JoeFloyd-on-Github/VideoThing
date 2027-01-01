@@ -19,6 +19,11 @@ so pytest prints live quantitative metrics every run and triggers `XPASS` as soo
   2. `keller_1968s_hallmarkplus_red_qr`:
      Opaque full-width red Hallmark+ "Twelve Dates 'Til Christmas" bar (`[74, 856, 1381, 186]`) +
      right-hand white QR box (`[1456, 856, 244, 190]`) over bright outdoor crowd scene.
+  3. `keller_4799s_winter_escape`:
+     Multi-color lower-third "Winter Escape / All Month Long" banner (`[728, 885, 1086, 145]`,
+     navy crown badge + cream center ribbon + teal right ribbon, no QR box) over an outdoor
+     crowd scene. User-rated partial/almost-working result on `banner_removal@0.1.0` with
+     visible blur/color-smear artifacts.
 """
 
 from __future__ import annotations
@@ -51,11 +56,13 @@ class BannerBenchmarkCase:
     scan_dur_sec: float
     eval_start_sec: float
     eval_dur_sec: float
-    bar_color_kind: str  # "purple" | "red"
+    bar_color_kind: str  # "purple" | "red" | "winter_escape"
     bar_bbox_px: tuple[int, int, int, int]
-    qr_bbox_px: tuple[int, int, int, int]
+    qr_bbox_px: tuple[int, int, int, int] | None
     full_bbox_px: tuple[int, int, int, int]
     xfail_reason: str
+    category: str = "banner_removal_failed"
+    expected_xfail: bool = True
 
 
 FAILED_BANNER_CASES: list[BannerBenchmarkCase] = [
@@ -91,6 +98,23 @@ FAILED_BANNER_CASES: list[BannerBenchmarkCase] = [
             "the solid red bar plus a blurry right-hand QR smudge over the crowd."
         ),
     ),
+    BannerBenchmarkCase(
+        case_id="keller_4799s_winter_escape",
+        clip_id="keller_vacation_2025_winter_escape_banner_4799s",
+        scan_dur_sec=22.0,
+        eval_start_sec=11.4,
+        eval_dur_sec=2.0,
+        bar_color_kind="winter_escape",
+        bar_bbox_px=(728, 885, 1086, 145),
+        qr_bbox_px=None,
+        full_bbox_px=(728, 885, 1086, 145),
+        category="banner_removal_partial",
+        expected_xfail=False,
+        xfail_reason=(
+            "Partial/almost-working banner removal baseline on banner_removal@0.1.0: covers the "
+            "Winter Escape ribbon well but leaves blurred teal/cream/navy smear artifacts."
+        ),
+    ),
 ]
 
 
@@ -100,6 +124,11 @@ def _bar_color_mask(ycc: np.ndarray, kind: str) -> np.ndarray:
         return (Cr > 142) & (Cb > 145) & (Y > 25)
     if kind == "red":
         return (Cr > 165) & (Cb < 120) & (Y > 20)
+    if kind == "winter_escape":
+        teal = (Cr < 110) & (Cb > 124) & (Y > 65)
+        cream = (Y > 195) & (Cr >= 115) & (Cr <= 145) & (Cb >= 105) & (Cb <= 135)
+        navy = (Cb > 133) & (Cr < 122) & (Y < 130) & (Y > 30)
+        return teal | cream | navy
     raise ValueError(f"Unsupported bar_color_kind: {kind}")
 
 
@@ -135,11 +164,14 @@ def _evaluate_banner_case(
         det_mask_full[hy : hy + hh, hx : hx + hw] = m_raw > 32
 
     bx, by, bw, bh = case.bar_bbox_px
-    qx, qy, qw, qh = case.qr_bbox_px
     fx, fy, fw, fh = case.full_bbox_px
 
     bar_mask_cov = 100.0 * float(np.mean(det_mask_full[by : by + bh, bx : bx + bw]))
-    qr_mask_cov = 100.0 * float(np.mean(det_mask_full[qy : qy + qh, qx : qx + qw]))
+    if case.qr_bbox_px is not None:
+        qx, qy, qw, qh = case.qr_bbox_px
+        qr_mask_cov: float | None = 100.0 * float(np.mean(det_mask_full[qy : qy + qh, qx : qx + qw]))
+    else:
+        qr_mask_cov = None
     full_mask_cov = 100.0 * float(np.mean(det_mask_full[fy : fy + fh, fx : fx + fw]))
 
     res = store.eval_chain_raw_vram(
@@ -166,12 +198,18 @@ def _evaluate_banner_case(
         proc_bar_px = int(np.sum(_bar_color_mask(proc_ycc[by : by + bh, bx : bx + bw], case.bar_color_kind)))
         bar_removed_pct = 100.0 * max(0.0, orig_bar_px - proc_bar_px) / float(max(1, orig_bar_px))
 
-        # 2. High-contrast white QR box elimination
-        o_q = orig_ycc[qy : qy + qh, qx : qx + qw]
-        p_q = proc_ycc[qy : qy + qh, qx : qx + qw]
-        orig_qr_px = int(np.sum((o_q[:, :, 0] > 185) & (np.abs(o_q[:, :, 1].astype(int) - 128) < 35)))
-        proc_qr_px = int(np.sum((p_q[:, :, 0] > 185) & (np.abs(p_q[:, :, 1].astype(int) - 128) < 35)))
-        qr_removed_pct = 100.0 * max(0.0, orig_qr_px - proc_qr_px) / float(max(1, orig_qr_px))
+        # 2. High-contrast white QR box elimination (when present)
+        if case.qr_bbox_px is not None:
+            qx, qy, qw, qh = case.qr_bbox_px
+            o_q = orig_ycc[qy : qy + qh, qx : qx + qw]
+            p_q = proc_ycc[qy : qy + qh, qx : qx + qw]
+            orig_qr_px = int(np.sum((o_q[:, :, 0] > 185) & (np.abs(o_q[:, :, 1].astype(int) - 128) < 35)))
+            proc_qr_px = int(np.sum((p_q[:, :, 0] > 185) & (np.abs(p_q[:, :, 1].astype(int) - 128) < 35)))
+            qr_removed_pct: float | None = round(100.0 * max(0.0, orig_qr_px - proc_qr_px) / float(max(1, orig_qr_px)), 2)
+        else:
+            orig_qr_px = 0
+            proc_qr_px = 0
+            qr_removed_pct = None
 
         # 3. Sobel edge energy reduction inside combined GT banner+QR box
         og = orig_ycc[:, :, 0].astype(np.float32)
@@ -201,14 +239,14 @@ def _evaluate_banner_case(
             "detected_bbox_px": [hx, hy, hw, hh],
             "gt_full_bbox_px": list(case.full_bbox_px),
             "bar_mask_coverage_pct": round(bar_mask_cov, 2),
-            "qr_mask_coverage_pct": round(qr_mask_cov, 2),
+            "qr_mask_coverage_pct": round(qr_mask_cov, 2) if qr_mask_cov is not None else None,
             "full_mask_coverage_pct": round(full_mask_cov, 2),
             "orig_bar_px": orig_bar_px,
             "proc_bar_px": proc_bar_px,
             "bar_color_removed_pct": round(bar_removed_pct, 2),
             "orig_qr_px": orig_qr_px,
             "proc_qr_px": proc_qr_px,
-            "qr_box_removed_pct": round(qr_removed_pct, 2),
+            "qr_box_removed_pct": qr_removed_pct,
             "edge_before": round(edge_before, 2),
             "edge_after": round(edge_after, 2),
             "edge_energy_reduction_pct": round(edge_red_pct, 2),
@@ -226,19 +264,27 @@ def test_failed_banner_case_registered_and_measurable(case: BannerBenchmarkCase,
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     entry = next((c for c in (manifest.get("clips") or []) if c.get("clip_id") == case.clip_id), None)
     assert entry is not None, f"{case.clip_id} missing from manifest.json"
-    assert entry["category"] == "banner_removal_failed"
+    assert entry["category"] == case.category
     assert Path(entry["clip_path"]).exists()
 
     score = _evaluate_banner_case(case, tmp_path, plugin_version="0.1.0")
     print(f"\n[BANNER REMOVAL BENCHMARK: {case.case_id}]", json.dumps(score, indent=2))
     assert score["orig_bar_px"] > 100_000
-    assert score["orig_qr_px"] > 4_000
+    if case.qr_bbox_px is not None:
+        assert score["orig_qr_px"] > 4_000
     assert score["outside_leak_px"] == 0, f"Banner removal must not leak outside banner ROI: {score}"
 
 
 @pytest.mark.parametrize(
     "case",
-    [pytest.param(c, id=c.case_id, marks=pytest.mark.xfail(strict=True, reason=c.xfail_reason)) for c in FAILED_BANNER_CASES],
+    [
+        pytest.param(
+            c,
+            id=c.case_id,
+            marks=pytest.mark.xfail(strict=True, reason=c.xfail_reason) if c.expected_xfail else (),
+        )
+        for c in FAILED_BANNER_CASES
+    ],
 )
 def test_banner_removal_quality_gate(case: BannerBenchmarkCase, tmp_path: Path) -> None:
     """
@@ -257,17 +303,19 @@ def test_banner_removal_quality_gate(case: BannerBenchmarkCase, tmp_path: Path) 
         f"Incomplete banner mask coverage: {score['full_mask_coverage_pct']}% < 85% "
         f"(detected={score['detected_bbox_px']} vs gt={score['gt_full_bbox_px']})"
     )
-    assert score["qr_mask_coverage_pct"] >= 80.0, (
-        f"Right-hand QR box missed by banner mask: {score['qr_mask_coverage_pct']}% < 80%"
-    )
+    if case.qr_bbox_px is not None:
+        assert score["qr_mask_coverage_pct"] >= 80.0, (
+            f"Right-hand QR box missed by banner mask: {score['qr_mask_coverage_pct']}% < 80%"
+        )
     assert score["bar_color_removed_pct"] >= 90.0, (
         f"Opaque {case.bar_color_kind} bar not removed: only {score['bar_color_removed_pct']}% removed "
         f"({score['proc_bar_px']:,} / {score['orig_bar_px']:,} {case.bar_color_kind} px still visible!)"
     )
-    assert score["qr_box_removed_pct"] >= 85.0, (
-        f"White QR code box not removed: only {score['qr_box_removed_pct']}% removed "
-        f"({score['proc_qr_px']:,} / {score['orig_qr_px']:,} white QR px still visible!)"
-    )
+    if case.qr_bbox_px is not None:
+        assert score["qr_box_removed_pct"] >= 85.0, (
+            f"White QR code box not removed: only {score['qr_box_removed_pct']}% removed "
+            f"({score['proc_qr_px']:,} / {score['orig_qr_px']:,} white QR px still visible!)"
+        )
     assert score["edge_energy_reduction_pct"] >= 55.0, (
         f"Insufficient banner edge/text removal: {score['edge_energy_reduction_pct']}% < 55%"
     )

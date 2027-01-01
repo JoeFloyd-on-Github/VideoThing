@@ -1576,7 +1576,43 @@
         }
       },
       "mined_at": 1798751050
+    },
+    {
+      "clip_id": "keller_vacation_2025_winter_escape_banner_4799s",
+      "category": "banner_removal_partial",
+      "source_name": "A Keller Christmas Vacation.mp4",
+      "source_path": "/home/jfloyd/Desktop/2025/A Keller Christmas Vacation.mp4",
+      "source_timestamp_sec": 4787.0,
+      "peak_banner_sec_in_clip": 12.4,
+      "peak_banner_sec_in_source": 4799.4,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/keller_vacation_2025_winter_escape_banner_4799s.mp4",
+      "duration_sec": 22.25,
+      "reason": "PARTIAL / ALMOST-WORKING BANNER REMOVAL BENCHMARK: Multi-color lower-third 'Winter Escape / All Month Long' ribbon (navy crown badge + cream center + teal right ribbon, no QR box) over outdoor crowd. User noted it almost works on banner_removal@0.1.0 with visible blur/smear artifacts.",
+      "ground_truth": {
+        "banner_active_clip_sec": [6.25, 16.0],
+        "banner_bbox_px": [728, 885, 1086, 145],
+        "combined_bbox_px": [728, 885, 1086, 145],
+        "expected_status": "partial_almost_working_v0.1.0"
+      },
+      "baseline": {
+        "width": 1920,
+        "height": 1080,
+        "fps": 60.0,
+        "field_order": "progressive",
+        "banner_removal_v0_1_0": {
+          "status": "PARTIAL_PASS",
+          "fps": 146.2,
+          "detected_bbox_px": [711, 870, 1116, 186],
+          "full_mask_coverage_pct": 99.34,
+          "bar_mask_coverage_pct": 99.34,
+          "bar_color_removed_pct": 99.3,
+          "edge_energy_reduction_pct": 80.4,
+          "boundary_seam_l1": 4.86,
+          "outside_leak_px": 0
+        }
+      },
+      "mined_at": 1798751250
     }
   ],
-  "updated_at": 1798751050
+  "updated_at": 1798751250
 }
