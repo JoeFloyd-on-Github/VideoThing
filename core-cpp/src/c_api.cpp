@@ -416,6 +416,9 @@ char* vidclean_remaster_handle_chain_meta(
                     if (md.contains("vidclean_output_cq") && md["vidclean_output_cq"].is_number_integer()) {
                         opts.cq = md["vidclean_output_cq"].get<int>();
                     }
+                    if (md.contains("vidclean_output_audio_bitrate_kbps") && md["vidclean_output_audio_bitrate_kbps"].is_number_integer()) {
+                        opts.audio_bitrate_kbps = md["vidclean_output_audio_bitrate_kbps"].get<int>();
+                    }
                 }
             } catch (...) {
             }

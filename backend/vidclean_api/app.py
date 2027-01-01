@@ -131,6 +131,8 @@ class ResumeRequest(BaseModel):
     output_codec: str = "h264_nvenc"
     output_container: str = "mp4"
     output_quality: str = "auto"
+    video_bitrate_kbps: int = 0
+    audio_bitrate_kbps: int = 0
 
 
 class ReviewCutsRequest(BaseModel):
@@ -682,9 +684,15 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
     output_codec = body.output_codec if body is not None else "h264_nvenc"
     output_container = body.output_container if body is not None else "mp4"
     output_quality = body.output_quality if body is not None else "auto"
+    video_bitrate_kbps = body.video_bitrate_kbps if body is not None else 0
+    audio_bitrate_kbps = body.audio_bitrate_kbps if body is not None else 0
 
     from vidclean_ai.pipeline import _CANCEL_EVENTS, _JOB_LOCK, normalize_output_format
-    out_fmt = normalize_output_format(output_codec, output_container, output_quality)
+    out_fmt = normalize_output_format(
+        output_codec, output_container, output_quality,
+        video_bitrate_kbps=video_bitrate_kbps,
+        audio_bitrate_kbps=audio_bitrate_kbps,
+    )
     with _JOB_LOCK:
         ev = _CANCEL_EVENTS.get(group_id)
         if ev is not None:
@@ -708,6 +716,8 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
                 output_codec=out_fmt["codec"],
                 output_container=out_fmt["container"],
                 output_quality=out_fmt["quality"],
+                video_bitrate_kbps=out_fmt["video_bitrate_kbps"],
+                audio_bitrate_kbps=out_fmt["audio_bitrate_kbps"],
             )
             # Post-master background indexing of ONLY human-verified commercial cuts into Known Commercial DB
             fresh_g = db.load_full_group_state(group_id) or g
@@ -748,12 +758,14 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
         "output_codec": out_fmt["codec"],
         "output_container": out_fmt["container"],
         "output_quality": out_fmt["quality"],
+        "video_bitrate_kbps": out_fmt["video_bitrate_kbps"],
+        "audio_bitrate_kbps": out_fmt["audio_bitrate_kbps"],
     }
 
 
 @app.get("/api/output-formats")
 def get_output_formats():
-    """Return supported output video encoders, containers, and quality presets for mastering."""
+    """Return supported output video encoders, containers, quality presets, and bitrate ranges."""
     return {
         "codecs": [
             {"id": "h264_nvenc", "label": "H.264 (NVENC GPU)", "backend": "gpu", "note": "Fastest, widest compatibility"},
@@ -774,6 +786,9 @@ def get_output_formats():
             {"id": "compact", "label": "Compact (3 Mbps H.264 / 2.2 Mbps HEVC)"},
             {"id": "lossless", "label": "Lossless (qp=0 / CRF 0)"},
         ],
+        "video_bitrate_kbps_range": {"min": 250, "max": 100000, "auto_value": 0},
+        "audio_bitrate_kbps_presets": [0, 128, 192, 256, 320, 384],
+        "audio_bitrate_kbps_range": {"min": 64, "max": 640, "copy_value": 0},
     }
 
 

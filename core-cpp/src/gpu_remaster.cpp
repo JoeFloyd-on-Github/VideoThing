@@ -6,6 +6,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/audio_fifo.h>
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/hwcontext.h>
@@ -373,11 +374,73 @@ RemasterResult remaster_tiered_segments(
     out_vst->time_base = venc->time_base;
 
     AVStream* out_ast = nullptr;
+    AVCodecContext* adec = nullptr;
+    AVCodecContext* aenc = nullptr;
+    SwrContext* swr = nullptr;
+    AVAudioFifo* afifo = nullptr;
+    AVFrame* a_dec_fr = nullptr;
+    AVFrame* a_enc_fr = nullptr;
+    AVPacket* a_enc_pkt = nullptr;
+    int64_t a_samples_written = 0;
+    const bool transcode_audio = (in_ast != nullptr && opts.audio_bitrate_kbps > 0);
     if (in_ast) {
         out_ast = avformat_new_stream(ofmt, nullptr);
-        avcodec_parameters_copy(out_ast->codecpar, in_ast->codecpar);
-        out_ast->codecpar->codec_tag = 0;
-        out_ast->time_base = in_ast->time_base;
+        if (transcode_audio) {
+            const AVCodec* adec_c = avcodec_find_decoder(in_ast->codecpar->codec_id);
+            const int in_ch = std::max(1, in_ast->codecpar->ch_layout.nb_channels);
+            const bool use_ac3 = (in_ch > 2 && avcodec_find_encoder_by_name("ac3") != nullptr);
+            const AVCodec* aenc_c = avcodec_find_encoder_by_name(use_ac3 ? "ac3" : "aac");
+            if (adec_c && aenc_c) {
+                adec = avcodec_alloc_context3(adec_c);
+                avcodec_parameters_to_context(adec, in_ast->codecpar);
+                if (avcodec_open2(adec, adec_c, nullptr) == 0) {
+                    aenc = avcodec_alloc_context3(aenc_c);
+                    av_channel_layout_copy(&aenc->ch_layout, &adec->ch_layout);
+                    if (aenc->ch_layout.nb_channels <= 0) {
+                        av_channel_layout_default(&aenc->ch_layout, std::min(in_ch, 2));
+                    }
+                    aenc->sample_rate = (adec->sample_rate > 0) ? adec->sample_rate : 48000;
+                    aenc->sample_fmt = aenc_c->sample_fmts ? aenc_c->sample_fmts[0] : AV_SAMPLE_FMT_FLTP;
+                    aenc->bit_rate = (int64_t)std::clamp(opts.audio_bitrate_kbps, 64, 640) * 1000LL;
+                    aenc->time_base = AVRational{1, aenc->sample_rate};
+                    if (ofmt->oformat->flags & AVFMT_GLOBALHEADER) {
+                        aenc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+                    }
+                    if (avcodec_open2(aenc, aenc_c, nullptr) == 0) {
+                        swr_alloc_set_opts2(
+                            &swr,
+                            &aenc->ch_layout, aenc->sample_fmt, aenc->sample_rate,
+                            &adec->ch_layout, adec->sample_fmt, adec->sample_rate,
+                            0, nullptr
+                        );
+                        if (swr && swr_init(swr) == 0) {
+                            afifo = av_audio_fifo_alloc(aenc->sample_fmt, aenc->ch_layout.nb_channels, 4096);
+                            a_dec_fr = av_frame_alloc();
+                            a_enc_fr = av_frame_alloc();
+                            a_enc_pkt = av_packet_alloc();
+                            avcodec_parameters_from_context(out_ast->codecpar, aenc);
+                            out_ast->codecpar->codec_tag = 0;
+                            out_ast->time_base = aenc->time_base;
+                        } else {
+                            if (swr) swr_free(&swr);
+                            avcodec_free_context(&aenc);
+                            avcodec_free_context(&adec);
+                        }
+                    } else {
+                        avcodec_free_context(&aenc);
+                        avcodec_free_context(&adec);
+                    }
+                } else {
+                    avcodec_free_context(&adec);
+                }
+            }
+        }
+        if (!aenc) {
+            // Fast lossless audio bitstream copy (default when audio_bitrate_kbps == 0 or fallback)
+            avcodec_parameters_copy(out_ast->codecpar, in_ast->codecpar);
+            out_ast->codecpar->codec_tag = 0;
+            out_ast->time_base = in_ast->time_base;
+        }
     }
 
     AVDictionary* mux_opts = nullptr;
@@ -546,18 +609,62 @@ RemasterResult remaster_tiered_segments(
                 int64_t bts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
                 double t = ts_sec(bts, in_ast->time_base);
                 if (t >= seg_s && t <= seg_e) {
-                    double out_t = timeline_offset + (t - seg_s);
-                    int64_t a_pts = (int64_t)std::llround(out_t / av_q2d(out_ast->time_base));
-                    if (a_pts <= last_a_pts) a_pts = last_a_pts + 1;
-                    last_a_pts = a_pts;
+                    if (aenc && adec && swr && afifo) {
+                        if (avcodec_send_packet(adec, pkt) == 0) {
+                            while (avcodec_receive_frame(adec, a_dec_fr) == 0) {
+                                int dst_nb = (int)av_rescale_rnd(
+                                    swr_get_delay(swr, adec->sample_rate) + a_dec_fr->nb_samples,
+                                    aenc->sample_rate, adec->sample_rate, AV_ROUND_UP
+                                );
+                                uint8_t** conv_data = nullptr;
+                                int conv_ls = 0;
+                                if (av_samples_alloc_array_and_samples(
+                                        &conv_data, &conv_ls, aenc->ch_layout.nb_channels,
+                                        dst_nb, aenc->sample_fmt, 0) >= 0) {
+                                    int n_out = swr_convert(
+                                        swr, conv_data, dst_nb,
+                                        const_cast<const uint8_t**>(a_dec_fr->data), a_dec_fr->nb_samples
+                                    );
+                                    if (n_out > 0) {
+                                        av_audio_fifo_realloc(afifo, av_audio_fifo_size(afifo) + n_out);
+                                        av_audio_fifo_write(afifo, reinterpret_cast<void**>(conv_data), n_out);
+                                    }
+                                    av_freep(&conv_data[0]);
+                                    av_freep(&conv_data);
+                                }
+                                av_frame_unref(a_dec_fr);
+                                const int fsz = (aenc->frame_size > 0) ? aenc->frame_size : 1024;
+                                while (av_audio_fifo_size(afifo) >= fsz) {
+                                    av_frame_unref(a_enc_fr);
+                                    a_enc_fr->nb_samples = fsz;
+                                    av_channel_layout_copy(&a_enc_fr->ch_layout, &aenc->ch_layout);
+                                    a_enc_fr->format = aenc->sample_fmt;
+                                    a_enc_fr->sample_rate = aenc->sample_rate;
+                                    if (av_frame_get_buffer(a_enc_fr, 0) == 0) {
+                                        av_audio_fifo_read(afifo, reinterpret_cast<void**>(a_enc_fr->data), fsz);
+                                        a_enc_fr->pts = a_samples_written;
+                                        a_samples_written += fsz;
+                                        if (avcodec_send_frame(aenc, a_enc_fr) == 0) {
+                                            drain_encoder(aenc, ofmt, out_ast, a_enc_pkt);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        double out_t = timeline_offset + (t - seg_s);
+                        int64_t a_pts = (int64_t)std::llround(out_t / av_q2d(out_ast->time_base));
+                        if (a_pts <= last_a_pts) a_pts = last_a_pts + 1;
+                        last_a_pts = a_pts;
 
-                    AVPacket* ap = av_packet_clone(pkt);
-                    ap->stream_index = out_ast->index;
-                    ap->pts = a_pts;
-                    ap->dts = a_pts;
-                    ap->pos = -1;
-                    av_interleaved_write_frame(ofmt, ap);
-                    av_packet_free(&ap);
+                        AVPacket* ap = av_packet_clone(pkt);
+                        ap->stream_index = out_ast->index;
+                        ap->pts = a_pts;
+                        ap->dts = a_pts;
+                        ap->pos = -1;
+                        av_interleaved_write_frame(ofmt, ap);
+                        av_packet_free(&ap);
+                    }
                 } else if (t > seg_e + 0.5) {
                     a_done = true;
                 }
@@ -593,8 +700,28 @@ RemasterResult remaster_tiered_segments(
         timeline_offset += (seg_e - seg_s);
     }
 
-    // Flush NVENC encoder & 64-bit chunked AVIO writer (skip if cancelled)
+    // Flush NVENC encoder, optional audio transcoder & 64-bit chunked AVIO writer (skip if cancelled)
     if (!cancelled) {
+        if (aenc && afifo && a_enc_fr && a_enc_pkt) {
+            int rem = av_audio_fifo_size(afifo);
+            if (rem > 0) {
+                av_frame_unref(a_enc_fr);
+                a_enc_fr->nb_samples = rem;
+                av_channel_layout_copy(&a_enc_fr->ch_layout, &aenc->ch_layout);
+                a_enc_fr->format = aenc->sample_fmt;
+                a_enc_fr->sample_rate = aenc->sample_rate;
+                if (av_frame_get_buffer(a_enc_fr, 0) == 0) {
+                    av_audio_fifo_read(afifo, reinterpret_cast<void**>(a_enc_fr->data), rem);
+                    a_enc_fr->pts = a_samples_written;
+                    a_samples_written += rem;
+                    if (avcodec_send_frame(aenc, a_enc_fr) == 0) {
+                        drain_encoder(aenc, ofmt, out_ast, a_enc_pkt);
+                    }
+                }
+            }
+            avcodec_send_frame(aenc, nullptr);
+            drain_encoder(aenc, ofmt, out_ast, a_enc_pkt);
+        }
         avcodec_send_frame(venc, nullptr);
         drain_encoder(venc, ofmt, out_vst, enc_pkt);
         av_write_trailer(ofmt);
@@ -604,6 +731,14 @@ RemasterResult remaster_tiered_segments(
     if (out_avio->buffer) av_freep(&out_avio->buffer);
     avio_context_free(&out_avio);
     ofmt->pb = nullptr;
+
+    if (a_enc_pkt) av_packet_free(&a_enc_pkt);
+    if (a_enc_fr) av_frame_free(&a_enc_fr);
+    if (a_dec_fr) av_frame_free(&a_dec_fr);
+    if (afifo) av_audio_fifo_free(afifo);
+    if (swr) swr_free(&swr);
+    if (aenc) avcodec_free_context(&aenc);
+    if (adec) avcodec_free_context(&adec);
 
     av_frame_free(&out_fr);
     av_frame_free(&dec_fr);

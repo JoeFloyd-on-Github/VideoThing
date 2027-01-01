@@ -24,6 +24,7 @@ struct RemasterOptions {
     bool enable_deblock = true;     // Legacy toggle -> maps to deblock@latest plugin when plugin_chain_json is empty
     std::string plugin_chain_json;  // Optional ordered JSON array of {"id","version","params"} versioned plugins
     int target_bitrate_kbps = 0;    // 0 = auto-match source bitrate, <0 = lossless NVENC (qp=0) for exact eval
+    int audio_bitrate_kbps = 0;     // 0 = copy original audio bitstream, >0 = transcode audio to target kbps
     std::string video_codec = "h264_nvenc";      // "h264_nvenc", "hevc_nvenc", "h264_nvenc_lossless"
     std::string container_format = "mp4";        // "mp4", "mkv", "mov"
     int cq = 0;                                  // Optional explicit NVENC CQ (0 = auto from bitrate)

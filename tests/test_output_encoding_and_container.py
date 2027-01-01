@@ -54,6 +54,14 @@ def test_normalize_output_format_presets_and_aliases() -> None:
     assert f4["codec"] == "h264_nvenc"
     assert f4["container"] == "mp4"
     assert f4["quality"] == "auto"
+    assert f4["video_bitrate_kbps"] == 0
+    assert f4["audio_bitrate_kbps"] == 0
+
+    f5 = normalize_output_format("h264_nvenc", "mp4", "auto", video_bitrate_kbps=7500, audio_bitrate_kbps=256)
+    assert f5["video_bitrate_kbps"] == 7500
+    assert f5["target_bitrate_kbps"] == 7500
+    assert f5["cq"] == 0
+    assert f5["audio_bitrate_kbps"] == 256
 
 
 def test_final_output_path_for_container_ext() -> None:
@@ -125,3 +133,49 @@ def test_gpu_vram_remaster_codecs_and_containers(
     assert v_streams[0]["codec_name"] == expected_codec
     if expected_tag:
         assert v_streams[0].get("codec_tag_string") == expected_tag
+
+
+def test_gpu_vram_remaster_explicit_audio_bitrate(tmp_path: Path) -> None:
+    if not TEST_CLIP.exists():
+        pytest.skip(f"Missing clip: {TEST_CLIP}")
+    store = GpuVideoStore.instance()
+    if not store.available:
+        pytest.skip("GpuVideoStore unavailable")
+
+    out_fmt = normalize_output_format("h264_nvenc", "mp4", "auto", video_bitrate_kbps=4000, audio_bitrate_kbps=192)
+    rem = store.remaster_chain_in_vram(
+        str(TEST_CLIP),
+        keep_segments=[(0.0, 3.0)],
+        plugin_chain=[],
+        target_bitrate_kbps=int(out_fmt["target_bitrate_kbps"]),
+        compute_gpu=0,
+        prefer_storage_gpu=-1,
+        metadata={
+            "vidclean_output_codec": out_fmt["codec"],
+            "vidclean_output_container": out_fmt["container"],
+            "vidclean_output_audio_bitrate_kbps": out_fmt["audio_bitrate_kbps"],
+        },
+    )
+    out_handle = int(rem["output_handle"])
+    out_file = tmp_path / "out_custom_bitrates.mp4"
+    try:
+        assert store.flush_handle_to_file(out_handle, str(out_file), audio_offset_ms=0.0)
+    finally:
+        store.release_handle(out_handle)
+
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "stream=codec_type,codec_name,bit_rate",
+            "-of", "json",
+            str(out_file),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    info = json.loads(probe.stdout)
+    v_streams = [s for s in info["streams"] if s.get("codec_type") == "video"]
+    a_streams = [s for s in info["streams"] if s.get("codec_type") == "audio"]
+    assert len(v_streams) == 1 and v_streams[0]["codec_name"] == "h264"
+    if a_streams:
+        assert a_streams[0]["codec_name"] in ("aac", "ac3")
+

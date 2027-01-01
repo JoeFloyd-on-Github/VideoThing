@@ -527,8 +527,10 @@ def normalize_output_format(
     output_codec: str | None = "h264_nvenc",
     output_container: str | None = "mp4",
     output_quality: str | None = "auto",
+    video_bitrate_kbps: int | None = 0,
+    audio_bitrate_kbps: int | None = 0,
 ) -> dict[str, Any]:
-    """Validate and normalize user-selected output encoding and container settings."""
+    """Validate and normalize user-selected output encoding, container, and bitrate settings."""
     codec = str(output_codec or "h264_nvenc").strip().lower()
     if codec in ("h264", "avc", "nvenc"):
         codec = "h264_nvenc"
@@ -567,6 +569,24 @@ def normalize_output_format(
     else:  # auto
         target_bitrate_kbps, cq, crf = 0, 0, 20
 
+    # Explicit user target video bitrate override (kbps), ignored for lossless mode
+    req_v_kbps = 0
+    try:
+        req_v_kbps = int(video_bitrate_kbps or 0)
+    except (TypeError, ValueError):
+        req_v_kbps = 0
+    if quality != "lossless" and req_v_kbps > 0:
+        target_bitrate_kbps = max(250, min(100000, req_v_kbps))
+        cq = 0  # Let explicit target bitrate drive rate control cleanly
+
+    # Explicit user target audio bitrate (kbps); 0 = copy original bitstream
+    req_a_kbps = 0
+    try:
+        req_a_kbps = int(audio_bitrate_kbps or 0)
+    except (TypeError, ValueError):
+        req_a_kbps = 0
+    audio_kbps = max(64, min(640, req_a_kbps)) if req_a_kbps > 0 else 0
+
     mime_map = {
         "mp4": "video/mp4",
         "mkv": "video/x-matroska",
@@ -579,6 +599,8 @@ def normalize_output_format(
         "mime_type": mime_map[container],
         "quality": quality,
         "target_bitrate_kbps": target_bitrate_kbps,
+        "video_bitrate_kbps": target_bitrate_kbps if target_bitrate_kbps > 0 else 0,
+        "audio_bitrate_kbps": audio_kbps,
         "cq": cq,
         "crf": crf,
         "is_cpu_codec": codec in ("libx264", "libx265"),
@@ -594,6 +616,8 @@ def execute_edl_direct_render(
     output_codec: str = "h264_nvenc",
     output_container: str = "mp4",
     output_quality: str = "auto",
+    video_bitrate_kbps: int = 0,
+    audio_bitrate_kbps: int = 0,
 ) -> dict[str, Any]:
     """
     Frame-accurate & sample-accurate Direct EDL -> Single-Pass Render.
@@ -712,15 +736,20 @@ def execute_edl_direct_render(
                 eta_sec=eta,
             )
 
-    out_fmt = normalize_output_format(output_codec, output_container, output_quality)
+    out_fmt = normalize_output_format(
+        output_codec, output_container, output_quality,
+        video_bitrate_kbps=video_bitrate_kbps,
+        audio_bitrate_kbps=audio_bitrate_kbps,
+    )
     is_mkv = out_fmt["container"] == "mkv"
     mux_flags = [] if is_mkv else ["-movflags", "+faststart"]
     hevc_tag_args = ["-tag:v", "hvc1"] if (out_fmt["is_hevc"] and not is_mkv) else []
-    audio_args = (
-        ["-c:a", "copy"]
-        if is_mkv
-        else ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
-    )
+    if out_fmt["audio_bitrate_kbps"] > 0:
+        audio_args = ["-c:a", "aac", "-b:a", f"{out_fmt['audio_bitrate_kbps']}k", "-ar", "48000", "-ac", "2"]
+    elif is_mkv:
+        audio_args = ["-c:a", "copy"]
+    else:
+        audio_args = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
 
     if out_fmt["is_cpu_codec"]:
         sw_enc = out_fmt["codec"]
@@ -728,11 +757,12 @@ def execute_edl_direct_render(
         is_cuda_vf = bool(video_filter and "hwupload_cuda" in video_filter)
         if is_cuda_vf and fb_filter_parts:
             fb_filter_parts[-1] = "[vcat]bwdif=mode=send_frame:parity=auto:deint=all[vout]"
-        sw_rate = (
-            ["-crf", "0", "-preset", "fast"]
-            if out_fmt["quality"] == "lossless"
-            else ["-crf", str(out_fmt["crf"]), "-preset", "fast"]
-        )
+        if out_fmt["quality"] == "lossless":
+            sw_rate = ["-crf", "0", "-preset", "fast"]
+        elif out_fmt["target_bitrate_kbps"] > 0 and video_bitrate_kbps > 0:
+            sw_rate = ["-b:v", f"{out_fmt['target_bitrate_kbps']}k", "-preset", "fast"]
+        else:
+            sw_rate = ["-crf", str(out_fmt["crf"]), "-preset", "fast"]
         cpu_cmd = list(cmd_cpu) + [
             "-progress", "pipe:2", "-nostats",
             "-filter_complex", ";".join(fb_filter_parts),
@@ -884,6 +914,8 @@ def run_group_pipeline(
     output_codec: str = "h264_nvenc",
     output_container: str = "mp4",
     output_quality: str = "auto",
+    video_bitrate_kbps: int = 0,
+    audio_bitrate_kbps: int = 0,
 ) -> dict[str, Any]:
     """
     Execute Stages 1-4 on a group of recordings with SQLite checkpointing & automatic crash resume.
@@ -1624,7 +1656,11 @@ def run_group_pipeline(
         )
         db.update_group_status(group_id, "ASSEMBLING", "stage4_assemble", 74.0, base_version_id=base_vid)
 
-        out_fmt = normalize_output_format(output_codec, output_container, output_quality)
+        out_fmt = normalize_output_format(
+            output_codec, output_container, output_quality,
+            video_bitrate_kbps=video_bitrate_kbps,
+            audio_bitrate_kbps=audio_bitrate_kbps,
+        )
         edl_path = work_dir / "master_edl.json"
         edl_path.write_text(json.dumps(splice_plan["edl"], indent=2))
         master_mp4 = work_dir / f"{group_id}_lossless_master{out_fmt['ext']}"
@@ -1731,6 +1767,8 @@ def run_group_pipeline(
                             }
                             if out_fmt["cq"] > 0:
                                 mp4_meta["vidclean_output_cq"] = out_fmt["cq"]
+                            if out_fmt["audio_bitrate_kbps"] > 0:
+                                mp4_meta["vidclean_output_audio_bitrate_kbps"] = out_fmt["audio_bitrate_kbps"]
 
                             # Enrich bug_removal step with ALL corner BUGs + GPU-verified full-movie banners!
                             if isinstance(chosen_chain, list) and any(st.get("id") == "bug_removal" for st in chosen_chain):
@@ -1777,6 +1815,8 @@ def run_group_pipeline(
                                 "output_codec": out_fmt["codec"],
                                 "output_container": out_fmt["container"],
                                 "output_quality": out_fmt["quality"],
+                                "video_bitrate_kbps": out_fmt["video_bitrate_kbps"],
+                                "audio_bitrate_kbps": out_fmt["audio_bitrate_kbps"],
                                 "plugin_chain": chosen_chain,
                                 "plugin_telemetry": rem.get("plugin_telemetry") or [],
                                 "total_pixels_modified": int(rem.get("total_pixels_modified", 0)),
@@ -1823,12 +1863,16 @@ def run_group_pipeline(
                         output_codec=out_fmt["codec"],
                         output_container=out_fmt["container"],
                         output_quality=out_fmt["quality"],
+                        video_bitrate_kbps=out_fmt["video_bitrate_kbps"],
+                        audio_bitrate_kbps=out_fmt["audio_bitrate_kbps"],
                     )
                     assembly_report["output_path"] = str(master_mp4)
                     assembly_report["staged_in_ram"] = ram_ws.in_ram
                     assembly_report["output_codec"] = out_fmt["codec"]
                     assembly_report["output_container"] = out_fmt["container"]
                     assembly_report["output_quality"] = out_fmt["quality"]
+                    assembly_report["video_bitrate_kbps"] = out_fmt["video_bitrate_kbps"]
+                    assembly_report["audio_bitrate_kbps"] = out_fmt["audio_bitrate_kbps"]
                 report_path.write_text(json.dumps(assembly_report, indent=2))
 
             if vram_out_handle is not None:

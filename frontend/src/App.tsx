@@ -242,6 +242,8 @@ interface FullGroup {
       output_codec?: string;
       output_container?: string;
       output_quality?: string;
+      video_bitrate_kbps?: number;
+      audio_bitrate_kbps?: number;
       output_gpu?: number;
       output_path?: string;
       preserved_original_path?: string;
@@ -779,6 +781,8 @@ export default function App() {
   const [outputCodec, setOutputCodec] = useState<string>('h264_nvenc');
   const [outputContainer, setOutputContainer] = useState<string>('mp4');
   const [outputQuality, setOutputQuality] = useState<string>('auto');
+  const [videoBitrateKbps, setVideoBitrateKbps] = useState<string>('');
+  const [audioBitrateKbps, setAudioBitrateKbps] = useState<number>(0);
   const [liveDiagPlugins, setLiveDiagPlugins] = useState<Array<{ id: string; name?: string; display_name?: string; requires_pair?: boolean; requires_two_taps?: boolean }>>([]);
   const [fullscreenLive, setFullscreenLive] = useState<boolean>(false);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
@@ -1476,6 +1480,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ plugin_chain: pluginChain }),
       });
+      const parsedVideoKbps = Number(videoBitrateKbps);
       const r = await fetch(`/api/groups/${group.group_id}/build-master`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1484,6 +1489,11 @@ export default function App() {
           output_codec: outputCodec,
           output_container: outputContainer,
           output_quality: outputCodec === 'h264_nvenc_lossless' ? 'lossless' : outputQuality,
+          video_bitrate_kbps:
+            outputCodec === 'h264_nvenc_lossless' || !Number.isFinite(parsedVideoKbps) || parsedVideoKbps <= 0
+              ? 0
+              : Math.round(parsedVideoKbps),
+          audio_bitrate_kbps: audioBitrateKbps,
         }),
       });
       if (!r.ok) {
@@ -3660,7 +3670,10 @@ export default function App() {
                     <select
                       value={outputCodec === 'h264_nvenc_lossless' ? 'lossless' : outputQuality}
                       disabled={isProcessing || outputCodec === 'h264_nvenc_lossless'}
-                      onChange={(e) => setOutputQuality(e.target.value)}
+                      onChange={(e) => {
+                        setOutputQuality(e.target.value);
+                        setVideoBitrateKbps('');
+                      }}
                       style={{
                         background: '#0f172a',
                         color: '#e2e8f0',
@@ -3675,6 +3688,62 @@ export default function App() {
                       <option value="balanced">Balanced (6 Mbps H.264 / 4.2 Mbps HEVC)</option>
                       <option value="compact">Compact (3 Mbps H.264 / 2.2 Mbps HEVC)</option>
                       <option value="lossless">Lossless (qp=0 / CRF 0)</option>
+                    </select>
+                  </label>
+
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: '#cbd5e1' }}>
+                    <span style={{ fontWeight: 600, color: '#94a3b8' }}>Video Bitrate (kbps)</span>
+                    <input
+                      type="number"
+                      min={250}
+                      max={100000}
+                      step={250}
+                      value={outputCodec === 'h264_nvenc_lossless' ? '' : videoBitrateKbps}
+                      disabled={isProcessing || outputCodec === 'h264_nvenc_lossless' || outputQuality === 'lossless'}
+                      placeholder={
+                        outputCodec === 'h264_nvenc_lossless' || outputQuality === 'lossless'
+                          ? 'Lossless (qp=0)'
+                          : outputQuality === 'high'
+                            ? (outputCodec.includes('hevc') || outputCodec.includes('265') ? '8000 (preset)' : '12000 (preset)')
+                            : outputQuality === 'balanced'
+                              ? (outputCodec.includes('hevc') || outputCodec.includes('265') ? '4200 (preset)' : '6000 (preset)')
+                              : outputQuality === 'compact'
+                                ? (outputCodec.includes('hevc') || outputCodec.includes('265') ? '2200 (preset)' : '3000 (preset)')
+                                : 'Auto (match source)'
+                      }
+                      onChange={(e) => setVideoBitrateKbps(e.target.value)}
+                      style={{
+                        background: '#0f172a',
+                        color: '#e2e8f0',
+                        border: '1px solid rgba(148,163,184,0.35)',
+                        borderRadius: 6,
+                        padding: '6px 8px',
+                        fontSize: 12.5,
+                      }}
+                    />
+                  </label>
+
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: '#cbd5e1' }}>
+                    <span style={{ fontWeight: 600, color: '#94a3b8' }}>Audio Bitrate (kbps)</span>
+                    <select
+                      value={audioBitrateKbps}
+                      disabled={isProcessing}
+                      onChange={(e) => setAudioBitrateKbps(Number(e.target.value))}
+                      style={{
+                        background: '#0f172a',
+                        color: '#e2e8f0',
+                        border: '1px solid rgba(148,163,184,0.35)',
+                        borderRadius: 6,
+                        padding: '6px 8px',
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <option value={0}>Copy Original (Lossless)</option>
+                      <option value={128}>128 kbps (AAC / AC3)</option>
+                      <option value={192}>192 kbps (AAC / AC3)</option>
+                      <option value={256}>256 kbps (AAC / AC3)</option>
+                      <option value={320}>320 kbps (AAC / AC3)</option>
+                      <option value={384}>384 kbps (AAC / AC3 5.1)</option>
                     </select>
                   </label>
                 </div>
@@ -4079,7 +4148,12 @@ export default function App() {
                           <strong>Format:</strong>{' '}
                           {group.lossless_master.assembly_report.output_codec || 'h264_nvenc'} ·{' '}
                           {(group.lossless_master.assembly_report.output_container || 'mp4').toUpperCase()} ·{' '}
-                          {group.lossless_master.assembly_report.output_quality || 'auto'}
+                          {group.lossless_master.assembly_report.video_bitrate_kbps && group.lossless_master.assembly_report.video_bitrate_kbps > 0
+                            ? `${group.lossless_master.assembly_report.video_bitrate_kbps} kbps video`
+                            : (group.lossless_master.assembly_report.output_quality || 'auto')} ·{' '}
+                          {group.lossless_master.assembly_report.audio_bitrate_kbps && group.lossless_master.assembly_report.audio_bitrate_kbps > 0
+                            ? `${group.lossless_master.assembly_report.audio_bitrate_kbps} kbps audio`
+                            : 'audio copy'}
                         </div>
                       )}
                       {group.lossless_master.assembly_report.preserved_original_path && (
