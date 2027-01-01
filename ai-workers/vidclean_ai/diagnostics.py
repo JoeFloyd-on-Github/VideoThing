@@ -82,12 +82,272 @@ def _sample_show_timestamps(
     return kept
 
 
+def _compute_dct_phash64_batch_gpu(frames: list[np.ndarray]) -> list[str]:
+    """Compute 64-bit 2D-DCT perceptual hashes in a single batched GPU pass via PyTorch CUDA."""
+    if not frames:
+        return []
+    try:
+        import torch
+        import torch.nn.functional as F
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA unavailable")
+        device = torch.device("cuda:0")
+        # Upload batch (N, H, W, 3) uint8 -> BT.601 luma (N, 1, H, W) float32 on GPU
+        arr = np.stack(frames, axis=0)
+        t_bgr = torch.from_numpy(arr).to(device=device, dtype=torch.float32)
+        t_y = (0.114 * t_bgr[:, :, :, 0] + 0.587 * t_bgr[:, :, :, 1] + 0.299 * t_bgr[:, :, :, 2])
+        # Skip near-black frames (< 20 mean luma)
+        means = t_y.mean(dim=(1, 2))
+        keep_mask = means >= 20.0
+        if not bool(keep_mask.any().item()):
+            return []
+        t_y = t_y[keep_mask].unsqueeze(1)  # (M, 1, H, W)
+        t_32 = F.interpolate(t_y, size=(32, 32), mode="area").squeeze(1)  # (M, 32, 32)
+        # Orthonormal 32x32 Type-II DCT basis matrix on GPU
+        n = torch.arange(32, device=device, dtype=torch.float32)
+        k = n.unsqueeze(1)
+        C = torch.cos(np.pi * (n + 0.5) * k / 32.0) * np.sqrt(2.0 / 32.0)
+        C[0, :] *= (1.0 / np.sqrt(2.0))
+        dct = C @ t_32 @ C.T  # (M, 32, 32)
+        low = dct[:, :8, :8].reshape(-1, 64)
+        med = low[:, 1:].median(dim=1, keepdim=True).values
+        bits = (low > med).to(torch.int64).cpu().numpy()
+        out: list[str] = []
+        for row in bits:
+            val = 0
+            for i in range(64):
+                if row[i]:
+                    val |= 1 << i
+            out.append(f"{val:016x}")
+        return out
+    except Exception:
+        return [_compute_dct_phash64(fr) for fr in frames if float(np.mean(fr)) >= 20.0]
+
+
+def _analyze_video_dropouts_gpu(
+    sampled_frames: list[tuple[float, np.ndarray]],
+    src_w: int,
+    src_h: int,
+    duration_sec: float,
+) -> list[dict[str, Any]]:
+    """Run batched video luma, Laplacian variance, and extreme-chroma dropout checks on GPU CUDA."""
+    if len(sampled_frames) < 4:
+        return []
+    events: list[dict[str, Any]] = []
+    try:
+        import torch
+        import torch.nn.functional as F
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA unavailable")
+        device = torch.device("cuda:0")
+        arr = np.stack([fr for _, fr in sampled_frames], axis=0)  # (N, H, W, 3) uint8 BGR
+        t_bgr = torch.from_numpy(arr).to(device=device, dtype=torch.float32)
+        b, g, r = t_bgr[:, :, :, 0], t_bgr[:, :, :, 1], t_bgr[:, :, :, 2]
+        # ITU-R BT.601 full-range Y, Cr, Cb on GPU
+        y = 0.299 * r + 0.587 * g + 0.114 * b
+        cr = (r - y) * 0.713
+        cb = (b - y) * 0.564
+        luma_means = y.mean(dim=(1, 2)).cpu().numpy()
+
+        lap_k = torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]], device=device).view(1, 1, 3, 3)
+        lap = F.conv2d(y.unsqueeze(1), lap_k, padding=1).squeeze(1)
+        lap_vars = lap.var(dim=(1, 2)).cpu().numpy()
+        med_lap = float(np.median(lap_vars)) + 1e-3
+
+        extreme = ((cr.abs() > 95.0) | (cb.abs() > 95.0)) & (y > 30.0)
+        ext_fracs = extreme.float().mean(dim=(1, 2)).cpu().numpy()
+
+        fh, fw = arr.shape[1], arr.shape[2]
+        sx = src_w / float(fw)
+        sy = src_h / float(fh)
+        for idx, (ts, _) in enumerate(sampled_frames):
+            ef = float(ext_fracs[idx])
+            if ef > 0.04 and float(lap_vars[idx]) > med_lap * 2.2:
+                ext_np = extreme[idx].cpu().numpy()
+                ys, xs = np.where(ext_np)
+                if len(xs) > 0:
+                    bx0, bx1 = int(xs.min()), int(xs.max())
+                    by0, by1 = int(ys.min()), int(ys.max())
+                    events.append({
+                        "id": f"sig_{len(events) + 1}",
+                        "start_sec": round(ts, 2),
+                        "end_sec": round(min(duration_sec, ts + 0.5), 2),
+                        "duration_sec": 0.5,
+                        "domain": "video",
+                        "kind": "macroblock_corruption",
+                        "severity": "high" if ef > 0.12 else "medium",
+                        "confidence": round(min(0.98, 0.65 + ef * 2.0), 3),
+                        "affected_bbox_px": [int(bx0 * sx), int(by0 * sy), max(16, int((bx1 - bx0) * sx)), max(16, int((by1 - by0) * sy))],
+                        "detail": f"Localized chroma/macroblock burst ({ef * 100:.1f}% frame area, high spatial variance) [GPU]",
+                        "recommended_action": "mc_frame_reconstruct",
+                    })
+            if 0 < idx < len(sampled_frames) - 1:
+                if luma_means[idx] < 17.5 and luma_means[idx - 1] > 48.0 and luma_means[idx + 1] > 48.0:
+                    events.append({
+                        "id": f"sig_{len(events) + 1}",
+                        "start_sec": round(ts, 2),
+                        "end_sec": round(min(duration_sec, ts + 0.4), 2),
+                        "duration_sec": 0.4,
+                        "domain": "video",
+                        "kind": "black_dropout",
+                        "severity": "medium",
+                        "confidence": 0.84,
+                        "affected_bbox_px": [0, 0, src_w, src_h],
+                        "detail": f"Abrupt dark frame dropout (Y={luma_means[idx]:.1f} between Y={luma_means[idx-1]:.1f} and Y={luma_means[idx+1]:.1f}) [GPU]",
+                        "recommended_action": "inspect",
+                    })
+        return events
+    except Exception:
+        return []
+
+
+def _track_bug_intervals_gpu(
+    sampled_frames: list[tuple[float, np.ndarray]],
+    hint: dict[str, Any],
+    src_w: int,
+    src_h: int,
+    duration_sec: float,
+    store: GpuVideoStore,
+    compute_gpu: int = 0,
+) -> tuple[list[dict[str, Any]], float, list[bool], str]:
+    """
+    Correlate a GPU-learned corner BUG template (`mask_vram_key` / `gx_vram_key` / `gy_vram_key`)
+    across all sampled frames on GPU CUDA using PyTorch batched Sobel NCC.
+    Returns `(intervals, peak_sec, active_flags, mask_png_b64)`.
+    """
+    hx, hy, hw, hh = int(hint["x"]), int(hint["y"]), int(hint["w"]), int(hint["h"])
+    n_pix = hw * hh
+    if hw < 16 or hh < 8 or not sampled_frames:
+        return [], 0.0, [False] * len(sampled_frames), ""
+
+    def _read_tpl_bytes(vkey: str, fpath: str) -> bytes | None:
+        if vkey:
+            b = store.vram_blob_read(vkey, device_id=compute_gpu)
+            if b:
+                return b
+        if fpath and Path(fpath).exists():
+            return Path(fpath).read_bytes()
+        return None
+
+    m_bytes = _read_tpl_bytes(str(hint.get("mask_vram_key") or ""), str(hint.get("mask_path") or ""))
+    gx_bytes = _read_tpl_bytes(str(hint.get("gx_vram_key") or ""), str(hint.get("gx_path") or ""))
+    gy_bytes = _read_tpl_bytes(str(hint.get("gy_vram_key") or ""), str(hint.get("gy_path") or ""))
+
+    mask_b64 = ""
+    if m_bytes and len(m_bytes) == n_pix:
+        m_raw = np.frombuffer(m_bytes, dtype=np.uint8).reshape(hh, hw)
+        pw = min(320, hw)
+        ph = max(16, int(round(hh * (pw / float(max(1, hw))))))
+        m_prev = cv2.resize(m_raw, (pw, ph), interpolation=cv2.INTER_AREA)
+        ok_p, enc_p = cv2.imencode(".png", m_prev)
+        if ok_p:
+            mask_b64 = "data:image/png;base64," + base64.b64encode(bytes(enc_p)).decode("ascii")
+
+    corrs = np.zeros(len(sampled_frames), dtype=np.float32)
+    if m_bytes and gx_bytes and gy_bytes and len(m_bytes) == n_pix and len(gx_bytes) == n_pix * 4 and len(gy_bytes) == n_pix * 4:
+        m_arr = (np.frombuffer(m_bytes, dtype=np.uint8).reshape(hh, hw) > 32).astype(np.float32)
+        tgx = np.frombuffer(gx_bytes, dtype=np.float32).reshape(hh, hw) * m_arr
+        tgy = np.frombuffer(gy_bytes, dtype=np.float32).reshape(hh, hw) * m_arr
+
+        sh, sw = sampled_frames[0][1].shape[:2]
+        sx0 = max(0, min(sw - 1, int(round(hx * sw / float(max(1, src_w))))))
+        sy0 = max(0, min(sh - 1, int(round(hy * sh / float(max(1, src_h))))))
+        sx1 = max(sx0 + 1, min(sw, int(round((hx + hw) * sw / float(max(1, src_w))))))
+        sy1 = max(sy0 + 1, min(sh, int(round((hy + hh) * sh / float(max(1, src_h))))))
+        rw, rh = sx1 - sx0, sy1 - sy0
+
+        tgx_s = cv2.resize(tgx, (rw, rh), interpolation=cv2.INTER_AREA)
+        tgy_s = cv2.resize(tgy, (rw, rh), interpolation=cv2.INTER_AREA)
+        tm_s = (cv2.resize(m_arr, (rw, rh), interpolation=cv2.INTER_AREA) > 0.25).astype(np.float32)
+
+        try:
+            import torch
+            import torch.nn.functional as F
+
+            if not torch.cuda.is_available():
+                raise RuntimeError("CUDA unavailable")
+            dev = torch.device(f"cuda:{compute_gpu}")
+            crops = np.stack([fr[sy0:sy1, sx0:sx1] for _, fr in sampled_frames], axis=0)
+            tb = torch.from_numpy(crops).to(device=dev, dtype=torch.float32)
+            ty = (0.114 * tb[:, :, :, 0] + 0.587 * tb[:, :, :, 1] + 0.299 * tb[:, :, :, 2]).unsqueeze(1)
+            kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=dev).view(1, 1, 3, 3)
+            ky = torch.tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]], device=dev).view(1, 1, 3, 3)
+            fgx = F.conv2d(ty, kx, padding=1).squeeze(1)
+            fgy = F.conv2d(ty, ky, padding=1).squeeze(1)
+            t_gx = torch.from_numpy(tgx_s).to(dev)
+            t_gy = torch.from_numpy(tgy_s).to(dev)
+            t_m = torch.from_numpy(tm_s).to(dev)
+            dot = ((fgx * t_gx + fgy * t_gy) * t_m).sum(dim=(1, 2))
+            fsq = (((fgx * fgx + fgy * fgy) * t_m).sum(dim=(1, 2))).clamp_min(1e-4)
+            tsq = float(((t_gx * t_gx + t_gy * t_gy) * t_m).sum().clamp_min(1e-4).item())
+            corrs = (dot / torch.sqrt(fsq * tsq)).clamp(-1.0, 1.0).cpu().numpy()
+        except Exception:
+            tsq = float(np.sum((tgx_s * tgx_s + tgy_s * tgy_s) * tm_s)) + 1e-4
+            for fi, (_, fr) in enumerate(sampled_frames):
+                g = cv2.cvtColor(fr[sy0:sy1, sx0:sx1], cv2.COLOR_BGR2GRAY).astype(np.float32)
+                fgx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+                fgy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+                dot = float(np.sum((fgx * tgx_s + fgy * tgy_s) * tm_s))
+                fsq = float(np.sum((fgx * fgx + fgy * fgy) * tm_s)) + 1e-4
+                corrs[fi] = dot / float(np.sqrt(fsq * tsq))
+
+    active_flags = [bool(c >= 0.30) for c in corrs]
+    step_sec = duration_sec / max(1, len(sampled_frames))
+    intervals: list[dict[str, Any]] = []
+    cur_s: float | None = None
+    last_on_t = 0.0
+    best_iv_c = -1.0
+    best_iv_t = 0.0
+    for fi, (ts, _) in enumerate(sampled_frames):
+        if active_flags[fi]:
+            if cur_s is None:
+                cur_s = max(0.0, ts - step_sec * 0.5)
+                best_iv_c = float(corrs[fi])
+                best_iv_t = ts
+            elif float(corrs[fi]) > best_iv_c:
+                best_iv_c = float(corrs[fi])
+                best_iv_t = ts
+            last_on_t = ts
+        elif cur_s is not None and (ts - last_on_t) > max(20.0, step_sec * 2.0):
+            end_t = min(duration_sec, last_on_t + step_sec * 0.5)
+            intervals.append({
+                "start_sec": round(cur_s, 2),
+                "end_sec": round(end_t, 2),
+                "peak_sec": round(best_iv_t, 2),
+                "duration_sec": round(max(0.1, end_t - cur_s), 2),
+            })
+            cur_s = None
+    if cur_s is not None:
+        end_t = min(duration_sec, last_on_t + step_sec * 0.5)
+        intervals.append({
+            "start_sec": round(cur_s, 2),
+            "end_sec": round(end_t, 2),
+            "peak_sec": round(best_iv_t, 2),
+            "duration_sec": round(max(0.1, end_t - cur_s), 2),
+        })
+    peak_sec = float(sampled_frames[int(np.argmax(corrs))][0]) if len(corrs) > 0 else 0.0
+    if not intervals and float(hint.get("coverage_frac", 0.0)) >= 0.08:
+        intervals = [{
+            "start_sec": 0.0,
+            "end_sec": round(duration_sec, 2),
+            "peak_sec": round(peak_sec, 2),
+            "duration_sec": round(duration_sec, 2),
+        }]
+    return intervals, round(peak_sec, 2), active_flags, mask_b64
+
+
 def _classify_region(cx_norm: float, cy_norm: float, nw: float, nh: float) -> str:
     if nw > 0.42:
         return "banner_top" if cy_norm < 0.5 else "banner_bottom"
     if cy_norm < 0.35:
+        if 0.30 <= cx_norm <= 0.70:
+            return "top_center"
         return "top_left" if cx_norm < 0.5 else "top_right"
     if cy_norm > 0.65:
+        if 0.30 <= cx_norm <= 0.70:
+            return "bottom_center"
         return "bottom_left" if cx_norm < 0.5 else "bottom_right"
     return "edge_left" if cx_norm < 0.5 else "edge_right"
 
@@ -183,12 +443,9 @@ def run_diagnostics_suite(
                     if fr is not None:
                         sampled_frames.append((ts, fr))
 
-        # Compute perceptual video pHashes (skipping near-black frames)
+        # Compute perceptual video pHashes on GPU CUDA (skipping near-black frames)
         if sampled_frames and not video_phashes:
-            phashes: list[str] = []
-            for _, fr in sampled_frames:
-                if float(np.mean(fr)) >= 20.0:
-                    phashes.append(_compute_dct_phash64(fr))
+            phashes = _compute_dct_phash64_batch_gpu([fr for _, fr in sampled_frames])
             video_phashes = phashes
             if video_phashes:
                 h = hashlib.sha256("|".join(video_phashes).encode("utf-8")).hexdigest()[:24]
@@ -239,56 +496,10 @@ def run_diagnostics_suite(
         t_d0 = time.perf_counter()
         d_events: list[dict[str, Any]] = []
 
-        # 3a. Video decoded signal corruption checks across sampled frames
+        # 3a. Video decoded signal corruption checks across sampled frames (GPU CUDA)
         if len(sampled_frames) >= 4:
-            luma_means = [float(np.mean(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY))) for _, f in sampled_frames]
-            lap_vars = [float(cv2.Laplacian(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var()) for _, f in sampled_frames]
-            med_lap = float(np.median(lap_vars)) + 1e-3
-
-            for idx, (ts, fr) in enumerate(sampled_frames):
-                # Check localized macroblock / green-magenta chroma explosion (YCrCb extreme chroma clusters)
-                ycrcb = cv2.cvtColor(fr, cv2.COLOR_BGR2YCrCb)
-                cr = ycrcb[:, :, 1].astype(np.int16) - 128
-                cb = ycrcb[:, :, 2].astype(np.int16) - 128
-                # Extreme illegal-broadcast chroma burst (classic green/magenta macroblock corruption)
-                extreme_mask = ((np.abs(cr) > 95) | (np.abs(cb) > 95)) & (ycrcb[:, :, 0] > 30)
-                ext_frac = float(np.mean(extreme_mask))
-                if ext_frac > 0.04 and lap_vars[idx] > med_lap * 2.2:
-                    ys, xs = np.where(extreme_mask)
-                    bx0, bx1 = int(xs.min()), int(xs.max())
-                    by0, by1 = int(ys.min()), int(ys.max())
-                    sx = src_w / float(fr.shape[1])
-                    sy = src_h / float(fr.shape[0])
-                    d_events.append({
-                        "id": f"sig_{len(d_events) + 1}",
-                        "start_sec": round(ts, 2),
-                        "end_sec": round(min(duration_sec, ts + 0.5), 2),
-                        "duration_sec": 0.5,
-                        "domain": "video",
-                        "kind": "macroblock_corruption",
-                        "severity": "high" if ext_frac > 0.12 else "medium",
-                        "confidence": round(min(0.98, 0.65 + ext_frac * 2.0), 3),
-                        "affected_bbox_px": [int(bx0 * sx), int(by0 * sy), max(16, int((bx1 - bx0) * sx)), max(16, int((by1 - by0) * sy))],
-                        "detail": f"Localized chroma/macroblock burst ({ext_frac * 100:.1f}% frame area, high spatial variance)",
-                        "recommended_action": "mc_frame_reconstruct",
-                    })
-
-                # Check sudden isolated black dropout (flanked by bright neighbors)
-                if 0 < idx < len(sampled_frames) - 1:
-                    if luma_means[idx] < 17.5 and luma_means[idx - 1] > 48.0 and luma_means[idx + 1] > 48.0:
-                        d_events.append({
-                            "id": f"sig_{len(d_events) + 1}",
-                            "start_sec": round(ts, 2),
-                            "end_sec": round(min(duration_sec, ts + 0.4), 2),
-                            "duration_sec": 0.4,
-                            "domain": "video",
-                            "kind": "black_dropout",
-                            "severity": "medium",
-                            "confidence": 0.84,
-                            "affected_bbox_px": [0, 0, src_w, src_h],
-                            "detail": f"Abrupt dark frame dropout (Y={luma_means[idx]:.1f} between Y={luma_means[idx-1]:.1f} and Y={luma_means[idx+1]:.1f})",
-                            "recommended_action": "inspect",
-                        })
+            gpu_ev = _analyze_video_dropouts_gpu(sampled_frames, src_w, src_h, duration_sec)
+            d_events.extend(gpu_ev)
 
         # 3b. Audio decoded signal dropout & screech/clipping burst checks (full timeline @ 4 kHz!)
         if pcm_4k is not None and len(pcm_4k) >= 4000:
@@ -397,191 +608,70 @@ def run_diagnostics_suite(
             file_path=str(dp_path) if dp_path else None,
         )
 
-    # === 4. Multi-BUG Blueprint Scanner (`bug_blueprint`) ===
+    # === 4. GPU-VRAM Multi-BUG Blueprint Scanner (`bug_blueprint`) ===
+    # Reuses the exact shared CUDA Corner Template Learner (`prepare_bug_hints_for_video` ->
+    # `logo_learn_kernels.cu`) + GPU PyTorch Sobel NCC interval tracking, eliminating the old
+    # CPU `np.percentile(98.5)` loop that invented fake BUGs on clean movies like HBO's Cocoon!
     bug_report: dict[str, Any] | None = None
-    if run_bugs and len(sampled_frames) >= 10:
+    if run_bugs and duration_sec > 2.0:
+        from .logo_detect import BUG_DETECT_LIB_VERSION
+
         t_b0 = time.perf_counter()
-        sh, sw = sampled_frames[0][1].shape[:2]
-
-        # Build temporal gradient persistence & edge-stability maps across show frames
-        gx_acc = np.zeros((sh, sw), dtype=np.float32)
-        gy_acc = np.zeros((sh, sw), dtype=np.float32)
-        mag_acc = np.zeros((sh, sw), dtype=np.float32)
-        luma_acc = np.zeros((sh, sw), dtype=np.float32)
-        frame_grads: list[tuple[float, np.ndarray]] = []
-
-        valid_cnt = 0
-        for ts, fr in sampled_frames:
-            gray = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-            if float(np.mean(gray)) < 18.0:
-                continue
-            gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-            gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-            mag = np.sqrt(gx * gx + gy * gy)
-            gx_acc += gx
-            gy_acc += gy
-            mag_acc += mag
-            luma_acc += gray
-            frame_grads.append((ts, mag))
-            valid_cnt += 1
-
         bugs_out: list[dict[str, Any]] = []
         max_simul = 0
 
-        if valid_cnt >= 8:
-            # Directional edge persistence = |mean(∇I)| / (mean(|∇I|) + eps) * mean(|∇I|)
-            # Moving background edges cancel in signed mean(∇I); static network BUGs reinforce!
-            mean_gx = gx_acc / valid_cnt
-            mean_gy = gy_acc / valid_cnt
-            mean_mag = mag_acc / valid_cnt
-            mean_luma = luma_acc / valid_cnt
-            signed_mag = np.sqrt(mean_gx * mean_gx + mean_gy * mean_gy)
-            consistency = signed_mag / (mean_mag + 8.0)
-            persist_score = signed_mag * consistency
+        corner_hints = prepare_bug_hints_for_video(video_path, compute_gpu=0, db=db) if duration_sec >= 30.0 else []
+        per_frame_active = [0] * max(1, len(sampled_frames))
+        for ch in corner_hints:
+            hx, hy, hw, hh = int(ch.get("x", 0)), int(ch.get("y", 0)), int(ch.get("w", 0)), int(ch.get("h", 0))
+            if hw < 16 or hh < 8:
+                continue
+            intervals, peak_s, flags, mask_b64 = _track_bug_intervals_gpu(
+                sampled_frames, ch, src_w, src_h, duration_sec, store, compute_gpu=0
+            )
+            for fi, is_on in enumerate(flags):
+                if is_on and fi < len(per_frame_active):
+                    per_frame_active[fi] += 1
+            if not intervals:
+                continue
 
-            # Restrict search to border/corner perimeter zones (outer 22% top/bottom, 26% left/right)
-            perim_mask = np.zeros((sh, sw), dtype=np.uint8)
-            bh = max(16, int(sh * 0.24))
-            bw = max(24, int(sw * 0.28))
-            perim_mask[:bh, :] = 1
-            perim_mask[sh - bh :, :] = 1
-            perim_mask[:, :bw] = 1
-            perim_mask[:, sw - bw :] = 1
-            # Ignore 4px outer overscan border (pillarbox/letterbox edge lines)
-            perim_mask[:5, :] = 0
-            perim_mask[sh - 5 :, :] = 0
-            perim_mask[:, :5] = 0
-            perim_mask[:, sw - 5 :] = 0
+            cx_n = (hx + hw * 0.5) / float(max(1, src_w))
+            cy_n = (hy + hh * 0.5) / float(max(1, src_h))
+            nw = hw / float(max(1, src_w))
+            nh = hh / float(max(1, src_h))
+            region = _classify_region(cx_n, cy_n, nw, nh)
+            est_alpha = round(float(ch.get("alpha", 0.65)), 2)
+            cov_pct = round(min(100.0, 100.0 * float(ch.get("coverage_frac", 0.0))), 1)
+            total_on_sec = sum(float(iv.get("duration_sec", 0.0)) for iv in intervals)
+            presence_pct = round(max(cov_pct, min(100.0, 100.0 * total_on_sec / max(1.0, duration_sec))), 1)
+            deblendable = int(ch.get("deblendable", 0))
+            if nw > 0.35:
+                cls_name = "promo_banner"
+            elif presence_pct < 25.0 and region == "top_left":
+                cls_name = "rating_bug"
+            elif deblendable == 0 and est_alpha >= 0.72:
+                cls_name = "opaque_logo"
+            else:
+                cls_name = "translucent_watermark"
 
-            # Adaptive threshold for static overlay edges
-            masked_scores = persist_score * perim_mask
-            thr = max(14.0, float(np.percentile(masked_scores[perim_mask > 0], 98.5)))
-            bin_mask = ((masked_scores >= thr) & (consistency >= 0.42)).astype(np.uint8)
+            bugs_out.append({
+                "bug_id": f"bug_{len(bugs_out) + 1}",
+                "classification": cls_name,
+                "region": region,
+                "bbox_px": [hx, hy, hw, hh],
+                "bbox_norm": [round(hx / float(max(1, src_w)), 4), round(hy / float(max(1, src_h)), 4), round(nw, 4), round(nh, 4)],
+                "estimated_alpha": est_alpha,
+                "presence_pct": presence_pct,
+                "strength_score": round(min(999.0, 100.0 * est_alpha * (0.5 + 0.5 * float(ch.get("coverage_frac", 0.5)))), 1),
+                "mask_png_b64": mask_b64,
+                "peak_sec": peak_s,
+                "intervals": intervals,
+                "lib_version": BUG_DETECT_LIB_VERSION,
+                "detector_backend": "cuda_logo_learn_v2",
+                "deblendable": deblendable,
+            })
 
-            # Dilate slightly to merge individual letters/icon strokes of the same BUG into one cluster
-            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 11))
-            clustered = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, kernel)
-            clustered = cv2.dilate(clustered, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 5)), iterations=1)
-
-            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(clustered, connectivity=8)
-
-            sx = src_w / float(sw)
-            sy = src_h / float(sh)
-
-            # Track per-frame active BUG count for `max_simultaneous_bugs`
-            per_frame_active = [0] * len(frame_grads)
-
-            for lbl in range(1, num_labels):
-                x, y, w, h, area = [int(v) for v in stats[lbl]]
-                if w < 14 or h < 8 or area < 140:
-                    continue
-                if w > int(sw * 0.55) or h > int(sh * 0.24):
-                    continue  # ignore full-width letterbox bars
-
-                # Extract template & mask inside bbox
-                pad = 4
-                x0, y0 = max(0, x - pad), max(0, y - pad)
-                x1, y1 = min(sw, x + w + pad), min(sh, y + h + pad)
-                roi_score = persist_score[y0:y1, x0:x1]
-                roi_cons = consistency[y0:y1, x0:x1]
-                roi_luma = mean_luma[y0:y1, x0:x1]
-                peak_score = float(np.max(roi_score))
-                if peak_score < 16.0:
-                    continue
-
-                # Build clean 0..255 alpha/edge mask PNG for future BUG removal plugin
-                norm_m = np.clip((roi_score / max(peak_score, 1.0)) * 255.0, 0, 255).astype(np.uint8)
-                ok_png, enc_png = cv2.imencode(".png", norm_m)
-                mask_b64 = ("data:image/png;base64," + base64.b64encode(bytes(enc_png)).decode("ascii")) if ok_png else ""
-
-                # Track exact active intervals & best-correlation peak timestamps across sampled frames
-                tpl = roi_score
-                tpl_norm = float(np.linalg.norm(tpl)) + 1e-6
-                active_flags: list[bool] = []
-                frame_corrs: list[float] = []
-                for fi, (ts, fmag) in enumerate(frame_grads):
-                    f_roi = fmag[y0:y1, x0:x1]
-                    f_norm = float(np.linalg.norm(f_roi)) + 1e-6
-                    corr = float(np.sum(f_roi * tpl) / (f_norm * tpl_norm))
-                    is_on = corr >= 0.42
-                    active_flags.append(is_on)
-                    frame_corrs.append(corr)
-                    if is_on:
-                        per_frame_active[fi] += 1
-
-                # Convert boolean presence flags into clean active time intervals with true peak_sec
-                intervals: list[dict[str, Any]] = []
-                step_sec = (duration_sec / max(1, len(frame_grads)))
-                cur_s: float | None = None
-                last_on_t = 0.0
-                best_iv_corr = -1.0
-                best_iv_t = 0.0
-                for fi, is_on in enumerate(active_flags):
-                    t_cur = frame_grads[fi][0]
-                    if is_on:
-                        if cur_s is None:
-                            cur_s = max(0.0, t_cur - step_sec * 0.5)
-                            best_iv_corr = frame_corrs[fi]
-                            best_iv_t = t_cur
-                        elif frame_corrs[fi] > best_iv_corr:
-                            best_iv_corr = frame_corrs[fi]
-                            best_iv_t = t_cur
-                        last_on_t = t_cur
-                    else:
-                        if cur_s is not None and (t_cur - last_on_t) > max(20.0, step_sec * 2.0):
-                            end_t = min(duration_sec, last_on_t + step_sec * 0.5)
-                            intervals.append({
-                                "start_sec": round(cur_s, 2),
-                                "end_sec": round(end_t, 2),
-                                "peak_sec": round(best_iv_t, 2),
-                                "duration_sec": round(max(0.1, end_t - cur_s), 2),
-                            })
-                            cur_s = None
-                if cur_s is not None:
-                    end_t = min(duration_sec, last_on_t + step_sec * 0.5)
-                    intervals.append({
-                        "start_sec": round(cur_s, 2),
-                        "end_sec": round(end_t, 2),
-                        "peak_sec": round(best_iv_t, 2),
-                        "duration_sec": round(max(0.1, end_t - cur_s), 2),
-                    })
-
-                if not intervals:
-                    continue
-
-                cx_n = (x0 + x1) * 0.5 / float(sw)
-                cy_n = (y0 + y1) * 0.5 / float(sh)
-                nw = (x1 - x0) / float(sw)
-                nh = (y1 - y0) / float(sh)
-                region = _classify_region(cx_n, cy_n, nw, nh)
-                est_alpha = round(float(np.clip(np.mean(roi_cons[roi_score >= thr * 0.6]), 0.15, 0.98)), 2)
-                mean_y_bug = float(np.mean(roi_luma[roi_score >= thr * 0.6]))
-                total_on_sec = sum(iv["duration_sec"] for iv in intervals)
-                presence_pct = round(min(100.0, 100.0 * total_on_sec / max(1.0, duration_sec)), 1)
-
-                if nw > 0.35:
-                    cls_name = "promo_banner"
-                elif presence_pct < 25.0 and region == "top_left":
-                    cls_name = "rating_bug"
-                elif est_alpha >= 0.78 and mean_y_bug > 150.0:
-                    cls_name = "opaque_logo"
-                else:
-                    cls_name = "translucent_watermark"
-
-                bugs_out.append({
-                    "bug_id": f"bug_{len(bugs_out) + 1}",
-                    "classification": cls_name,
-                    "region": region,
-                    "bbox_px": [int(x0 * sx), int(y0 * sy), int((x1 - x0) * sx), int((y1 - y0) * sy)],
-                    "bbox_norm": [round(x0 / sw, 4), round(y0 / sh, 4), round(nw, 4), round(nh, 4)],
-                    "estimated_alpha": est_alpha,
-                    "presence_pct": presence_pct,
-                    "strength_score": round(peak_score, 1),
-                    "mask_png_b64": mask_b64,
-                    "intervals": intervals,
-                })
-
-            max_simul = max(per_frame_active) if per_frame_active else 0
+        max_simul = max(per_frame_active) if bugs_out and per_frame_active else 0
 
         # Also run the GPU-VRAM Full-Movie Edge-Rail Banner Scanner across non-commercial show
         # segments so transient lower-third / 1/3-screen banners appear in Tab 2 (`bug_blueprint`)

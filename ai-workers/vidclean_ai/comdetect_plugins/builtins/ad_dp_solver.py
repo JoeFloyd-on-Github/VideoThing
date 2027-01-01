@@ -520,8 +520,10 @@ class AdDpSolverDetector(BaseDetectorPlugin):
             )
             no_bug_scene_fade = (
                 (not has_strong_bug)
-                and (loud_db < -1.0)
-                and (fade_s < 0.15 or fade_e < 0.15 or cut_rate < 20.0)
+                and (
+                    (not (snap_s and snap_e))
+                    or (loud_db < -1.0 and (fade_s < 0.15 or fade_e < 0.15 or cut_rate < 20.0))
+                )
             )
             if delayed_bug_phantom or no_bug_scene_fade:
                 continue

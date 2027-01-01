@@ -709,6 +709,47 @@ class AdResolverV3Adjudicator(BaseResolverPlugin):
                 if "end_reasons" in ev_end:
                     ev0["end_reasons"] = ev_end["end_reasons"]
 
+                # No-logo / premium-movie guard: when a recording has NO persistent network logo
+                # AND no verified fingerprint hits AND no AC3 5.1<->2.0 switch, do NOT accept
+                # loudness-only correlated false positives from quiet/loud movie scenes!
+                # Require BOTH start and end boundaries to sit on hard broadcast splice cutpoints.
+                if not fp_reps and not rubric.has_bug and rubric.has_sf:
+                    has_ch = any(
+                        bool((r.evidence or {}).get("channel_switch")) or r.detector == "ad_aspect_cc"
+                        for r in all_cl
+                    )
+                    ev_s_snap = bool((s_win.evidence or {}).get("snapped_start_black_silence", False))
+                    ev_e_snap = bool((e_win.evidence or {}).get("snapped_end_black_silence", False))
+                    cp_s_nl, _ = rubric.best_cutpoint_score(s_sec, tol=2.0)
+                    cp_e_nl, _ = rubric.best_cutpoint_score(e_sec, tol=2.0)
+                    is_lead_in = (s_sec <= 1.0)
+                    is_lead_out = (duration > 0 and e_sec >= duration - 2.0)
+                    # Interior breaks on logo-less recordings require paired hard splice bookends.
+                    # Stream-edge DVR lead-in/lead-out bookends only require a strong hard splice
+                    # (digital_zero / deep_sil + dark, score >= 2.2) on their interior boundary.
+                    bookends_ok = (
+                        (is_lead_in and not is_lead_out and (ev_e_snap or cp_e_nl >= 2.2))
+                        or (is_lead_out and not is_lead_in and (ev_s_snap or cp_s_nl >= 2.2))
+                        or ((not is_lead_in and not is_lead_out) and ((ev_s_snap and ev_e_snap) or (cp_s_nl >= 2.2 and cp_e_nl >= 2.2)))
+                    )
+                    if (not has_ch) and (not bookends_ok):
+                        method_counts["rejected_false_positive"] += 1
+                        adjudication_audit.append({
+                            "verdict": "rejected_false_positive",
+                            "method": "auto_ambiguity_resolved",
+                            "start_sec": round(s_sec, 3),
+                            "end_sec": round(e_sec, 3),
+                            "duration_sec": round(e_sec - s_sec, 3),
+                            "voted_ad": voted_ad_ids,
+                            "voted_no_ad": voted_no_ad_ids,
+                            "proposals": competing_proposals,
+                            "ambiguity_reasons": ambiguity_reasons + ["no_logo_missing_hard_splice_bookends"],
+                            "rubric_margin": 0.0,
+                            "rubric_detail": {"no_logo_cp_s": cp_s_nl, "no_logo_cp_e": cp_e_nl, "ev_s_snap": ev_s_snap, "ev_e_snap": ev_e_snap},
+                            "rationale": f"Rejected no-logo candidate lacking paired hard broadcast splice bookends (cp_s={cp_s_nl:.2f}, cp_e={cp_e_nl:.2f})",
+                        })
+                        continue
+
                 # Check existence disagreement when >= 2 independent break detectors participated!
                 if not fp_reps and len(participating_detectors) >= 2 and voted_no_ad_ids:
                     ambiguity_reasons.append(

@@ -843,17 +843,59 @@ class ComSkipBlocksDetector(BaseDetectorPlugin):
                 while j + 1 < len(blocks) and (blocks[j + 1].is_ad or (blocks[j + 1].dur <= 20.0 and j + 2 < len(blocks) and blocks[j + 2].is_ad)):
                     j += 1
                 s_t, e_t = blocks[i].start, blocks[j].end
+                s_cp = blocks[i].left_cp
+                e_cp = blocks[j].right_cp
+                is_lead_in = "stream_start" in (s_cp.reasons or [])
+                is_lead_out = "stream_end" in (e_cp.reasons or [])
+                # For DVR lead-in bookends, absorb immediately following dead-air
+                # (black + digital silence) gap blocks before the movie actually begins.
+                if is_lead_in and not is_lead_out:
+                    while j + 1 < len(blocks) and blocks[j + 1].dur <= 25.0:
+                        nb = blocks[j + 1]
+                        na0, na1 = sf.audio_slice_bounds(nb.start, nb.end)
+                        n_rms = sf.a_rms_db[na0:na1]
+                        n_dz = float(np.mean(n_rms <= -85.0)) if len(n_rms) else 0.0
+                        nvm = (pts >= nb.start) & (pts <= nb.end)
+                        n_luma = float(np.median(sf.luma_mean[nvm])) if np.any(nvm) else 999.0
+                        if n_dz >= 0.80 and n_luma <= 25.0:
+                            j += 1
+                            e_t = blocks[j].end
+                        else:
+                            break
+                if is_lead_out and not is_lead_in:
+                    # Trim a brief bright movie outro before an interior digital_zero splice
+                    for k in range(i + 1, min(j + 1, i + 4)):
+                        cand_cp = blocks[k].left_cp
+                        if cand_cp.has_digital_zero and (cand_cp.t - s_t) <= 10.0:
+                            i = k
+                            s_t = cand_cp.t
+                            s_cp = cand_cp
+                            break
                 bdur = e_t - s_t
                 has_fp_any = any(b.pinned_fp for b in blocks[i : j + 1])
                 has_ch_any = any(b.is_stereo_in_51 for b in blocks[i : j + 1])
                 mean_score = float(np.mean([b.score for b in blocks[i : j + 1]]))
-                if has_fp_any or has_ch_any or (min_break_sec <= bdur <= max_break_sec and mean_score >= 1.45 and (j - i + 1) >= 2):
+                # Interior logo-less breaks MUST have paired hard broadcast splices at both edges.
+                # Stream-edge DVR lead-in/lead-out bookends only need a hard digital-zero/deep-silence
+                # splice on their interior boundary (e.g., HBO pre-roll/post-roll in Cocoon).
+                paired_hard = bool(
+                    (s_cp.is_hard_splice and e_cp.is_hard_splice and not is_lead_in and not is_lead_out)
+                    or (is_lead_in and not is_lead_out and (e_cp.has_digital_zero or e_cp.is_hard_splice))
+                    or (is_lead_out and not is_lead_in and (s_cp.has_digital_zero or s_cp.is_hard_splice))
+                )
+                min_edge_dur = 20.0 if (is_lead_in or is_lead_out) else min_break_sec
+                if has_fp_any or has_ch_any or (
+                    paired_hard
+                    and min_edge_dur <= bdur <= max_break_sec
+                    and (mean_score >= 1.65 or (is_lead_in or is_lead_out))
+                    and ((j - i + 1) >= 2 or is_lead_in or is_lead_out)
+                ):
                     raw_breaks.append({
                         "start_sec": round(s_t, 3),
                         "end_sec": round(e_t, 3),
                         "kind": "no_logo_comskip",
-                        "start_cp": blocks[i].left_cp,
-                        "end_cp": blocks[j].right_cp,
+                        "start_cp": s_cp,
+                        "end_cp": e_cp,
                         "confidence": 0.98 if has_fp_any else min(0.88, 0.55 + 0.15 * mean_score),
                     })
                 i = j + 1
