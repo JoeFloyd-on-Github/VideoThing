@@ -782,6 +782,7 @@ export default function App() {
   const [outputContainer, setOutputContainer] = useState<string>('mp4');
   const [outputQuality, setOutputQuality] = useState<string>('auto');
   const [videoBitrateKbps, setVideoBitrateKbps] = useState<string>('');
+  const [targetSizeMbInput, setTargetSizeMbInput] = useState<string>('');
   const [audioBitrateKbps, setAudioBitrateKbps] = useState<number>(0);
   const [liveDiagPlugins, setLiveDiagPlugins] = useState<Array<{ id: string; name?: string; display_name?: string; requires_pair?: boolean; requires_two_taps?: boolean }>>([]);
   const [fullscreenLive, setFullscreenLive] = useState<boolean>(false);
@@ -1060,6 +1061,51 @@ export default function App() {
     return acc + Math.max(0, e - s);
   }, 0);
   const expectedRuntimeSec = Math.max(0, durationSec - totalRemovedSec);
+
+  const isLosslessOutput = outputCodec === 'h264_nvenc_lossless' || outputQuality === 'lossless';
+  const isHevcOutput = outputCodec.includes('hevc') || outputCodec.includes('265');
+  const srcBitrateKbps = (() => {
+    const rawAny = group?.versions?.[0]?.analysis?.stream as { bit_rate?: number; file_size_bytes?: number } | undefined;
+    if (rawAny?.bit_rate && rawAny.bit_rate > 0) return Math.round(rawAny.bit_rate / 1000);
+    if (rawAny?.file_size_bytes && durationSec > 0) {
+      return Math.round((rawAny.file_size_bytes * 8) / (durationSec * 1000));
+    }
+    return 0;
+  })();
+  const presetVideoKbps = (() => {
+    if (outputQuality === 'high') return isHevcOutput ? 8000 : 12000;
+    if (outputQuality === 'balanced') return isHevcOutput ? 4200 : 6000;
+    if (outputQuality === 'compact') return isHevcOutput ? 2200 : 3000;
+    // auto: match gpu_remaster.cpp clamp logic
+    const base = srcBitrateKbps > 0 ? srcBitrateKbps : 5500;
+    const scaled = isHevcOutput ? Math.round(base * 0.68) : base;
+    return isHevcOutput
+      ? Math.max(1500, Math.min(9000, scaled))
+      : Math.max(2000, Math.min(12000, scaled));
+  })();
+  const parsedCustomVideoKbps = Number(videoBitrateKbps);
+  const effectiveVideoKbps =
+    !isLosslessOutput && Number.isFinite(parsedCustomVideoKbps) && parsedCustomVideoKbps > 0
+      ? Math.round(parsedCustomVideoKbps)
+      : presetVideoKbps;
+  const effectiveAudioKbps = audioBitrateKbps > 0 ? audioBitrateKbps : 192;
+  const estimatedOutputMB =
+    expectedRuntimeSec > 0 && !isLosslessOutput
+      ? (((effectiveVideoKbps + effectiveAudioKbps) * 1000) / 8) * expectedRuntimeSec / (1024 * 1024)
+      : 0;
+  const formatSizeMb = (mb: number) =>
+    mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB (${Math.round(mb).toLocaleString()} MB)` : `${Math.round(mb).toLocaleString()} MB`;
+  const applyTargetSizeMb = (rawVal: string) => {
+    setTargetSizeMbInput(rawVal);
+    const mb = Number(rawVal);
+    if (!Number.isFinite(mb) || mb <= 0 || expectedRuntimeSec <= 0 || isLosslessOutput) {
+      if (rawVal.trim() === '') setVideoBitrateKbps('');
+      return;
+    }
+    const totalKbps = (mb * 1024 * 1024 * 8) / (expectedRuntimeSec * 1000);
+    const vKbps = Math.max(250, Math.min(100000, Math.round((totalKbps - effectiveAudioKbps) / 50) * 50));
+    setVideoBitrateKbps(String(vKbps));
+  };
 
   const saveCurrentBreak = async () => {
     if (!group || !activeBreak) return;
@@ -3673,6 +3719,7 @@ export default function App() {
                       onChange={(e) => {
                         setOutputQuality(e.target.value);
                         setVideoBitrateKbps('');
+                        setTargetSizeMbInput('');
                       }}
                       style={{
                         background: '#0f172a',
@@ -3711,7 +3758,38 @@ export default function App() {
                                 ? (outputCodec.includes('hevc') || outputCodec.includes('265') ? '2200 (preset)' : '3000 (preset)')
                                 : 'Auto (match source)'
                       }
-                      onChange={(e) => setVideoBitrateKbps(e.target.value)}
+                      onChange={(e) => {
+                        setVideoBitrateKbps(e.target.value);
+                        setTargetSizeMbInput('');
+                      }}
+                      style={{
+                        background: '#0f172a',
+                        color: '#e2e8f0',
+                        border: '1px solid rgba(148,163,184,0.35)',
+                        borderRadius: 6,
+                        padding: '6px 8px',
+                        fontSize: 12.5,
+                      }}
+                    />
+                  </label>
+
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: '#cbd5e1' }}>
+                    <span style={{ fontWeight: 600, color: '#94a3b8' }}>Target File Size (MB)</span>
+                    <input
+                      type="number"
+                      min={50}
+                      max={200000}
+                      step={50}
+                      value={isLosslessOutput ? '' : targetSizeMbInput}
+                      disabled={isProcessing || isLosslessOutput || expectedRuntimeSec <= 0}
+                      placeholder={
+                        isLosslessOutput
+                          ? 'Variable (lossless)'
+                          : estimatedOutputMB > 0
+                            ? `~${Math.round(estimatedOutputMB)} MB`
+                            : 'Auto'
+                      }
+                      onChange={(e) => applyTargetSizeMb(e.target.value)}
                       style={{
                         background: '#0f172a',
                         color: '#e2e8f0',
@@ -3746,6 +3824,41 @@ export default function App() {
                       <option value={384}>384 kbps (AAC / AC3 5.1)</option>
                     </select>
                   </label>
+
+                  <div
+                    className="mono"
+                    style={{
+                      gridColumn: '1 / -1',
+                      fontSize: 11.5,
+                      color: '#94a3b8',
+                      paddingTop: 2,
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: 10,
+                      alignItems: 'center',
+                    }}
+                  >
+                    {isLosslessOutput ? (
+                      <span>
+                        Expected Output Size: <strong style={{ color: '#fbbf24' }}>Variable (Lossless qp=0 / CRF 0)</strong>
+                      </span>
+                    ) : expectedRuntimeSec > 0 ? (
+                      <span>
+                        Expected Output Size:{' '}
+                        <strong style={{ color: '#34d399' }}>~{formatSizeMb(estimatedOutputMB)}</strong>
+                        {' · '}Video <strong style={{ color: '#38bdf8' }}>{effectiveVideoKbps.toLocaleString()} kbps</strong>
+                        {' + '}Audio <strong style={{ color: '#a78bfa' }}>{audioBitrateKbps > 0 ? `${audioBitrateKbps} kbps` : `~${effectiveAudioKbps} kbps (copy)`}</strong>
+                        {' × '}{fmtTime(expectedRuntimeSec)}
+                      </span>
+                    ) : (
+                      <span>Expected Output Size: —</span>
+                    )}
+                    {!isLosslessOutput && targetSizeMbInput && (
+                      <span style={{ color: '#7dd3fc' }}>
+                        (Size → Bitrate active)
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {abRequiredAndMissing && (
