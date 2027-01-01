@@ -404,11 +404,29 @@ char* vidclean_remaster_handle_chain_meta(
         opts.plugin_chain_json = plugin_chain_json ? std::string(plugin_chain_json) : std::string("[]");
         if (metadata_json && metadata_json[0]) {
             opts.metadata_json = std::string(metadata_json);
+            try {
+                auto md = json::parse(opts.metadata_json);
+                if (md.is_object()) {
+                    if (md.contains("vidclean_output_codec") && md["vidclean_output_codec"].is_string()) {
+                        opts.video_codec = md["vidclean_output_codec"].get<std::string>();
+                    }
+                    if (md.contains("vidclean_output_container") && md["vidclean_output_container"].is_string()) {
+                        opts.container_format = md["vidclean_output_container"].get<std::string>();
+                    }
+                    if (md.contains("vidclean_output_cq") && md["vidclean_output_cq"].is_number_integer()) {
+                        opts.cq = md["vidclean_output_cq"].get<int>();
+                    }
+                }
+            } catch (...) {
+            }
         }
         opts.target_bitrate_kbps = target_bitrate_kbps;
         opts.compute_gpu = compute_gpu;
         opts.prefer_storage_gpu = prefer_storage_gpu;
-        opts.output_label = src->source_path() + "#remastered_chain.mp4";
+        std::string out_ext = (opts.container_format == "mkv" || opts.container_format == "matroska")
+            ? ".mkv"
+            : (opts.container_format == "mov" ? ".mov" : ".mp4");
+        opts.output_label = src->source_path() + "#remastered_chain" + out_ext;
         if (progress_cb) {
             opts.progress_cb = [progress_cb, user_data](int64_t f, int64_t tot, double fps, double pts, double dur, const char* lbl) {
                 progress_cb(f, tot, fps, pts, dur, lbl, user_data);

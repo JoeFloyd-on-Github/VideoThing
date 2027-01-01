@@ -43,9 +43,12 @@ def preserved_original_path_for(source_path: str | Path) -> Path:
     return Path(source_path)
 
 
-def final_output_path_for(source_path: str | Path) -> Path:
+def final_output_path_for(source_path: str | Path, container_ext: str | None = None) -> Path:
     p = Path(source_path)
-    return p.parent / f"{_base_stem(p)}{OUTPUT_POSTFIX}{p.suffix}"
+    ext = p.suffix
+    if container_ext:
+        ext = container_ext if container_ext.startswith(".") else f".{container_ext}"
+    return p.parent / f"{_base_stem(p)}{OUTPUT_POSTFIX}{ext}"
 
 
 def export_cutsheet(
@@ -77,7 +80,7 @@ def export_cutsheet(
                 "end_sec": round(float(c["end_sec"]), 3),
                 "duration_sec": round(float(c["end_sec"]) - float(c["start_sec"]), 3),
                 "confidence": round(float(c.get("confidence", 0.9)), 3),
-                "origin": str(c.get("origin") or ("human" if c.get("human_verified") else "auto")),
+                "origin": "human" if c.get("human_verified") else str(c.get("origin") or "auto"),
             }
             for i, c in enumerate(comm_list)
             if float(c["end_sec"]) > float(c["start_sec"]) + 0.5
@@ -110,6 +113,7 @@ def load_cutsheet_if_present(source_path: str | Path) -> dict[str, Any] | None:
 def finalize_colocated_output(
     source_path: str | Path,
     temp_output_path: str | Path,
+    container_ext: str | None = None,
 ) -> dict[str, str]:
     """
     Atomically place `temp_output_path` alongside `source_path` as `<dir>/<stem>_vidclean<ext>`.
@@ -120,7 +124,7 @@ def finalize_colocated_output(
     if not tmp_out.exists() or tmp_out.stat().st_size <= 0:
         raise RuntimeError(f"Temp remastered output missing or empty: {tmp_out}")
 
-    final_clean = final_output_path_for(src)
+    final_clean = final_output_path_for(src, container_ext=container_ext)
 
     # Ensure temp file is on the same filesystem as destination for atomic rename
     staged_tmp = final_clean.parent / f".{final_clean.name}.vidclean.tmp"

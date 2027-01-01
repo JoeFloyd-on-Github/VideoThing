@@ -510,11 +510,90 @@ def inspect_recording(
     return json.loads(out_json.read_text())
 
 
+OUTPUT_CODEC_CHOICES = (
+    "h264_nvenc",
+    "hevc_nvenc",
+    "h264_nvenc_lossless",
+    "libx264",
+    "libx265",
+)
+
+OUTPUT_CONTAINER_CHOICES = ("mp4", "mkv", "mov")
+
+OUTPUT_QUALITY_CHOICES = ("auto", "high", "balanced", "compact", "lossless")
+
+
+def normalize_output_format(
+    output_codec: str | None = "h264_nvenc",
+    output_container: str | None = "mp4",
+    output_quality: str | None = "auto",
+) -> dict[str, Any]:
+    """Validate and normalize user-selected output encoding and container settings."""
+    codec = str(output_codec or "h264_nvenc").strip().lower()
+    if codec in ("h264", "avc", "nvenc"):
+        codec = "h264_nvenc"
+    elif codec in ("hevc", "h265", "h265_nvenc"):
+        codec = "hevc_nvenc"
+    elif codec in ("lossless", "h264_lossless"):
+        codec = "h264_nvenc_lossless"
+    elif codec in ("x264",):
+        codec = "libx264"
+    elif codec in ("x265",):
+        codec = "libx265"
+    if codec not in OUTPUT_CODEC_CHOICES:
+        codec = "h264_nvenc"
+
+    container = str(output_container or "mp4").strip().lower().lstrip(".")
+    if container == "matroska":
+        container = "mkv"
+    if container not in OUTPUT_CONTAINER_CHOICES:
+        container = "mp4"
+
+    quality = str(output_quality or "auto").strip().lower()
+    if quality not in OUTPUT_QUALITY_CHOICES:
+        quality = "auto"
+    if codec == "h264_nvenc_lossless":
+        quality = "lossless"
+
+    # Quality preset -> rate control targets
+    if quality == "lossless":
+        target_bitrate_kbps, cq, crf = -1, 0, 0
+    elif quality == "high":
+        target_bitrate_kbps, cq, crf = (8000 if "hevc" in codec or "265" in codec else 12000), 15, 17
+    elif quality == "balanced":
+        target_bitrate_kbps, cq, crf = (4200 if "hevc" in codec or "265" in codec else 6000), 19, 20
+    elif quality == "compact":
+        target_bitrate_kbps, cq, crf = (2200 if "hevc" in codec or "265" in codec else 3000), 23, 24
+    else:  # auto
+        target_bitrate_kbps, cq, crf = 0, 0, 20
+
+    mime_map = {
+        "mp4": "video/mp4",
+        "mkv": "video/x-matroska",
+        "mov": "video/quicktime",
+    }
+    return {
+        "codec": codec,
+        "container": container,
+        "ext": f".{container}",
+        "mime_type": mime_map[container],
+        "quality": quality,
+        "target_bitrate_kbps": target_bitrate_kbps,
+        "cq": cq,
+        "crf": crf,
+        "is_cpu_codec": codec in ("libx264", "libx265"),
+        "is_hevc": codec in ("hevc_nvenc", "libx265"),
+    }
+
+
 def execute_edl_direct_render(
     edl: dict[str, Any],
     output_path: Path,
     video_filter: str | None = None,
     group_id: str | None = None,
+    output_codec: str = "h264_nvenc",
+    output_container: str = "mp4",
+    output_quality: str = "auto",
 ) -> dict[str, Any]:
     """
     Frame-accurate & sample-accurate Direct EDL -> Single-Pass Render.
@@ -633,41 +712,95 @@ def execute_edl_direct_render(
                 eta_sec=eta,
             )
 
-    nvenc_rate_args = probe_nvenc_rate_args(segments[0]["source_path"])
-    # If video_filter already uploads to CUDA VRAM (e.g., hwupload_cuda,bwdif_cuda), keep frames
-    # directly in GPU memory into h264_nvenc without forcing a CPU pixel format conversion!
-    is_cuda_vf = bool(video_filter and "hwupload_cuda" in video_filter)
-    nvenc_cmd = list(cmd_nv) + [
-        "-progress", "pipe:2", "-nostats",
-        "-filter_complex", ";".join(filter_parts),
-        "-map", v_map, "-map", "[acat]",
-        *nvenc_rate_args,
-        *([] if is_cuda_vf else ["-pix_fmt", "yuv420p"]),
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-        "-movflags", "+faststart",
-        str(output_path),
-    ]
-    nv_res = run_managed_subprocess(
-        nvenc_cmd, group_id=group_id, check=False, on_stderr_line=_on_ffmpeg_progress if group_id else None
+    out_fmt = normalize_output_format(output_codec, output_container, output_quality)
+    is_mkv = out_fmt["container"] == "mkv"
+    mux_flags = [] if is_mkv else ["-movflags", "+faststart"]
+    hevc_tag_args = ["-tag:v", "hvc1"] if (out_fmt["is_hevc"] and not is_mkv) else []
+    audio_args = (
+        ["-c:a", "copy"]
+        if is_mkv
+        else ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
     )
-    if nv_res.returncode != 0 or not output_path.exists() or output_path.stat().st_size == 0:
-        t0_render = time.time()
-        # Fallback to CPU filter if CUDA filter failed
+
+    if out_fmt["is_cpu_codec"]:
+        sw_enc = out_fmt["codec"]
         fb_filter_parts = list(filter_parts)
+        is_cuda_vf = bool(video_filter and "hwupload_cuda" in video_filter)
         if is_cuda_vf and fb_filter_parts:
             fb_filter_parts[-1] = "[vcat]bwdif=mode=send_frame:parity=auto:deint=all[vout]"
+        sw_rate = (
+            ["-crf", "0", "-preset", "fast"]
+            if out_fmt["quality"] == "lossless"
+            else ["-crf", str(out_fmt["crf"]), "-preset", "fast"]
+        )
         cpu_cmd = list(cmd_cpu) + [
             "-progress", "pipe:2", "-nostats",
             "-filter_complex", ";".join(fb_filter_parts),
             "-map", v_map, "-map", "[acat]",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-            "-movflags", "+faststart",
+            "-c:v", sw_enc, *sw_rate, "-pix_fmt", "yuv420p", *hevc_tag_args,
+            *audio_args,
+            *mux_flags,
             str(output_path),
         ]
         run_managed_subprocess(
             cpu_cmd, group_id=group_id, check=True, on_stderr_line=_on_ffmpeg_progress if group_id else None
         )
+    else:
+        if out_fmt["codec"] == "hevc_nvenc":
+            nv_enc_args = ["-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr"]
+            if out_fmt["cq"] > 0:
+                nv_enc_args += ["-cq", str(out_fmt["cq"])]
+            elif out_fmt["target_bitrate_kbps"] > 0:
+                nv_enc_args += ["-b:v", f"{out_fmt['target_bitrate_kbps']}k"]
+            else:
+                nv_enc_args += ["-cq", "21"]
+            nvenc_rate_args = nv_enc_args + hevc_tag_args
+        elif out_fmt["codec"] == "h264_nvenc_lossless":
+            nvenc_rate_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "lossless", "-rc", "constqp", "-qp", "0"]
+        elif out_fmt["target_bitrate_kbps"] > 0:
+            nvenc_rate_args = [
+                "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr",
+                "-cq", str(out_fmt["cq"] or 18),
+                "-b:v", f"{out_fmt['target_bitrate_kbps']}k",
+            ]
+        else:
+            nvenc_rate_args = probe_nvenc_rate_args(segments[0]["source_path"])
+
+        # If video_filter already uploads to CUDA VRAM (e.g., hwupload_cuda,bwdif_cuda), keep frames
+        # directly in GPU memory into NVENC without forcing a CPU pixel format conversion!
+        is_cuda_vf = bool(video_filter and "hwupload_cuda" in video_filter)
+        nvenc_cmd = list(cmd_nv) + [
+            "-progress", "pipe:2", "-nostats",
+            "-filter_complex", ";".join(filter_parts),
+            "-map", v_map, "-map", "[acat]",
+            *nvenc_rate_args,
+            *([] if is_cuda_vf else ["-pix_fmt", "yuv420p"]),
+            *audio_args,
+            *mux_flags,
+            str(output_path),
+        ]
+        nv_res = run_managed_subprocess(
+            nvenc_cmd, group_id=group_id, check=False, on_stderr_line=_on_ffmpeg_progress if group_id else None
+        )
+        if nv_res.returncode != 0 or not output_path.exists() or output_path.stat().st_size == 0:
+            t0_render = time.time()
+            # Fallback to CPU filter if CUDA filter failed
+            fb_filter_parts = list(filter_parts)
+            if is_cuda_vf and fb_filter_parts:
+                fb_filter_parts[-1] = "[vcat]bwdif=mode=send_frame:parity=auto:deint=all[vout]"
+            fb_codec = "libx265" if out_fmt["is_hevc"] else "libx264"
+            cpu_cmd = list(cmd_cpu) + [
+                "-progress", "pipe:2", "-nostats",
+                "-filter_complex", ";".join(fb_filter_parts),
+                "-map", v_map, "-map", "[acat]",
+                "-c:v", fb_codec, "-preset", "fast", "-crf", str(out_fmt["crf"]), "-pix_fmt", "yuv420p", *hevc_tag_args,
+                *audio_args,
+                *mux_flags,
+                str(output_path),
+            ]
+            run_managed_subprocess(
+                cpu_cmd, group_id=group_id, check=True, on_stderr_line=_on_ffmpeg_progress if group_id else None
+            )
 
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(output_path)],
@@ -748,6 +881,9 @@ def run_group_pipeline(
     bypass_commercial_defect_detection: bool = False,
     restore_preset: str = "auto",
     pause_before_stage4: bool = False,
+    output_codec: str = "h264_nvenc",
+    output_container: str = "mp4",
+    output_quality: str = "auto",
 ) -> dict[str, Any]:
     """
     Execute Stages 1-4 on a group of recordings with SQLite checkpointing & automatic crash resume.
@@ -1488,9 +1624,10 @@ def run_group_pipeline(
         )
         db.update_group_status(group_id, "ASSEMBLING", "stage4_assemble", 74.0, base_version_id=base_vid)
 
+        out_fmt = normalize_output_format(output_codec, output_container, output_quality)
         edl_path = work_dir / "master_edl.json"
         edl_path.write_text(json.dumps(splice_plan["edl"], indent=2))
-        master_mp4 = work_dir / f"{group_id}_lossless_master.mp4"
+        master_mp4 = work_dir / f"{group_id}_lossless_master{out_fmt['ext']}"
         report_path = work_dir / "assembly_report.json"
 
         # Stage intermediate video in System RAM (/dev/shm/vidclean/<group_id>) so Stage 4 ->
@@ -1516,7 +1653,7 @@ def run_group_pipeline(
                 assembly_report = json.loads(report_path.read_text())
             else:
                 assembly_report = None
-                if single_file_mode:
+                if single_file_mode and not out_fmt["is_cpu_codec"]:
                     try:
                         from .gpu_store import GpuVideoStore
                         gpu_store = GpuVideoStore.instance()
@@ -1588,7 +1725,12 @@ def run_group_pipeline(
                                 "vidclean_parent_uid": str((src_fp or {}).get("stream_uid") or ""),
                                 "vidclean_content_fp": str((src_fp or {}).get("content_fp") or ""),
                                 "vidclean_pipeline": chain_desc,
+                                "vidclean_output_codec": out_fmt["codec"],
+                                "vidclean_output_container": out_fmt["container"],
+                                "vidclean_output_quality": out_fmt["quality"],
                             }
+                            if out_fmt["cq"] > 0:
+                                mp4_meta["vidclean_output_cq"] = out_fmt["cq"]
 
                             # Enrich bug_removal step with ALL corner BUGs + GPU-verified full-movie banners!
                             if isinstance(chosen_chain, list) and any(st.get("id") == "bug_removal" for st in chosen_chain):
@@ -1622,6 +1764,7 @@ def run_group_pipeline(
                                 base_src_path,
                                 keep_pairs,
                                 plugin_chain=chosen_chain,
+                                target_bitrate_kbps=int(out_fmt["target_bitrate_kbps"]),
                                 compute_gpu=0,
                                 prefer_storage_gpu=-1,
                                 progress_cb=_rem_progress,
@@ -1631,6 +1774,9 @@ def run_group_pipeline(
                             fused_gpu_deinterlace = True
                             assembly_report = {
                                 "mode": "nvdec_cuda_plugin_nvenc_vram",
+                                "output_codec": out_fmt["codec"],
+                                "output_container": out_fmt["container"],
+                                "output_quality": out_fmt["quality"],
                                 "plugin_chain": chosen_chain,
                                 "plugin_telemetry": rem.get("plugin_telemetry") or [],
                                 "total_pixels_modified": int(rem.get("total_pixels_modified", 0)),
@@ -1670,10 +1816,19 @@ def run_group_pipeline(
 
                 if assembly_report is None:
                     assembly_report = execute_edl_direct_render(
-                        splice_plan["edl"], ram_master_mp4, video_filter=fused_vf, group_id=group_id
+                        splice_plan["edl"],
+                        ram_master_mp4,
+                        video_filter=fused_vf,
+                        group_id=group_id,
+                        output_codec=out_fmt["codec"],
+                        output_container=out_fmt["container"],
+                        output_quality=out_fmt["quality"],
                     )
                     assembly_report["output_path"] = str(master_mp4)
                     assembly_report["staged_in_ram"] = ram_ws.in_ram
+                    assembly_report["output_codec"] = out_fmt["codec"]
+                    assembly_report["output_container"] = out_fmt["container"]
+                    assembly_report["output_quality"] = out_fmt["quality"]
                 report_path.write_text(json.dumps(assembly_report, indent=2))
 
             if vram_out_handle is not None:
@@ -1815,7 +1970,7 @@ def run_group_pipeline(
                 is_remote_stream = bool(bm_meta.get("remote_stream")) or str(base_src_path).startswith("/proc/")
                 orig_fname = str(bm_meta.get("original_filename") or Path(base_src_path).name)
                 dl_stem = Path(orig_fname).stem
-                dl_ext = Path(orig_fname).suffix or ".mp4"
+                dl_ext = out_fmt["ext"]
                 download_name = f"{dl_stem}_vidclean{dl_ext}"
 
                 # Helper to load latest human-verified commercials list for cutsheet export
@@ -1863,9 +2018,9 @@ def run_group_pipeline(
                     )
                 else:
                     dest_dir = Path(base_src_path).parent
-                    tmp_dest = dest_dir / f".{final_output_path_for(base_src_path).name}.vidclean.tmp"
+                    tmp_dest = dest_dir / f".{final_output_path_for(base_src_path, container_ext=out_fmt['ext']).name}.vidclean.tmp"
                     if gpu_store.flush_handle_to_file(vram_out_handle, str(tmp_dest), audio_offset_ms=0.0):
-                        colocated_info = finalize_colocated_output(base_src_path, tmp_dest)
+                        colocated_info = finalize_colocated_output(base_src_path, tmp_dest, container_ext=out_fmt["ext"])
                         final_output_path = Path(colocated_info["final_output_path"])
                         verified_ads = _load_verified_ads()
                         cs_p = export_cutsheet(

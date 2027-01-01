@@ -239,6 +239,9 @@ interface FullGroup {
       elapsed_sec?: number;
       output_duration_sec?: number;
       output_tier?: string;
+      output_codec?: string;
+      output_container?: string;
+      output_quality?: string;
       output_gpu?: number;
       output_path?: string;
       preserved_original_path?: string;
@@ -773,6 +776,9 @@ export default function App() {
   const [masterTapB, setMasterTapB] = useState<number>(-1);
   const [masterDiagId, setMasterDiagId] = useState<string>('diag_diff_heatmap');
   const [liveTaps, setLiveTaps] = useState<Array<{ index: number; label: string }>>([]);
+  const [outputCodec, setOutputCodec] = useState<string>('h264_nvenc');
+  const [outputContainer, setOutputContainer] = useState<string>('mp4');
+  const [outputQuality, setOutputQuality] = useState<string>('auto');
   const [liveDiagPlugins, setLiveDiagPlugins] = useState<Array<{ id: string; name?: string; display_name?: string; requires_pair?: boolean; requires_two_taps?: boolean }>>([]);
   const [fullscreenLive, setFullscreenLive] = useState<boolean>(false);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
@@ -1473,7 +1479,12 @@ export default function App() {
       const r = await fetch(`/api/groups/${group.group_id}/build-master`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ assembly_mode: 'edl_direct_render' }),
+        body: JSON.stringify({
+          assembly_mode: 'edl_direct_render',
+          output_codec: outputCodec,
+          output_container: outputContainer,
+          output_quality: outputCodec === 'h264_nvenc_lossless' ? 'lossless' : outputQuality,
+        }),
       });
       if (!r.ok) {
         const txt = await r.text();
@@ -3563,7 +3574,7 @@ export default function App() {
             {/* === TAB 3: REMASTER & CO-LOCATED OUTPUT === */}
             {tab === 'output' && (
               <div className="card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
                   <div>
                     <div style={{ fontWeight: 700, fontSize: 16 }}>Single-Pass GPU VRAM Remaster &amp; Output</div>
                     <div className="mono" style={{ fontSize: 12, color: '#94a3b8', marginTop: 3 }}>
@@ -3578,6 +3589,94 @@ export default function App() {
                   >
                     <Play size={14} /> Run GPU Remaster + Auto Lip-Sync
                   </button>
+                </div>
+
+                {/* Output Encoding & Container Selector */}
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+                    gap: 10,
+                    padding: '12px 14px',
+                    borderRadius: 8,
+                    background: 'rgba(15,23,42,0.65)',
+                    border: '1px solid rgba(148,163,184,0.2)',
+                  }}
+                >
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: '#cbd5e1' }}>
+                    <span style={{ fontWeight: 600, color: '#94a3b8' }}>Video Encoder</span>
+                    <select
+                      value={outputCodec}
+                      disabled={isProcessing}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setOutputCodec(val);
+                        if (val === 'h264_nvenc_lossless') {
+                          setOutputQuality('lossless');
+                        } else if (outputQuality === 'lossless') {
+                          setOutputQuality('auto');
+                        }
+                      }}
+                      style={{
+                        background: '#0f172a',
+                        color: '#e2e8f0',
+                        border: '1px solid rgba(148,163,184,0.35)',
+                        borderRadius: 6,
+                        padding: '6px 8px',
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <option value="h264_nvenc">H.264 — NVENC GPU (Default)</option>
+                      <option value="hevc_nvenc">H.265 / HEVC — NVENC GPU (hvc1)</option>
+                      <option value="h264_nvenc_lossless">H.264 Lossless — NVENC GPU (qp=0)</option>
+                      <option value="libx264">H.264 — x264 CPU (Software)</option>
+                      <option value="libx265">H.265 / HEVC — x265 CPU (Archival)</option>
+                    </select>
+                  </label>
+
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: '#cbd5e1' }}>
+                    <span style={{ fontWeight: 600, color: '#94a3b8' }}>Container Format</span>
+                    <select
+                      value={outputContainer}
+                      disabled={isProcessing}
+                      onChange={(e) => setOutputContainer(e.target.value)}
+                      style={{
+                        background: '#0f172a',
+                        color: '#e2e8f0',
+                        border: '1px solid rgba(148,163,184,0.35)',
+                        borderRadius: 6,
+                        padding: '6px 8px',
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <option value="mp4">MP4 (.mp4) — Web &amp; Streaming</option>
+                      <option value="mkv">Matroska (.mkv) — AC3/EAC3 5.1 &amp; Archival</option>
+                      <option value="mov">QuickTime (.mov) — Apple / NLE</option>
+                    </select>
+                  </label>
+
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: '#cbd5e1' }}>
+                    <span style={{ fontWeight: 600, color: '#94a3b8' }}>Quality / Bitrate</span>
+                    <select
+                      value={outputCodec === 'h264_nvenc_lossless' ? 'lossless' : outputQuality}
+                      disabled={isProcessing || outputCodec === 'h264_nvenc_lossless'}
+                      onChange={(e) => setOutputQuality(e.target.value)}
+                      style={{
+                        background: '#0f172a',
+                        color: '#e2e8f0',
+                        border: '1px solid rgba(148,163,184,0.35)',
+                        borderRadius: 6,
+                        padding: '6px 8px',
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <option value="auto">Auto (Match Source Bitrate)</option>
+                      <option value="high">High (12 Mbps H.264 / 8 Mbps HEVC)</option>
+                      <option value="balanced">Balanced (6 Mbps H.264 / 4.2 Mbps HEVC)</option>
+                      <option value="compact">Compact (3 Mbps H.264 / 2.2 Mbps HEVC)</option>
+                      <option value="lossless">Lossless (qp=0 / CRF 0)</option>
+                    </select>
+                  </label>
                 </div>
 
                 {abRequiredAndMissing && (
@@ -3975,6 +4074,14 @@ export default function App() {
                   <div className="mono" style={{ fontSize: 12, color: '#cbd5e1', background: 'rgba(15,23,42,0.7)', padding: 12, borderRadius: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
                     <div>
                       <div><strong>Final Output:</strong> {group.lossless_master.assembly_report.output_path}</div>
+                      {(group.lossless_master.assembly_report.output_codec || group.lossless_master.assembly_report.output_container) && (
+                        <div style={{ marginTop: 4 }}>
+                          <strong>Format:</strong>{' '}
+                          {group.lossless_master.assembly_report.output_codec || 'h264_nvenc'} ·{' '}
+                          {(group.lossless_master.assembly_report.output_container || 'mp4').toUpperCase()} ·{' '}
+                          {group.lossless_master.assembly_report.output_quality || 'auto'}
+                        </div>
+                      )}
                       {group.lossless_master.assembly_report.preserved_original_path && (
                         <div style={{ marginTop: 4 }}><strong>Original Source (Untouched):</strong> {group.lossless_master.assembly_report.preserved_original_path}</div>
                       )}

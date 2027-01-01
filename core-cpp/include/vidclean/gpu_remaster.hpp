@@ -24,6 +24,9 @@ struct RemasterOptions {
     bool enable_deblock = true;     // Legacy toggle -> maps to deblock@latest plugin when plugin_chain_json is empty
     std::string plugin_chain_json;  // Optional ordered JSON array of {"id","version","params"} versioned plugins
     int target_bitrate_kbps = 0;    // 0 = auto-match source bitrate, <0 = lossless NVENC (qp=0) for exact eval
+    std::string video_codec = "h264_nvenc";      // "h264_nvenc", "hevc_nvenc", "h264_nvenc_lossless"
+    std::string container_format = "mp4";        // "mp4", "mkv", "mov"
+    int cq = 0;                                  // Optional explicit NVENC CQ (0 = auto from bitrate)
     int compute_gpu = 0;            // GPU for NVDEC + CUDA repair + NVENC
     int prefer_storage_gpu = -1;    // GPU for output TieredMemoryBuffer (-1 = auto)
     std::string output_label = "remastered.mp4";
@@ -90,7 +93,8 @@ RemasterResult remaster_tiered_segments(
 bool flush_tiered_with_resync(
     const TieredMemoryBuffer& buf,
     const std::string& out_path,
-    double audio_offset_ms = 0.0
+    double audio_offset_ms = 0.0,
+    const std::string& container_format = "mp4"
 );
 
 // GPU NV12 (VRAM) -> resized BGR24 (VRAM -> host dst) helper for Lip-Sync / VLM extraction

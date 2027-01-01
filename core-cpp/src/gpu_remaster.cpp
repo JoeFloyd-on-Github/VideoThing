@@ -264,13 +264,16 @@ RemasterResult remaster_tiered_segments(
         throw std::runtime_error("Failed to init CUDA hw_frames_ctx for NVENC");
     }
 
-    // 5. Open h264_nvenc encoder accepting AV_PIX_FMT_CUDA VRAM frames directly (zero host copies!)
-    const AVCodec* venc_codec = avcodec_find_encoder_by_name("h264_nvenc");
+    // 5. Open NVENC encoder (h264_nvenc / hevc_nvenc) accepting AV_PIX_FMT_CUDA VRAM frames directly
+    const bool is_hevc = (opts.video_codec == "hevc_nvenc" || opts.video_codec == "hevc" || opts.video_codec == "h265");
+    const bool is_lossless_codec = (opts.video_codec == "h264_nvenc_lossless" || opts.target_bitrate_kbps < 0);
+    const char* enc_name = is_hevc ? "hevc_nvenc" : "h264_nvenc";
+    const AVCodec* venc_codec = avcodec_find_encoder_by_name(enc_name);
     if (!venc_codec) {
         av_buffer_unref(&enc_frames_ref);
         avcodec_free_context(&vdec);
         av_buffer_unref(&hw_dev_ctx);
-        throw std::runtime_error("h264_nvenc encoder not found");
+        throw std::runtime_error(std::string(enc_name) + " encoder not found");
     }
     AVCodecContext* venc = avcodec_alloc_context3(venc_codec);
     venc->width = width;
@@ -280,25 +283,29 @@ RemasterResult remaster_tiered_segments(
     venc->time_base = AVRational{1, 90000};
     venc->framerate = src_fps;
     venc->gop_size = std::max(24, (int)std::round(av_q2d(src_fps) * 2.0));
-    venc->max_b_frames = 2;
+    venc->max_b_frames = is_hevc ? 0 : 2;  // Tesla P40 (Pascal sm_61) HEVC NVENC has no B-frame support
     venc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
     // Source-matched bitrate control (prevents file-size bloat while avoiding coarse CQ blocking!)
     int64_t src_bps = (in_vst->codecpar->bit_rate > 0) ? in_vst->codecpar->bit_rate : (ifmt->bit_rate > 0 ? ifmt->bit_rate : 5500000);
     av_opt_set(venc->priv_data, "preset", "p4", 0);
-    if (opts.target_bitrate_kbps < 0) {
+    if (is_lossless_codec) {
         // Exact lossless NVENC mode for Engineering Lab / zero-harm regression verification
         av_opt_set(venc->priv_data, "tune", "lossless", 0);
         av_opt_set(venc->priv_data, "rc", "constqp", 0);
         av_opt_set(venc->priv_data, "qp", "0", 0);
     } else {
-        int64_t tgt_bps = (opts.target_bitrate_kbps > 0) ? ((int64_t)opts.target_bitrate_kbps * 1000LL) : std::clamp<int64_t>(src_bps, 2000000LL, 12000000LL);
+        int64_t tgt_bps = (opts.target_bitrate_kbps > 0)
+            ? ((int64_t)opts.target_bitrate_kbps * 1000LL)
+            : std::clamp<int64_t>(is_hevc ? (int64_t)(src_bps * 0.68) : src_bps, is_hevc ? 1500000LL : 2000000LL, is_hevc ? 9000000LL : 12000000LL);
         venc->bit_rate = tgt_bps;
         venc->rc_max_rate = (int64_t)(tgt_bps * 1.35);
         venc->rc_buffer_size = (int64_t)(tgt_bps * 2.0);
         av_opt_set(venc->priv_data, "rc", "vbr", 0);
-        const char* cq_str = (tgt_bps >= 20000000LL) ? "12" : (tgt_bps >= 14000000LL ? "15" : "18");
-        av_opt_set(venc->priv_data, "cq", cq_str, 0);
+        std::string cq_val = (opts.cq > 0)
+            ? std::to_string(std::clamp(opts.cq, 1, 51))
+            : ((tgt_bps >= 20000000LL) ? "12" : (tgt_bps >= 14000000LL ? "15" : (is_hevc ? "21" : "18")));
+        av_opt_set(venc->priv_data, "cq", cq_val.c_str(), 0);
         av_opt_set(venc->priv_data, "spatial-aq", "1", 0);
     }
 
@@ -307,17 +314,20 @@ RemasterResult remaster_tiered_segments(
         av_buffer_unref(&enc_frames_ref);
         avcodec_free_context(&vdec);
         av_buffer_unref(&hw_dev_ctx);
-        throw std::runtime_error("Failed to open h264_nvenc");
+        throw std::runtime_error(std::string("Failed to open ") + enc_name);
     }
 
-    // 6. Setup 64-bit chunked in-memory MP4 muxer (NO 2 GiB cap — handles 4-10+ GB movies cleanly!)
+    // 6. Setup 64-bit chunked in-memory muxer (mp4 / matroska / mov — NO 2 GiB cap!)
+    const bool is_mkv = (opts.container_format == "mkv" || opts.container_format == "matroska");
+    const bool is_mov = (opts.container_format == "mov");
+    const char* mux_name = is_mkv ? "matroska" : (is_mov ? "mov" : "mp4");
     AVFormatContext* ofmt = nullptr;
-    if (avformat_alloc_output_context2(&ofmt, nullptr, "mp4", nullptr) < 0 || !ofmt) {
+    if (avformat_alloc_output_context2(&ofmt, nullptr, mux_name, nullptr) < 0 || !ofmt) {
         avcodec_free_context(&venc);
         av_buffer_unref(&enc_frames_ref);
         avcodec_free_context(&vdec);
         av_buffer_unref(&hw_dev_ctx);
-        throw std::runtime_error("Failed to allocate in-memory MP4 muxer");
+        throw std::runtime_error(std::string("Failed to allocate in-memory ") + mux_name + " muxer");
     }
     ChunkedAvioState out_chunks;
     constexpr int kOutIoBuf = 1 * 1024 * 1024;
@@ -356,6 +366,10 @@ RemasterResult remaster_tiered_segments(
 
     AVStream* out_vst = avformat_new_stream(ofmt, nullptr);
     avcodec_parameters_from_context(out_vst->codecpar, venc);
+    if (is_hevc && !is_mkv) {
+        // Tag HEVC in MP4/MOV as `hvc1` for Apple / browser playback compatibility
+        out_vst->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
+    }
     out_vst->time_base = venc->time_base;
 
     AVStream* out_ast = nullptr;
@@ -367,7 +381,9 @@ RemasterResult remaster_tiered_segments(
     }
 
     AVDictionary* mux_opts = nullptr;
-    av_dict_set(&mux_opts, "movflags", "frag_keyframe+delay_moov+default_base_moof+use_metadata_tags", 0);
+    if (!is_mkv) {
+        av_dict_set(&mux_opts, "movflags", "frag_keyframe+delay_moov+default_base_moof+use_metadata_tags", 0);
+    }
     av_dict_set(&mux_opts, "strict", "experimental", 0);
     if (avformat_write_header(ofmt, &mux_opts) < 0) {
         av_dict_free(&mux_opts);
@@ -379,7 +395,7 @@ RemasterResult remaster_tiered_segments(
         av_buffer_unref(&enc_frames_ref);
         avcodec_free_context(&vdec);
         av_buffer_unref(&hw_dev_ctx);
-        throw std::runtime_error("Failed to write in-memory MP4 header");
+        throw std::runtime_error(std::string("Failed to write in-memory ") + mux_name + " header");
     }
     av_dict_free(&mux_opts);
 
@@ -650,7 +666,8 @@ RemasterResult remaster_tiered_segments(
 bool flush_tiered_with_resync(
     const TieredMemoryBuffer& buf,
     const std::string& out_path,
-    double audio_offset_ms
+    double audio_offset_ms,
+    const std::string& container_format
 ) {
     if (!buf.is_valid() || out_path.empty()) return false;
 
@@ -664,8 +681,26 @@ bool flush_tiered_with_resync(
     if (!in_tav.open(buf)) return false;
     AVFormatContext* ifmt = in_tav.fmt;
 
+    // Infer output muxer from container_format or out_path extension
+    std::string fmt_name = container_format;
+    auto ends_with_ci = [](const std::string& s, const std::string& suf) {
+        if (s.size() < suf.size()) return false;
+        for (size_t i = 0; i < suf.size(); ++i) {
+            if (std::tolower((unsigned char)s[s.size() - suf.size() + i]) != std::tolower((unsigned char)suf[i])) return false;
+        }
+        return true;
+    };
+    if (ends_with_ci(out_path, ".mkv") || fmt_name == "mkv" || fmt_name == "matroska") {
+        fmt_name = "matroska";
+    } else if (ends_with_ci(out_path, ".mov") || fmt_name == "mov") {
+        fmt_name = "mov";
+    } else {
+        fmt_name = "mp4";
+    }
+    const bool is_mkv = (fmt_name == "matroska");
+
     AVFormatContext* ofmt = nullptr;
-    if (avformat_alloc_output_context2(&ofmt, nullptr, "mp4", out_path.c_str()) < 0 || !ofmt) {
+    if (avformat_alloc_output_context2(&ofmt, nullptr, fmt_name.c_str(), out_path.c_str()) < 0 || !ofmt) {
         return false;
     }
     ofmt->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
@@ -678,7 +713,9 @@ bool flush_tiered_with_resync(
         AVStream* os = avformat_new_stream(ofmt, nullptr);
         if (!os) { avformat_free_context(ofmt); return false; }
         avcodec_parameters_copy(os->codecpar, ifmt->streams[i]->codecpar);
-        os->codecpar->codec_tag = 0;
+        os->codecpar->codec_tag = (!is_mkv && mt == AVMEDIA_TYPE_VIDEO && ifmt->streams[i]->codecpar->codec_id == AV_CODEC_ID_HEVC)
+            ? MKTAG('h', 'v', 'c', '1')
+            : 0;
         os->time_base = ifmt->streams[i]->time_base;
         stream_map[i] = out_idx++;
     }
@@ -691,7 +728,9 @@ bool flush_tiered_with_resync(
     }
 
     AVDictionary* opts = nullptr;
-    av_dict_set(&opts, "movflags", "+faststart", 0);
+    if (!is_mkv) {
+        av_dict_set(&opts, "movflags", "+faststart", 0);
+    }
     if (avformat_write_header(ofmt, &opts) < 0) {
         av_dict_free(&opts);
         avio_closep(&ofmt->pb);

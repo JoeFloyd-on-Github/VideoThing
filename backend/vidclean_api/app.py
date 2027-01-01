@@ -128,6 +128,9 @@ class SignOffRequest(BaseModel):
 
 class ResumeRequest(BaseModel):
     assembly_mode: str = "edl_direct_render"
+    output_codec: str = "h264_nvenc"
+    output_container: str = "mp4"
+    output_quality: str = "auto"
 
 
 class ReviewCutsRequest(BaseModel):
@@ -676,8 +679,12 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
         )
 
     assembly_mode = body.assembly_mode if body is not None else "edl_direct_render"
+    output_codec = body.output_codec if body is not None else "h264_nvenc"
+    output_container = body.output_container if body is not None else "mp4"
+    output_quality = body.output_quality if body is not None else "auto"
 
-    from vidclean_ai.pipeline import _CANCEL_EVENTS, _JOB_LOCK
+    from vidclean_ai.pipeline import _CANCEL_EVENTS, _JOB_LOCK, normalize_output_format
+    out_fmt = normalize_output_format(output_codec, output_container, output_quality)
     with _JOB_LOCK:
         ev = _CANCEL_EVENTS.get(group_id)
         if ev is not None:
@@ -698,6 +705,9 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
                 db=db,
                 resume=True,
                 pause_before_stage4=False,
+                output_codec=out_fmt["codec"],
+                output_container=out_fmt["container"],
+                output_quality=out_fmt["quality"],
             )
             # Post-master background indexing of ONLY human-verified commercial cuts into Known Commercial DB
             fresh_g = db.load_full_group_state(group_id) or g
@@ -731,7 +741,40 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
             db.update_group_status(group_id, "FAILED", "failed", 0.0, last_error=str(exc))
 
     threading.Thread(target=_worker, name=f"vidclean-build-{group_id}", daemon=True).start()
-    return {"group_id": group_id, "status": "ASSEMBLING", "started": True}
+    return {
+        "group_id": group_id,
+        "status": "ASSEMBLING",
+        "started": True,
+        "output_codec": out_fmt["codec"],
+        "output_container": out_fmt["container"],
+        "output_quality": out_fmt["quality"],
+    }
+
+
+@app.get("/api/output-formats")
+def get_output_formats():
+    """Return supported output video encoders, containers, and quality presets for mastering."""
+    return {
+        "codecs": [
+            {"id": "h264_nvenc", "label": "H.264 (NVENC GPU)", "backend": "gpu", "note": "Fastest, widest compatibility"},
+            {"id": "hevc_nvenc", "label": "H.265 / HEVC (NVENC GPU)", "backend": "gpu", "note": "Smaller files at similar quality (hvc1 tagged)"},
+            {"id": "h264_nvenc_lossless", "label": "H.264 Lossless (NVENC GPU)", "backend": "gpu", "note": "Exact qp=0 lossless (very large files)"},
+            {"id": "libx264", "label": "H.264 (x264 CPU)", "backend": "cpu", "note": "Software encode, high compression efficiency"},
+            {"id": "libx265", "label": "H.265 / HEVC (x265 CPU)", "backend": "cpu", "note": "Software encode, smallest archival files"},
+        ],
+        "containers": [
+            {"id": "mp4", "label": "MP4 (.mp4)", "ext": ".mp4", "note": "Best for web, streaming & most devices"},
+            {"id": "mkv", "label": "Matroska (.mkv)", "ext": ".mkv", "note": "Best for AC3/EAC3 5.1 passthrough & broad codec support"},
+            {"id": "mov", "label": "QuickTime (.mov)", "ext": ".mov", "note": "Apple / NLE friendly"},
+        ],
+        "qualities": [
+            {"id": "auto", "label": "Auto (Match Source)"},
+            {"id": "high", "label": "High (12 Mbps H.264 / 8 Mbps HEVC)"},
+            {"id": "balanced", "label": "Balanced (6 Mbps H.264 / 4.2 Mbps HEVC)"},
+            {"id": "compact", "label": "Compact (3 Mbps H.264 / 2.2 Mbps HEVC)"},
+            {"id": "lossless", "label": "Lossless (qp=0 / CRF 0)"},
+        ],
+    }
 
 
 class AddCommercialRequest(BaseModel):
@@ -2405,6 +2448,8 @@ def stream_master_from_vram(group_id: str):
     if live and int(live.get("handle", 0)) > 0:
         handle = int(live["handle"])
         fname = str(live.get("filename") or f"{group_id}_vidclean.mp4")
+        ext = Path(fname).suffix.lower()
+        media_type = "video/x-matroska" if ext == ".mkv" else ("video/quicktime" if ext == ".mov" else "video/mp4")
         size_bytes = int(live.get("size_bytes") or 0)
         headers = {
             "Content-Disposition": f'attachment; filename="{fname}"',
@@ -2414,7 +2459,7 @@ def stream_master_from_vram(group_id: str):
             headers["Content-Length"] = str(size_bytes)
         return StreamingResponse(
             store.iter_handle_chunks(handle, chunk_size=4 * 1024 * 1024),
-            media_type="video/mp4",
+            media_type=media_type,
             headers=headers,
         )
 
@@ -2424,7 +2469,9 @@ def stream_master_from_vram(group_id: str):
         mp = (g.get("lossless_master") or {}).get("path")
         if mp and not str(mp).startswith("vram://") and Path(mp).exists():
             p = Path(mp)
-            return FileResponse(str(p), media_type="video/mp4", filename=p.name)
+            ext = p.suffix.lower()
+            media_type = "video/x-matroska" if ext == ".mkv" else ("video/quicktime" if ext == ".mov" else "video/mp4")
+            return FileResponse(str(p), media_type=media_type, filename=p.name)
 
     raise HTTPException(status_code=404, detail="Master stream not ready yet")
 
