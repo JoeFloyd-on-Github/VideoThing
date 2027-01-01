@@ -142,8 +142,11 @@ class AdResolverV2Plugin(BaseResolverPlugin):
             # Attach to any overlapping/nearby heuristic break (even 45s promo drift!), or rescue as brand-new break!
             attached = None
             for cl in clusters:
-                hs = min(x.start_sec for x in cl["heuristic"])
-                he = max(x.end_sec for x in cl["heuristic"])
+                span_reps = cl["heuristic"] or cl["fp"]
+                if not span_reps:
+                    continue
+                hs = min(x.start_sec for x in span_reps)
+                he = max(x.end_sec for x in span_reps)
                 if _overlap_or_near(hs, he, cs, ce, gap_tol=45.0):
                     attached = cl
                     break

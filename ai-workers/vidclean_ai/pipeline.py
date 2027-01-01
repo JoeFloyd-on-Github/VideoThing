@@ -2104,9 +2104,9 @@ def run_group_pipeline(
                 if not is_remote_stream and colocated_info is not None:
                     if abs(applied_shift) >= 15.0:
                         dest_dir = Path(base_src_path).parent
-                        tmp_dest = dest_dir / f".{final_output_path_for(base_src_path).name}.vidclean.tmp"
+                        tmp_dest = dest_dir / f".{final_output_path_for(base_src_path, container_ext=out_fmt['ext']).name}.vidclean.tmp"
                         if gpu_store.flush_handle_to_file(vram_out_handle, str(tmp_dest), audio_offset_ms=applied_shift):
-                            finalize_colocated_output(base_src_path, tmp_dest)
+                            finalize_colocated_output(base_src_path, tmp_dest, container_ext=out_fmt["ext"])
                     verified_ads = _load_verified_ads()
                     export_cutsheet(
                         colocated_info["preserved_original_path"],

@@ -596,8 +596,11 @@ class AdResolverV3Adjudicator(BaseResolverPlugin):
             best_cl = None
             best_dist = 1e9
             for cl in clusters:
-                hs = min(x.start_sec for x in cl["proposals"])
-                he = max(x.end_sec for x in cl["proposals"])
+                span_reps = cl["proposals"] or cl["fp"]
+                if not span_reps:
+                    continue
+                hs = min(x.start_sec for x in span_reps)
+                he = max(x.end_sec for x in span_reps)
                 if _overlap_or_near(hs, he, cs, ce, gap_tol=45.0):
                     dist = abs(0.5 * (hs + he) - 0.5 * (cs + ce))
                     if dist < best_dist:
@@ -867,7 +870,7 @@ class AdResolverV3Adjudicator(BaseResolverPlugin):
 
             # Refine any coarse unpinned heuristic edge against high-precision Stage-1 cutpoints (+-2.5s)
             if start_pinned != "ad_fingerprint" and prop_reps:
-                win_err_s = min(r.edge_error_sec for r in prop_reps if r.detector == start_pinned)
+                win_err_s = min((r.edge_error_sec for r in prop_reps if r.detector == start_pinned), default=99.0)
                 if win_err_s > 0.35:
                     near_s = [
                         er for er in cutpoint_reports
@@ -879,7 +882,7 @@ class AdResolverV3Adjudicator(BaseResolverPlugin):
                         start_pinned = best_s.detector
 
             if end_pinned != "ad_fingerprint" and prop_reps:
-                win_err_e = min(r.edge_error_sec for r in prop_reps if r.detector == end_pinned)
+                win_err_e = min((r.edge_error_sec for r in prop_reps if r.detector == end_pinned), default=99.0)
                 if win_err_e > 0.35:
                     near_e = [
                         er for er in cutpoint_reports

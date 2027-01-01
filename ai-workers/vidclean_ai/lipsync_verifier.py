@@ -830,7 +830,10 @@ def verify_lipsync(
             eff_tol = max(threshold_ms, 45.0)
             all_passed = all(c["passed"] for c in sn_cps) and (abs(mean_offset) <= threshold_ms)
             # Recommend lossless audio shift if consistent drift > threshold
-            rec_shift = round(-median_off, 1) if (abs(median_off) > threshold_ms and float(np.std(offsets_eval)) <= 35.0) else 0.0
+            off_std = float(np.std(offsets_eval))
+            all_same_sign = all(x > 0 for x in offsets_eval) or all(x < 0 for x in offsets_eval)
+            consistent_drift = (off_std <= 35.0) or (all_same_sign and abs(median_off) >= max(50.0, 2.0 * threshold_ms) and off_std <= 75.0)
+            rec_shift = round(-median_off, 1) if (abs(median_off) > threshold_ms and consistent_drift) else 0.0
         else:
             offsets_eval = [c["offset_ms"] for c in checkpoints]
             max_abs = max(abs(x) for x in offsets_eval) if offsets_eval else 0.0
