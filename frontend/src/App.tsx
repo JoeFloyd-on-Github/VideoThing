@@ -1508,6 +1508,27 @@ export default function App() {
     }
   };
 
+  const reprocessGroup = async (gid: string, fresh = false) => {
+    setBusyMsg(fresh ? 'Starting fresh reprocess...' : 'Resuming / retrying job...');
+    try {
+      const r = await fetch(`/api/groups/${encodeURIComponent(gid)}/resume`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assembly_mode: 'edl_direct_render', fresh }),
+      });
+      if (!r.ok) {
+        const txt = await r.text();
+        setBusyMsg(`Failed to reprocess: ${txt}`);
+        return;
+      }
+      await fetchGroupDetail(gid);
+      await fetchGroups();
+      setBusyMsg(null);
+    } catch (e: unknown) {
+      setBusyMsg(`Failed to reprocess: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
   const releaseForAutoRemaster = async () => {
     if (!group) return;
     if (!sourceAvailable) {
@@ -2091,8 +2112,44 @@ export default function App() {
             )}
 
             {group.last_error && (
-              <div style={{ padding: '10px 14px', borderRadius: 8, background: 'rgba(239,68,68,0.16)', border: '1px solid rgba(239,68,68,0.45)', color: '#fca5a5', fontSize: 13 }}>
-                <strong>Processing Error:</strong> {group.last_error}
+              <div style={{ padding: '10px 14px', borderRadius: 8, background: 'rgba(239,68,68,0.16)', border: '1px solid rgba(239,68,68,0.45)', color: '#fca5a5', fontSize: 13, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                <div>
+                  <strong>Processing Error:</strong> {group.last_error}
+                </div>
+                {sourceAvailable && !isProcessing && (
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => reprocessGroup(group.group_id, false)}
+                      style={{ fontSize: 12, padding: '5px 10px', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                    >
+                      <RefreshCw size={12} /> Resume / Retry
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => reprocessGroup(group.group_id, true)}
+                      style={{ fontSize: 12, padding: '5px 10px', borderColor: 'rgba(148,163,184,0.4)', color: '#e2e8f0' }}
+                    >
+                      Fresh Re-scan
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {!group.last_error && !isProcessing && sourceAvailable && ['CANCELLED', 'NEEDS_REVIEW', 'READY_FOR_SIGNOFF', 'COMPLETE', 'AWAITING_CUT_REVIEW'].includes(group.status) && (
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: -4 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => reprocessGroup(group.group_id, true)}
+                  title="Re-run Stage 1 & commercial detection from scratch without reloading the file"
+                  style={{ fontSize: 11.5, padding: '4px 10px', borderColor: 'rgba(56,189,248,0.35)', color: '#7dd3fc', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                >
+                  <RefreshCw size={11} /> Reprocess File
+                </button>
               </div>
             )}
 

@@ -43,8 +43,17 @@ QUARANTINE_DIR = DATA_DIR / "_quarantine"
 ARCHIVES_DIR = DATA_DIR / "_archives"
 
 db = VidCleanDB(DEFAULT_DB_PATH)
-# Automatically mark any orphaned 'running' rows from an abrupt crash/reboot on startup
+# Automatically mark any orphaned 'running' rows and stuck group states from an abrupt crash/reboot on startup
 db.mark_interrupted_runs()
+for _gr in db.list_groups():
+    if str(_gr.get("status") or "").upper() in ("ASSEMBLING", "SCANNING", "ANALYZING", "QUEUED"):
+        db.update_group_status(
+            _gr["group_id"],
+            "CANCELLED",
+            "interrupted",
+            float(_gr.get("progress_pct") or 0.0),
+            last_error="Interrupted by server restart — click Resume / Reprocess to retry.",
+        )
 
 from vidclean_ai.commercial_ai_worker import CommercialAIIdleWorker
 _ad_ai_worker = CommercialAIIdleWorker(db, poll_interval_sec=30.0)
@@ -128,6 +137,7 @@ class SignOffRequest(BaseModel):
 
 class ResumeRequest(BaseModel):
     assembly_mode: str = "edl_direct_render"
+    fresh: bool = False
     output_codec: str = "h264_nvenc"
     output_container: str = "mp4"
     output_quality: str = "auto"
@@ -637,6 +647,13 @@ def resume_group(group_id: str, body: ResumeRequest) -> dict[str, Any]:
             detail="Source video file is no longer available (memory stream was freed or file moved). Re-open or re-stream the file.",
         )
 
+    from vidclean_ai.pipeline import _CANCEL_EVENTS, _JOB_LOCK
+    with _JOB_LOCK:
+        ev = _CANCEL_EVENTS.get(group_id)
+        if ev is not None:
+            ev.clear()
+
+    do_resume = not bool(body.fresh)
     db.update_group_status(group_id, "SCANNING", "stage1_scan", 5.0, last_error=None)
 
     def _worker() -> None:
@@ -648,14 +665,14 @@ def resume_group(group_id: str, body: ResumeRequest) -> dict[str, Any]:
                 work_dir=Path(g["work_dir"]),
                 assembly_mode=body.assembly_mode,
                 db=db,
-                resume=True,
+                resume=do_resume,
                 pause_before_stage4=True,
             )
         except Exception as exc:
             db.update_group_status(group_id, "FAILED", "failed", 0.0, last_error=str(exc))
 
     threading.Thread(target=_worker, name=f"vidclean-resume-{group_id}", daemon=True).start()
-    return {"group_id": group_id, "status": "SCANNING", "resumed": True}
+    return {"group_id": group_id, "status": "SCANNING", "resumed": True, "fresh": bool(body.fresh)}
 
 
 @app.post("/api/groups/{group_id}/build-master")
