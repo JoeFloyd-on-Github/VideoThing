@@ -19,6 +19,9 @@ static constexpr int kMaxBanners = 12;
 
 struct BannerHint {
     int x = 0, y = 0, w = 0, h = 0;
+    double start_sec = -1.0;
+    double end_sec   = -1.0;
+    double peak_sec  = -1.0;
     std::string role;
     std::string template_kind;
     std::string mask_vram_key, gx_vram_key, gy_vram_key;
@@ -38,9 +41,10 @@ struct BannerRemovalState {
     int frames_seen = 0;
     bool hints_bound = false;
 
-    float strength   = 1.0f;
-    float seam_align = 1.0f;
-    float slide_track = 1.0f;
+    float strength     = 1.0f;
+    float seam_align   = 1.0f;
+    float slide_track  = 1.0f;
+    float time_pad_sec = 4.0f;
 
     std::vector<BannerHint> hints;
     std::vector<int> banner_indices;
@@ -109,6 +113,22 @@ int parse_json_int_range(const char* obj_start, const char* obj_end, const char*
     return (endp && endp != p) ? (int)v : fallback;
 }
 
+double parse_json_double_range(const char* obj_start, const char* obj_end, const char* key, double fallback) {
+    if (!obj_start || !obj_end || !key) return fallback;
+    char pat[96];
+    std::snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* p = std::strstr(obj_start, pat);
+    if (!p || p >= obj_end) return fallback;
+    p = std::strchr(p + std::strlen(pat), ':');
+    if (!p || p >= obj_end) return fallback;
+    p++;
+    while (p < obj_end && (*p == ' ' || *p == '\t')) p++;
+    if (p >= obj_end || *p == 'n') return fallback;  // null
+    char* endp = nullptr;
+    double v = std::strtod(p, &endp);
+    return (endp && endp != p && std::isfinite(v)) ? v : fallback;
+}
+
 void parse_banner_hints(const char* json_str, std::vector<BannerHint>& out) {
     out.clear();
     if (!json_str) return;
@@ -130,6 +150,9 @@ void parse_banner_hints(const char* json_str, std::vector<BannerHint>& out) {
         h.y = parse_json_int_range(obj_s, obj_e, "y", 0);
         h.w = parse_json_int_range(obj_s, obj_e, "w", 0);
         h.h = parse_json_int_range(obj_s, obj_e, "h", 0);
+        h.start_sec     = parse_json_double_range(obj_s, obj_e, "start_sec", -1.0);
+        h.end_sec       = parse_json_double_range(obj_s, obj_e, "end_sec",   -1.0);
+        h.peak_sec      = parse_json_double_range(obj_s, obj_e, "peak_sec",  -1.0);
         h.role          = parse_json_string(obj_s, obj_e, "role");
         h.template_kind = parse_json_string(obj_s, obj_e, "template_kind");
         h.mask_vram_key = parse_json_string(obj_s, obj_e, "mask_vram_key");
@@ -264,9 +287,9 @@ __global__ void complete_banner_mask_kernel(
         if (ymin_l <= ymax_l && y >= ymin_l - 2 && y <= ymax_l + 2) {
             m = fmaxf(m, gate);
         }
-        // User's color-exclusion rule: any chromatic pixel inside the banner box whose UV color
-        // is NOT present in the surrounding video is strictly banner ink -> mask it!
-        if (cur_uv && m < gate) {
+        // User's color-exclusion rule: any chromatic pixel inside the banner's vertical rail band
+        // whose UV color is NOT present in the surrounding video is strictly banner ink -> mask it!
+        if (cur_uv && m < gate && ymin_l <= ymax_l && y >= ymin_l - 8 && y <= ymax_l + 8) {
             int ux = x >> 1, uy = y >> 1;
             uint8_t u = cur_uv[uy * uv_stride + (ux << 1)];
             uint8_t v = cur_uv[uy * uv_stride + (ux << 1) + 1];
@@ -672,12 +695,47 @@ int process_banner_core(
         return 0;
     }
 
+    // Fast PTS time-window pre-filter: bypass ALL Sobel/NCC locate + inpaint work when cur.pts_sec
+    // is outside every banner's detected [start_sec - pad, end_sec + pad] window!
+    // Un-timed hints (start_sec < 0 and peak_sec < 0) always evaluate for backwards compatibility.
+    const double cur_pts = cur.pts_sec;
+    const double pad = (double)st->time_pad_sec;
+    auto in_time_window = [&](const BannerHint& bh) -> bool {
+        if (cur_pts < 0.0) return true;
+        if (bh.start_sec >= 0.0 && bh.end_sec > bh.start_sec) {
+            return (cur_pts >= (bh.start_sec - pad)) && (cur_pts <= (bh.end_sec + pad));
+        }
+        if (bh.peak_sec >= 0.0) {
+            return (cur_pts >= (bh.peak_sec - 14.0 - pad)) && (cur_pts <= (bh.peak_sec + 14.0 + pad));
+        }
+        return true;
+    };
+
+    int due_indices[kMaxBanners];
+    int due_cnt = 0;
+    for (int hi : st->banner_indices) {
+        if (due_cnt < kMaxBanners && in_time_window(st->hints[hi])) {
+            due_indices[due_cnt++] = hi;
+        }
+    }
+    if (due_cnt == 0) {
+        // Zero-cost async VRAM bypass (no Sobel, no NCC locate, no cudaStreamSynchronize!)
+        if (out_telemetry) {
+            out_telemetry->pixels_modified = 0;
+            out_telemetry->primary_metric = 0.0f;
+            std::snprintf(out_telemetry->notes, sizeof(out_telemetry->notes),
+                          "BannerRemoval[time-bypass pts=%.1fs banners=%zu]", cur_pts, st->banner_indices.size());
+        }
+        return 0;
+    }
+
     cudaMemsetAsync(st->d_mod_count, 0, sizeof(unsigned long long), stream);
     dim3 blk(16, 16);
     int active_cnt = 0;
     int uw = w >> 1, uh = h >> 1;
 
-    for (int hi : st->banner_indices) {
+    for (int di = 0; di < due_cnt; ++di) {
+        int hi = due_indices[di];
         const auto& bh = st->hints[hi];
         vidclean::logo::Location at{1.0f, 0, 0};
         if (bh.has_grad_prior && bh.d_gx && bh.d_gy) {
@@ -767,12 +825,16 @@ int process_banner_core(
     }
 
     if (out_telemetry) {
-        cudaMemcpyAsync(st->h_mod_count, st->d_mod_count, sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
-        out_telemetry->pixels_modified = *st->h_mod_count;
+        if (active_cnt > 0) {
+            cudaMemcpyAsync(st->h_mod_count, st->d_mod_count, sizeof(unsigned long long), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            out_telemetry->pixels_modified = *st->h_mod_count;
+        } else {
+            out_telemetry->pixels_modified = 0;
+        }
         out_telemetry->primary_metric = (float)active_cnt;
         std::snprintf(out_telemetry->notes, sizeof(out_telemetry->notes),
-                      "BannerRemoval[experimental active=%d/%zu]", active_cnt, st->banner_indices.size());
+                      "BannerRemoval[experimental active=%d/%zu checked=%d]", active_cnt, st->banner_indices.size(), due_cnt);
     }
     return 0;
 }
@@ -780,7 +842,8 @@ int process_banner_core(
 static const char* kParamsSchemaJson = R"JSON([
   {"name":"strength","label":"Banner Blend Strength","type":"float","min":0.0,"max":1.0,"step":0.05,"default":1.0,"description":"Blend strength across detected wide lower-third/1/3-screen banners"},
   {"name":"slide_track","label":"Animated Slide Tracking","type":"float","min":0.0,"max":1.0,"step":1.0,"default":1.0,"description":"Track slide-in/slide-out offset paths for animated banners"},
-  {"name":"seam_align","label":"Boundary Seam Alignment","type":"float","min":0.0,"max":1.0,"step":0.1,"default":1.0,"description":"Align vertical top/bottom boundary gradients across replaced banners"}
+  {"name":"seam_align","label":"Boundary Seam Alignment","type":"float","min":0.0,"max":1.0,"step":0.1,"default":1.0,"description":"Align vertical top/bottom boundary gradients across replaced banners"},
+  {"name":"time_pad_sec","label":"Time-Window Guard Pad (s)","type":"float","min":0.0,"max":15.0,"step":0.5,"default":4.0,"description":"Bypass banner processing outside detected [start_sec - pad, end_sec + pad] windows"}
 ])JSON";
 
 static const char* kCompatJson = R"JSON({
@@ -815,9 +878,10 @@ const VcPluginDescriptor* vidclean_plugin_describe(void) { return &kDescriptor; 
 void* vidclean_plugin_create(int device_id, const char* params_json) {
     auto* st = new BannerRemovalState();
     st->device_id   = device_id;
-    st->strength    = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "strength", 1.0f)));
-    st->slide_track = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "slide_track", 1.0f)));
-    st->seam_align  = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "seam_align", 1.0f)));
+    st->strength     = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "strength", 1.0f)));
+    st->slide_track  = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "slide_track", 1.0f)));
+    st->seam_align   = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "seam_align", 1.0f)));
+    st->time_pad_sec = std::max(0.0f, std::min(15.0f, parse_json_float(params_json, "time_pad_sec", 4.0f)));
     parse_banner_hints(params_json, st->hints);
     return st;
 }

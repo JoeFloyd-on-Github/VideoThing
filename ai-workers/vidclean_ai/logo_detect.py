@@ -513,6 +513,8 @@ def prepare_full_movie_bug_and_banner_hints(
                         "template_kind": "banner_experimental",
                         "role": "banner",
                         "peak_sec": item.get("peak_sec"),
+                        "start_sec": item.get("start_sec"),
+                        "end_sec": item.get("end_sec"),
                         "coverage_frac": float(h.get("coverage_frac", 0.0)),
                         "mask_bytes": mp.read_bytes(),
                         "gx_bytes": gxp.read_bytes(),

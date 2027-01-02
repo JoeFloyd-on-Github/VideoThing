@@ -435,3 +435,60 @@ def test_nine_lives_banner_color_exclusion_and_removal(clip_id: str, eval_start_
             )
     finally:
         store.release_raw_eval_session(int(res["raw_session_id"]))
+
+
+def test_banner_removal_pts_time_window_fast_bypass(tmp_path: Path) -> None:
+    """
+    Verify `banner_removal` bypasses Sobel/NCC locate & inpainting when frame PTS is outside
+    the detected [start_sec - pad, end_sec + pad] window, and activates cleanly inside it.
+    """
+    clip_path = CLIPS_DIR / "nine_lives_2014_banner_4700s_christmas_sea_red.mp4"
+    if not clip_path.exists():
+        pytest.skip(f"Regression clip missing: {clip_path}")
+    store = GpuVideoStore.instance()
+    if not store.available:
+        pytest.skip("libvidclean_core.so unavailable")
+
+    info = store.ingest_file(str(clip_path))
+    handle = int(info["handle"])
+    scan = store.scan_banner_hint_vram(handle, 0.0, 22.0, str(tmp_path / "scan_bypass"), compute_gpu=0)
+    assert scan.get("found") is True
+    hint = dict(scan["hint"])
+    hint["role"] = "banner"
+    hint["template_kind"] = "banner_experimental"
+    # Banner is active around 8..16s inside this 22s clip
+    hint["start_sec"] = 9.0
+    hint["end_sec"] = 15.0
+    hint["peak_sec"] = 11.8
+
+    # 1. Outside window (0.5..2.0s with pad=2.0 -> window [7.0..17.0]): MUST fast-bypass!
+    res_out = store.eval_chain_raw_vram(
+        str(clip_path),
+        0.5,
+        1.5,
+        [{"id": "banner_removal", "version": "latest", "params": {"banner_hints": [hint], "time_pad_sec": 2.0}}],
+        compute_gpu=0,
+        max_stored_frames=10,
+    )
+    try:
+        assert int(res_out["total_pixels_modified"]) == 0
+        tel_out = (res_out.get("plugin_telemetry") or [{}])[0]
+        assert "time-bypass" in str(tel_out.get("notes") or ""), f"Expected time-bypass telemetry, got {tel_out}"
+    finally:
+        store.release_raw_eval_session(int(res_out["raw_session_id"]))
+
+    # 2. Inside window (11.2..12.2s): MUST activate and remove the banner!
+    res_in = store.eval_chain_raw_vram(
+        str(clip_path),
+        11.2,
+        1.0,
+        [{"id": "banner_removal", "version": "latest", "params": {"banner_hints": [hint], "time_pad_sec": 2.0}}],
+        compute_gpu=0,
+        max_stored_frames=10,
+    )
+    try:
+        assert int(res_in["total_pixels_modified"]) > 1_000_000
+        tel_in = (res_in.get("plugin_telemetry") or [{}])[0]
+        assert "active=1/1" in str(tel_in.get("notes") or ""), f"Expected active=1/1 telemetry, got {tel_in}"
+    finally:
+        store.release_raw_eval_session(int(res_in["raw_session_id"]))

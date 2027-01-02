@@ -152,6 +152,10 @@ def hydrate_templates_to_vram_and_memfd(
             out["role"] = tpl["role"]
         if tpl.get("peak_sec") is not None:
             out["peak_sec"] = tpl["peak_sec"]
+        if tpl.get("start_sec") is not None:
+            out["start_sec"] = tpl["start_sec"]
+        if tpl.get("end_sec") is not None:
+            out["end_sec"] = tpl["end_sec"]
 
         has_core = True
         for bkey, pkey, vkey, dtype, bpp in field_specs:
