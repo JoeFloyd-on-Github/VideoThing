@@ -4620,11 +4620,45 @@ export default function App() {
                                 {b.classification}
                               </span>
                             </div>
-                            {b.mask_png_b64 && (
-                              <div style={{ background: '#020617', padding: 6, borderRadius: 6, textAlign: 'center', border: '1px solid rgba(148,163,184,0.2)' }}>
-                                <img src={b.mask_png_b64} alt={b.bug_id} style={{ maxHeight: 72, maxWidth: '100%', objectFit: 'contain' }} />
-                              </div>
-                            )}
+                            {(() => {
+                              const bb: number[] = Array.isArray(b.bbox_px) && b.bbox_px.length === 4 ? b.bbox_px : [];
+                              const resArr: number[] = Array.isArray(diagData.reports.bug_blueprint.report?.resolution)
+                                ? diagData.reports.bug_blueprint.report.resolution
+                                : [];
+                              const cropUrl = bb.length === 4
+                                ? `/api/groups/${encodeURIComponent(group.group_id)}/bug-crop?ts=${firstJump.toFixed(2)}&x=${bb[0]}&y=${bb[1]}&w=${bb[2]}&h=${bb[3]}&pad=${isBanner ? 24 : 18}${resArr.length === 2 ? `&src_w=${resArr[0]}&src_h=${resArr[1]}` : ''}`
+                                : null;
+                              if (!cropUrl && !b.mask_png_b64) return null;
+                              return (
+                                <div style={{ display: 'flex', flexDirection: isBanner ? 'column' : 'row', gap: 6 }}>
+                                  {cropUrl && (
+                                    <div style={{ flex: 1, background: '#020617', padding: 5, borderRadius: 6, textAlign: 'center', border: '1px solid rgba(148,163,184,0.2)' }}>
+                                      <div className="mono" style={{ fontSize: 9.5, color: '#94a3b8', marginBottom: 3 }}>
+                                        Frame Crop @ {fmtTime(firstJump)}
+                                      </div>
+                                      <img
+                                        src={cropUrl}
+                                        alt={`${b.bug_id} color crop`}
+                                        loading="lazy"
+                                        style={{ maxHeight: isBanner ? 110 : 80, maxWidth: '100%', objectFit: 'contain', borderRadius: 3 }}
+                                      />
+                                    </div>
+                                  )}
+                                  {b.mask_png_b64 && (
+                                    <div style={{ flex: 1, background: '#020617', padding: 5, borderRadius: 6, textAlign: 'center', border: '1px solid rgba(148,163,184,0.2)' }}>
+                                      <div className="mono" style={{ fontSize: 9.5, color: '#94a3b8', marginBottom: 3 }}>
+                                        Detected Mask
+                                      </div>
+                                      <img
+                                        src={b.mask_png_b64}
+                                        alt={b.bug_id}
+                                        style={{ maxHeight: isBanner ? 72 : 80, maxWidth: '100%', objectFit: 'contain' }}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()}
                             <div className="mono" style={{ fontSize: 11, color: '#cbd5e1' }}>
                               BBox: [{(b.bbox_px || []).join(', ')}] · Alpha: ~{b.estimated_alpha} · On-screen: <strong>{b.presence_pct}%</strong>
                             </div>

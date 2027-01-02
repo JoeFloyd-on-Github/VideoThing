@@ -1272,6 +1272,92 @@ def get_frame_at_timestamp(group_id: str, ts: float, version_id: str | None = No
     return Response(content=res.stdout, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/groups/{group_id}/bug-crop")
+def get_bug_color_crop(
+    group_id: str,
+    ts: float,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    pad: int = 20,
+    src_w: int = 0,
+    src_h: int = 0,
+):
+    """
+    On-demand full-color JPEG crop of the video frame around a detected BUG or Banner bbox
+    at timestamp `ts` (zero database storage, served from GPU VRAM cache when ingested).
+    """
+    import cv2
+    import numpy as np
+
+    g = db.load_full_group_state(group_id)
+    if not g:
+        raise HTTPException(status_code=404, detail="Group not found")
+    versions = g.get("versions") or []
+    base_vid = (g.get("splice_plan") or {}).get("base_version_id")
+    target_v = next((v for v in versions if v.get("version_id") == base_vid), None) if base_vid else None
+    if target_v is None and versions:
+        target_v = versions[0]
+    if not target_v or not Path(target_v["path"]).exists():
+        raise HTTPException(status_code=404, detail="Source video not found")
+
+    safe_ts = max(0.0, float(ts))
+    jpg_bytes: bytes | None = None
+    try:
+        from vidclean_ai.gpu_store import GpuVideoStore
+        store = GpuVideoStore.instance()
+        if store.available:
+            jpg_bytes = store.extract_frame_jpeg(
+                str(target_v["path"]), safe_ts, width=1920, height=1080, ingest_if_missing=True
+            )
+    except Exception:
+        jpg_bytes = None
+
+    if not jpg_bytes:
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-ss", f"{safe_ts:.3f}",
+            "-i", str(target_v["path"]),
+            "-frames:v", "1",
+            "-q:v", "3",
+            "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+        ]
+        res = subprocess.run(cmd, capture_output=True, timeout=10)
+        if res.returncode != 0 or not res.stdout:
+            raise HTTPException(status_code=500, detail="Failed to extract frame for crop")
+        jpg_bytes = res.stdout
+
+    arr = cv2.imdecode(np.frombuffer(jpg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if arr is None or arr.size == 0:
+        raise HTTPException(status_code=500, detail="Failed to decode extracted frame")
+
+    fh, fw = arr.shape[:2]
+    sx = (float(fw) / float(src_w)) if src_w > 0 else 1.0
+    sy = (float(fh) / float(src_h)) if src_h > 0 else 1.0
+    pad_px = max(0, min(96, int(pad)))
+    x0 = max(0, int(round(x * sx)) - pad_px)
+    y0 = max(0, int(round(y * sy)) - pad_px)
+    x1 = min(fw, int(round((x + max(1, w)) * sx)) + pad_px)
+    y1 = min(fh, int(round((y + max(1, h)) * sy)) + pad_px)
+    if x1 <= x0 + 4 or y1 <= y0 + 4:
+        x0, y0, x1, y1 = 0, 0, fw, fh
+
+    crop = arr[y0:y1, x0:x1]
+    if crop.shape[1] > 720:
+        scale = 720.0 / float(crop.shape[1])
+        crop = cv2.resize(crop, (720, max(16, int(round(crop.shape[0] * scale)))), interpolation=cv2.INTER_AREA)
+
+    ok, enc = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    if not ok:
+        raise HTTPException(status_code=500, detail="Failed to encode crop JPEG")
+    return Response(
+        content=enc.tobytes(),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
 _FRAME_JPEG_CACHE_LOCK = threading.Lock()
 _FRAME_JPEG_CACHE: dict[tuple[str, int, int], str] = {}
 _FRAME_JPEG_CACHE_MAX = 800
