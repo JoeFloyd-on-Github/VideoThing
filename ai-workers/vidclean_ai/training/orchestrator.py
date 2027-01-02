@@ -27,6 +27,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from .corpus_cache import LocalCorpusCache
 from .miners import (
     discover_raid_corpus,
     generate_synthetic_bug_banner_samples,
@@ -140,6 +141,8 @@ class AiTrainingOrchestrator:
         self.corpus_path = self.work_dir / "corpus_index.json"
         self.models_dir = self.work_dir / "models"
         self.models_dir.mkdir(parents=True, exist_ok=True)
+        self.corpus_cache_dir = self.work_dir / "corpus_cache"
+        self.corpus_cache = LocalCorpusCache(self.corpus_cache_dir, max_free_pct=0.80)
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -174,6 +177,8 @@ class AiTrainingOrchestrator:
             "last_error": None,
             "config": {
                 "raid_root": "/mnt/RAID/My_Christmas_Movies",
+                "corpus_cache_dir": str(self.corpus_cache_dir),
+                "max_cache_free_pct": 80,
                 "max_raid_movies": 5,
                 "synth_samples": 300,
                 "epochs_seg": 12,
@@ -267,7 +272,13 @@ class AiTrainingOrchestrator:
             out["logs"] = list(self._logs)[-80:]
             out["is_alive"] = bool(self._thread is not None and self._thread.is_alive())
         out["gpus"] = _query_gpus()
+        out["corpus_cache"] = self.corpus_cache.get_stats()
         return out
+
+    def clear_corpus_cache(self) -> dict[str, Any]:
+        removed = self.corpus_cache.clear()
+        self._log(f"[corpus_cache] Cleared {removed} staged movie file(s) from local SSD cache.")
+        return {"ok": True, "removed": removed, "corpus_cache": self.corpus_cache.get_stats()}
 
     def start(self, config: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
@@ -279,6 +290,11 @@ class AiTrainingOrchestrator:
                     if k in cfg and v is not None:
                         cfg[k] = v
             self._state["config"] = cfg
+            # Sync local corpus cache directory & 80% free-disk budget from config
+            c_dir = Path(str(cfg.get("corpus_cache_dir") or self.corpus_cache_dir))
+            c_pct = max(0.10, min(0.85, float(cfg.get("max_cache_free_pct", 80)) / 100.0))
+            if c_dir != self.corpus_cache.cache_dir or abs(c_pct - self.corpus_cache.max_free_pct) > 1e-4:
+                self.corpus_cache = LocalCorpusCache(c_dir, max_free_pct=c_pct)
             self._state["status"] = "running"
             self._state["started_at"] = _utc_now()
             self._state["last_error"] = None
@@ -421,6 +437,7 @@ class AiTrainingOrchestrator:
                 stop_cb=self._stop_event.is_set,
                 log_cb=self._log,
                 progress_cb=lambda d, t, m: self._set_stage("mine_bug_banner", "running", d, t, m),
+                corpus_cache=self.corpus_cache,
             )
         status = "stopped" if self._stop_event.is_set() else "done"
         self._set_stage("mine_bug_banner", status, n_synth + n_real, n_synth + n_real, f"Ready: {n_synth} synth + {n_real} real samples")
@@ -438,6 +455,7 @@ class AiTrainingOrchestrator:
             stop_cb=self._stop_event.is_set,
             log_cb=self._log,
             progress_cb=lambda d, t, m: self._set_stage("mine_commercials", "running", d, t, m),
+            corpus_cache=self.corpus_cache,
         )
         status = "stopped" if self._stop_event.is_set() else "done"
         self._set_stage("mine_commercials", status, n_com, max(1, n_com), f"Ready: {n_com} high-certainty timelines")

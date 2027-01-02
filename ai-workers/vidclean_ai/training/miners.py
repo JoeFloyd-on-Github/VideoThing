@@ -275,6 +275,7 @@ def mine_real_bug_banner_samples(
     stop_cb: StopFn,
     log_cb: LogFn,
     progress_cb: ProgressFn,
+    corpus_cache: Any = None,
 ) -> int:
     """
     Harvest high-certainty real BUG/Banner masks from:
@@ -300,6 +301,8 @@ def mine_real_bug_banner_samples(
         if not versions or not Path(str(versions[0].get("path") or "")).exists():
             continue
         src_path = str(versions[0]["path"])
+        if corpus_cache is not None:
+            src_path = corpus_cache.ensure_local(src_path, stop_cb=stop_cb, log_cb=log_cb)
         bp = rep.get("report") if isinstance(rep.get("report"), dict) else rep
         bugs = bp.get("bugs") or []
         res_wh = bp.get("resolution") or [1920, 1080]
@@ -364,7 +367,11 @@ def mine_real_bug_banner_samples(
                 if marker.exists():
                     continue
                 vp = mv["filepath"]
-                log_cb(f"[mine_bug_banner] GPU scanning RAID movie {mined_cnt + 1}/{max_raid_movies}: {mv['title']}")
+                if corpus_cache is not None:
+                    vp = corpus_cache.ensure_local(vp, stop_cb=stop_cb, log_cb=log_cb)
+                    if stop_cb():
+                        break
+                log_cb(f"[mine_bug_banner] GPU scanning staged movie {mined_cnt + 1}/{max_raid_movies}: {mv['title']}")
                 try:
                     info = store.ingest_file(vp)
                     handle = int(info["handle"])
@@ -521,6 +528,7 @@ def mine_high_certainty_commercials(
     stop_cb: StopFn,
     log_cb: LogFn,
     progress_cb: ProgressFn,
+    corpus_cache: Any = None,
 ) -> int:
     """
     Build strictly high-certainty commercial timeline training tensors:
@@ -549,7 +557,10 @@ def mine_high_certainty_commercials(
             continue
 
         log_cb(f"[mine_commercials] Extracting multi-modal audio+visual timeline from GOLD truth: {tf.stem}")
-        ts, feats = extract_multimodal_timeline(vp, step_sec=0.5)
+        local_vp = corpus_cache.ensure_local(vp, stop_cb=stop_cb, log_cb=log_cb) if corpus_cache is not None else vp
+        if stop_cb():
+            break
+        ts, feats = extract_multimodal_timeline(local_vp, step_sec=0.5)
         if ts.size < 32:
             continue
         T = ts.size

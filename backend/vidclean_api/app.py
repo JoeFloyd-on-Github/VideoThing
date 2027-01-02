@@ -3708,6 +3708,11 @@ def reprocess_training_stage(body: dict[str, Any] | None = None) -> dict[str, An
     return _get_training_orchestrator().reprocess(stage=stage, config=cfg)
 
 
+@app.post("/api/training/clear-cache")
+def clear_training_corpus_cache() -> dict[str, Any]:
+    return _get_training_orchestrator().clear_corpus_cache()
+
+
 FRONTEND_LAB_DIST = ROOT_DIR / "frontend-lab" / "dist"
 if FRONTEND_LAB_DIST.exists():
     @app.get("/lab")

@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ai-workers"))
 sys.path.insert(0, str(ROOT / "backend"))
 
+from vidclean_ai.training.corpus_cache import LocalCorpusCache
 from vidclean_ai.training.miners import discover_raid_corpus
 from vidclean_ai.training.models import BugBannerSegNet, CommercialRefinerNet, SegDiceCELoss, count_parameters
 from vidclean_ai.training.orchestrator import AiTrainingOrchestrator
@@ -103,3 +104,41 @@ def test_orchestrator_end_to_end_synth_and_p40_train(tmp_path: Path) -> None:
         time.sleep(0.3)
     assert st["status"] == "completed"
     assert len(st["models"]["bug_banner_seg"]["history"]) == 1
+
+
+def test_local_corpus_cache_staging_hits_and_80pct_budget(tmp_path: Path, monkeypatch) -> None:
+    cache_dir = tmp_path / "corpus_cache"
+    fake_raid = tmp_path / "fake_raid"
+    fake_raid.mkdir()
+    f1 = fake_raid / "Movie1.mp4"
+    f2 = fake_raid / "Movie2.mp4"
+    f1.write_bytes(b"A" * (2 * 1024 * 1024))
+    f2.write_bytes(b"B" * (2 * 1024 * 1024))
+
+    cache = LocalCorpusCache(cache_dir, max_free_pct=0.80)
+    # Treat fake_raid as a remote mount for testing
+    monkeypatch.setattr(cache, "_is_remote_or_raid", lambda p: str(p).startswith(str(fake_raid)))
+    # Simulate tight disk (3 MB free -> 80% budget = 2.4 MB, so staging f2 must evict f1!)
+    monkeypatch.setattr(cache, "compute_budget_bytes", lambda: (
+        int(2.4 * 1024 * 1024),
+        sum(sz for _, sz, _ in cache._cached_entries()),
+        int(3.0 * 1024 * 1024),
+    ))
+
+    p1 = cache.ensure_local(str(f1))
+    assert Path(p1).parent == cache_dir
+    assert cache.get_stats()["raid_copies"] == 1
+    # Second request -> cache hit (0 extra RAID copies!)
+    p1_again = cache.ensure_local(str(f1))
+    assert p1_again == p1
+    assert cache.get_stats()["cache_hits"] == 1
+    assert cache.get_stats()["raid_copies"] == 1
+
+    # Staging f2 exceeds 2.4 MB budget -> must evict f1 (LRU) and stage f2!
+    p2 = cache.ensure_local(str(f2))
+    assert Path(p2).parent == cache_dir
+    assert not Path(p1).exists()
+    assert cache.get_stats()["evictions"] == 1
+    assert cache.get_stats()["cached_files"] == 1
+    assert cache.clear() == 1
+    assert cache.get_stats()["cached_files"] == 0

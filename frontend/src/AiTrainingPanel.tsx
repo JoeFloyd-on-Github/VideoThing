@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Play, Square, RotateCcw, RefreshCw, Cpu, Layers, CheckCircle2, AlertTriangle, Clock } from 'lucide-react';
+import { Play, Square, RotateCcw, RefreshCw, Cpu, Layers, CheckCircle2, AlertTriangle, Clock, HardDrive, Trash2 } from 'lucide-react';
 
 interface StageState {
   status: string;
@@ -55,6 +55,17 @@ interface TrainingStatus {
   models: {
     bug_banner_seg: ModelState;
     comdetect_refiner: ModelState;
+  };
+  corpus_cache?: {
+    cache_dir: string;
+    max_free_pct: number;
+    cached_files: number;
+    cache_used_gb: number;
+    budget_gb: number;
+    disk_free_gb: number;
+    raid_copies: number;
+    cache_hits: number;
+    evictions: number;
   };
   gpus: GpuInfo[];
   logs: string[];
@@ -340,6 +351,42 @@ export default function AiTrainingPanel() {
             RAID Corpus: <strong style={{ color: '#e2e8f0' }}>{st?.corpus_count ?? 0}</strong> movies · Synth: <strong>{st?.dataset_counts?.bug_banner_synth ?? 0}</strong> · Real: <strong>{st?.dataset_counts?.bug_banner_real ?? 0}</strong> · Com Timelines: <strong>{st?.dataset_counts?.commercial_timelines ?? 0}</strong>
           </div>
         </div>
+
+        {/* Local SSD Corpus Cache Bar (80% free-disk budget, minimizes RAID reads) */}
+        {st?.corpus_cache && (
+          <div
+            style={{
+              padding: '8px 12px',
+              borderRadius: 7,
+              background: 'rgba(2,6,23,0.75)',
+              border: '1px solid rgba(56,189,248,0.22)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 10,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div className="mono" style={{ fontSize: 11, color: '#cbd5e1', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <HardDrive size={14} color="#38bdf8" />
+              <span>
+                Local Corpus Cache ({st.corpus_cache.max_free_pct}% free-disk cap):{' '}
+                <strong style={{ color: '#38bdf8' }}>{st.corpus_cache.cache_used_gb} / {st.corpus_cache.budget_gb} GB</strong>
+              </span>
+              <span style={{ color: '#94a3b8' }}>
+                · {st.corpus_cache.cached_files} staged · {st.corpus_cache.disk_free_gb} GB free · hits={st.corpus_cache.cache_hits} copies={st.corpus_cache.raid_copies} evicted={st.corpus_cache.evictions}
+              </span>
+            </div>
+            <button
+              className="btn btn-ghost"
+              disabled={busy || isRunning || st.corpus_cache.cached_files === 0}
+              onClick={() => postAction('/api/training/clear-cache')}
+              style={{ fontSize: 11, padding: '3px 8px', display: 'flex', alignItems: 'center', gap: 4 }}
+            >
+              <Trash2 size={12} /> Clear Cache
+            </button>
+          </div>
+        )}
 
         {st?.last_error && (
           <div style={{ padding: '8px 12px', borderRadius: 6, background: 'rgba(239,68,68,0.14)', border: '1px solid rgba(239,68,68,0.4)', color: '#fca5a5', fontSize: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
