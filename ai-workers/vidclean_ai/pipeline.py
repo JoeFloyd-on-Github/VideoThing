@@ -608,6 +608,245 @@ def normalize_output_format(
     }
 
 
+def build_master_metadata(
+    *,
+    source_filename: str,
+    output_filename: str,
+    out_stream_uid: str,
+    parent_uid: str,
+    content_fp: str,
+    out_fmt: dict[str, Any],
+    plugin_chain: list[dict[str, Any]] | None,
+    keep_segments: list[tuple[float, float]] | None = None,
+    source_duration_sec: float = 0.0,
+    commercials: list[dict[str, Any]] | None = None,
+    bug_blueprint: dict[str, Any] | None = None,
+    generated_at: str | None = None,
+    max_manifest_bytes: int = 48000,
+) -> dict[str, str]:
+    """
+    Build container-safe string metadata describing how a mastered VidClean file
+    was generated: plugins used, commercials removed, BUGs removed, and BANNERS
+    removed. Every value is guaranteed to be a `str` so FFmpeg / libavformat
+    writes all tags into MP4, MOV, and MKV containers.
+    """
+    from datetime import datetime as _dt
+
+    gen_iso = generated_at or _dt.now().astimezone().isoformat(timespec="seconds")
+    chain_list = list(plugin_chain or [])
+    chain_desc = (
+        "passthrough"
+        if not chain_list
+        else "->".join(f"{c.get('id')}@{c.get('version', 'latest')}" for c in chain_list)
+    )
+
+    # 1. Clean plugin list (scalar parameters only — strip binary/path hint arrays)
+    clean_plugins: list[dict[str, Any]] = []
+    bug_plugin_active = False
+    banner_plugin_active = False
+    hint_bugs_fallback: list[dict[str, Any]] = []
+    hint_banners_fallback: list[dict[str, Any]] = []
+    for st in chain_list:
+        if not isinstance(st, dict):
+            continue
+        pid = str(st.get("id") or "")
+        pver = str(st.get("version") or "latest")
+        raw_params = st.get("params") if isinstance(st.get("params"), dict) else {}
+        scalar_params: dict[str, Any] = {}
+        for k, v in raw_params.items():
+            if k in ("bug_hints", "banner_hints"):
+                continue
+            if isinstance(v, (bool, int, float)):
+                scalar_params[str(k)] = v
+            elif isinstance(v, str) and len(v) <= 128:
+                scalar_params[str(k)] = v
+        clean_plugins.append({"id": pid, "version": pver, "params": scalar_params})
+        if pid == "bug_removal":
+            bug_plugin_active = True
+            for h in (raw_params.get("bug_hints") or []):
+                if isinstance(h, dict):
+                    if h.get("role") == "banner" or h.get("template_kind") == "banner_experimental":
+                        hint_banners_fallback.append(h)
+                    else:
+                        hint_bugs_fallback.append(h)
+        elif pid == "banner_removal":
+            banner_plugin_active = True
+            for h in (raw_params.get("banner_hints") or []):
+                if isinstance(h, dict):
+                    hint_banners_fallback.append(h)
+
+    # 2. Commercials removed (explicit list or complement of keep_segments)
+    removed_ads: list[dict[str, float]] = []
+    if commercials:
+        for c in commercials:
+            if not isinstance(c, dict):
+                continue
+            if "start_sec" in c and "end_sec" in c:
+                s = float(c["start_sec"])
+                e = float(c["end_sec"])
+                if e > s + 0.25:
+                    removed_ads.append({
+                        "start_sec": round(s, 2),
+                        "end_sec": round(e, 2),
+                        "duration_sec": round(e - s, 2),
+                    })
+    elif keep_segments:
+        segs = sorted((float(s), float(e)) for s, e in keep_segments if float(e) > float(s))
+        if segs:
+            if segs[0][0] > 1.0:
+                removed_ads.append({
+                    "start_sec": 0.0,
+                    "end_sec": round(segs[0][0], 2),
+                    "duration_sec": round(segs[0][0], 2),
+                })
+            for i in range(len(segs) - 1):
+                gap_s, gap_e = segs[i][1], segs[i + 1][0]
+                if gap_e > gap_s + 0.5:
+                    removed_ads.append({
+                        "start_sec": round(gap_s, 2),
+                        "end_sec": round(gap_e, 2),
+                        "duration_sec": round(gap_e - gap_s, 2),
+                    })
+            if source_duration_sec > 0.0 and source_duration_sec - segs[-1][1] > 1.0:
+                removed_ads.append({
+                    "start_sec": round(segs[-1][1], 2),
+                    "end_sec": round(source_duration_sec, 2),
+                    "duration_sec": round(source_duration_sec - segs[-1][1], 2),
+                })
+
+    # 3. BUGs & BANNERS removed (from approved bug_blueprint entries, with plugin hint fallback)
+    bugs_removed: list[dict[str, Any]] = []
+    banners_removed: list[dict[str, Any]] = []
+    bp_data = (
+        bug_blueprint.get("report")
+        if isinstance(bug_blueprint, dict) and isinstance(bug_blueprint.get("report"), dict)
+        else (bug_blueprint if isinstance(bug_blueprint, dict) else {})
+    )
+    bp_items = bp_data.get("bugs") if isinstance(bp_data.get("bugs"), list) else []
+    for b in bp_items:
+        if not isinstance(b, dict) or b.get("review_status") == "rejected":
+            continue
+        cls = str(b.get("classification") or "")
+        bb = [int(v) for v in (b.get("bbox_px") or [])] if isinstance(b.get("bbox_px"), list) else []
+        ivs = b.get("intervals") or []
+        iv0 = ivs[0] if ivs and isinstance(ivs[0], dict) else {}
+        if cls == "promo_banner":
+            if banner_plugin_active:
+                entry: dict[str, Any] = {
+                    "bug_id": str(b.get("bug_id") or ""),
+                    "bbox_px": bb,
+                }
+                if iv0.get("start_sec") is not None and iv0.get("end_sec") is not None:
+                    entry["start_sec"] = round(float(iv0["start_sec"]), 2)
+                    entry["end_sec"] = round(float(iv0["end_sec"]), 2)
+                if b.get("peak_sec") is not None:
+                    entry["peak_sec"] = round(float(b["peak_sec"]), 2)
+                banners_removed.append(entry)
+        else:
+            if bug_plugin_active:
+                bugs_removed.append({
+                    "bug_id": str(b.get("bug_id") or ""),
+                    "region": str(b.get("region") or ""),
+                    "classification": cls,
+                    "bbox_px": bb,
+                    "presence_pct": round(float(b.get("presence_pct") or 0.0), 1),
+                })
+
+    if bug_plugin_active and not bugs_removed and hint_bugs_fallback:
+        for idx, h in enumerate(hint_bugs_fallback, 1):
+            bugs_removed.append({
+                "bug_id": f"bug_{idx}",
+                "region": str(h.get("role") or "corner"),
+                "classification": str(h.get("template_kind") or "corner_bug"),
+                "bbox_px": [int(h.get("x", 0)), int(h.get("y", 0)), int(h.get("w", 0)), int(h.get("h", 0))],
+            })
+    if banner_plugin_active and not banners_removed and hint_banners_fallback:
+        for idx, h in enumerate(hint_banners_fallback, 1):
+            entry = {
+                "bug_id": f"banner_{idx}",
+                "bbox_px": [int(h.get("x", 0)), int(h.get("y", 0)), int(h.get("w", 0)), int(h.get("h", 0))],
+            }
+            if h.get("start_sec") is not None and h.get("end_sec") is not None:
+                entry["start_sec"] = round(float(h["start_sec"]), 2)
+                entry["end_sec"] = round(float(h["end_sec"]), 2)
+            if h.get("peak_sec") is not None:
+                entry["peak_sec"] = round(float(h["peak_sec"]), 2)
+            banners_removed.append(entry)
+
+    def _compact_json(obj: Any, cap: int = 16000) -> str:
+        s = json.dumps(obj, separators=(",", ":"), ensure_ascii=True)
+        if len(s.encode("utf-8")) <= cap:
+            return s
+        if isinstance(obj, list):
+            trimmed = list(obj)
+            while trimmed and len(json.dumps({"items": trimmed, "truncated": True, "total": len(obj)}, separators=(",", ":"), ensure_ascii=True).encode("utf-8")) > cap:
+                trimmed.pop()
+            return json.dumps({"items": trimmed, "truncated": True, "total": len(obj)}, separators=(",", ":"), ensure_ascii=True)
+        return s[:cap]
+
+    encoding_summary = {
+        "codec": str(out_fmt.get("codec") or ""),
+        "container": str(out_fmt.get("container") or ""),
+        "quality": str(out_fmt.get("quality") or ""),
+        "cq": int(out_fmt.get("cq") or 0),
+        "video_bitrate_kbps": int(out_fmt.get("video_bitrate_kbps") or out_fmt.get("target_bitrate_kbps") or 0),
+        "audio_bitrate_kbps": int(out_fmt.get("audio_bitrate_kbps") or 0),
+    }
+
+    manifest: dict[str, Any] = {
+        "generator": "VidClean",
+        "generated_at": gen_iso,
+        "source_file": str(source_filename),
+        "output_file": str(output_filename),
+        "stream_uid": str(out_stream_uid),
+        "parent_uid": str(parent_uid or ""),
+        "content_fp": str(content_fp or ""),
+        "encoding": encoding_summary,
+        "plugins": clean_plugins,
+        "commercials_removed_count": len(removed_ads),
+        "commercials_removed": removed_ads,
+        "bugs_removed_count": len(bugs_removed),
+        "bugs_removed": bugs_removed,
+        "banners_removed_count": len(banners_removed),
+        "banners_removed": banners_removed,
+    }
+    manifest_str = json.dumps(manifest, separators=(",", ":"), ensure_ascii=True)
+    if len(manifest_str.encode("utf-8")) > max_manifest_bytes:
+        # Gracefully shrink verbose arrays if a giant file ever exceeds the container budget
+        compact_manifest = dict(manifest)
+        compact_manifest["commercials_removed"] = removed_ads[:60]
+        compact_manifest["bugs_removed"] = bugs_removed[:20]
+        compact_manifest["banners_removed"] = banners_removed[:40]
+        compact_manifest["truncated"] = True
+        manifest_str = json.dumps(compact_manifest, separators=(",", ":"), ensure_ascii=True)[:max_manifest_bytes]
+
+    meta: dict[str, str] = {
+        "comment": manifest_str,
+        "description": manifest_str,
+        "vidclean_generated_at": gen_iso,
+        "vidclean_source_file": str(source_filename),
+        "vidclean_output_file": str(output_filename),
+        "vidclean_stream_uid": str(out_stream_uid),
+        "vidclean_parent_uid": str(parent_uid or ""),
+        "vidclean_content_fp": str(content_fp or ""),
+        "vidclean_pipeline": chain_desc,
+        "vidclean_output_codec": encoding_summary["codec"],
+        "vidclean_output_container": encoding_summary["container"],
+        "vidclean_output_quality": encoding_summary["quality"],
+        "vidclean_plugins": _compact_json(clean_plugins, cap=8000),
+        "vidclean_commercials_removed": _compact_json(removed_ads, cap=12000),
+        "vidclean_bugs_removed": _compact_json(bugs_removed, cap=8000),
+        "vidclean_banners_removed": _compact_json(banners_removed, cap=12000),
+    }
+    if encoding_summary["cq"] > 0:
+        meta["vidclean_output_cq"] = str(encoding_summary["cq"])
+    if encoding_summary["video_bitrate_kbps"] > 0:
+        meta["vidclean_output_video_bitrate_kbps"] = str(encoding_summary["video_bitrate_kbps"])
+    if encoding_summary["audio_bitrate_kbps"] > 0:
+        meta["vidclean_output_audio_bitrate_kbps"] = str(encoding_summary["audio_bitrate_kbps"])
+    return meta
+
+
 def execute_edl_direct_render(
     edl: dict[str, Any],
     output_path: Path,
@@ -618,6 +857,7 @@ def execute_edl_direct_render(
     output_quality: str = "auto",
     video_bitrate_kbps: int = 0,
     audio_bitrate_kbps: int = 0,
+    metadata: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     Frame-accurate & sample-accurate Direct EDL -> Single-Pass Render.
@@ -742,7 +982,12 @@ def execute_edl_direct_render(
         audio_bitrate_kbps=audio_bitrate_kbps,
     )
     is_mkv = out_fmt["container"] == "mkv"
-    mux_flags = [] if is_mkv else ["-movflags", "+faststart"]
+    mux_flags = [] if is_mkv else ["-movflags", "+faststart+use_metadata_tags"]
+    meta_args: list[str] = []
+    if metadata:
+        for mk, mv in metadata.items():
+            if isinstance(mk, str) and isinstance(mv, str):
+                meta_args.extend(["-metadata", f"{mk}={mv}"])
     hevc_tag_args = ["-tag:v", "hvc1"] if (out_fmt["is_hevc"] and not is_mkv) else []
     if out_fmt["audio_bitrate_kbps"] > 0:
         audio_args = ["-c:a", "aac", "-b:a", f"{out_fmt['audio_bitrate_kbps']}k", "-ar", "48000", "-ac", "2"]
@@ -769,6 +1014,7 @@ def execute_edl_direct_render(
             "-map", v_map, "-map", "[acat]",
             "-c:v", sw_enc, *sw_rate, "-pix_fmt", "yuv420p", *hevc_tag_args,
             *audio_args,
+            *meta_args,
             *mux_flags,
             str(output_path),
         ]
@@ -806,6 +1052,7 @@ def execute_edl_direct_render(
             *nvenc_rate_args,
             *([] if is_cuda_vf else ["-pix_fmt", "yuv420p"]),
             *audio_args,
+            *meta_args,
             *mux_flags,
             str(output_path),
         ]
@@ -825,6 +1072,7 @@ def execute_edl_direct_render(
                 "-map", v_map, "-map", "[acat]",
                 "-c:v", fb_codec, "-preset", "fast", "-crf", str(out_fmt["crf"]), "-pix_fmt", "yuv420p", *hevc_tag_args,
                 *audio_args,
+                *meta_args,
                 *mux_flags,
                 str(output_path),
             ]
@@ -1669,9 +1917,46 @@ def run_group_pipeline(
         # Stage intermediate video in System RAM (/dev/shm/vidclean/<group_id>) so Stage 4 ->
         # Master Inspect -> Lip-Sync Proof -> Auto-Resync never read/write intermediate video on SSD!
         base_src_path = next((v["path"] for v in versions if v["version_id"] == base_vid), versions[0]["path"])
+        from .cutsheet import final_output_path_for, make_run_timestamp
+        run_timestamp = make_run_timestamp()
+        bm_raw_s4 = db.get_artifact(group_id, "batch_meta") if hasattr(db, "get_artifact") else None
+        bm_meta_s4 = (
+            bm_raw_s4.get("metadata")
+            if isinstance(bm_raw_s4, dict) and isinstance(bm_raw_s4.get("metadata"), dict)
+            else (bm_raw_s4 if isinstance(bm_raw_s4, dict) else {})
+        )
+        orig_fname_s4 = str(bm_meta_s4.get("original_filename") or Path(base_src_path).name)
+        is_remote_s4 = bool(bm_meta_s4.get("remote_stream")) or str(base_src_path).startswith("/proc/")
+        if is_remote_s4:
+            target_out_filename = f"{Path(orig_fname_s4).stem}_vidclean_{run_timestamp}{out_fmt['ext']}"
+            final_target_path = master_mp4
+        else:
+            final_target_path = final_output_path_for(
+                base_src_path,
+                container_ext=out_fmt["ext"],
+                run_timestamp=run_timestamp,
+                unique=True,
+            )
+            target_out_filename = final_target_path.name
+
         est_master_bytes = Path(base_src_path).stat().st_size if Path(base_src_path).exists() else 0
         ram_ws = RamWorkspace(group_id, work_dir, estimated_bytes=est_master_bytes)
         ram_master_mp4 = ram_ws.path(master_mp4.name)
+
+        # Load latest commercials list for embedded provenance metadata
+        _raw_ads_s4 = (
+            versions[0].get("commercials")
+            or (versions[0].get("analysis") or {}).get("commercials")
+            or []
+        )
+        if isinstance(_raw_ads_s4, dict):
+            _ads_for_meta = list(_raw_ads_s4.get("commercials") or [])
+        elif isinstance(_raw_ads_s4, list):
+            _ads_for_meta = [c for c in _raw_ads_s4 if isinstance(c, dict)]
+        else:
+            _ads_for_meta = []
+        _src_dur_s4 = float((versions[0].get("analysis") or {}).get("stream", {}).get("duration_sec") or 0.0)
+        mp4_meta: dict[str, str] = {}
 
         vram_out_handle: int | None = None
         try:
@@ -1747,28 +2032,11 @@ def run_group_pipeline(
                                         chosen_chain.append({"id": "deinterlace", "version": "latest", "params": {}})
                                     chosen_chain.append({"id": "deblock", "version": "latest", "params": {}})
 
-                            # Embed unique VidClean stream identity & content fingerprint into output MP4 metadata
+                            # Embed unique VidClean stream identity & full provenance metadata into output container
                             import uuid as _uuid_mod
                             src_fp = db.get_fingerprint_for_group(group_id, role="source") if hasattr(db, "get_fingerprint_for_group") else None
                             out_stream_uid = f"vc_out:{_uuid_mod.uuid4().hex}"
-                            chain_desc = (
-                                "passthrough"
-                                if not chosen_chain
-                                else "->".join(f"{c.get('id')}@{c.get('version', 'latest')}" for c in chosen_chain)
-                            )
-                            mp4_meta = {
-                                "vidclean_stream_uid": out_stream_uid,
-                                "vidclean_parent_uid": str((src_fp or {}).get("stream_uid") or ""),
-                                "vidclean_content_fp": str((src_fp or {}).get("content_fp") or ""),
-                                "vidclean_pipeline": chain_desc,
-                                "vidclean_output_codec": out_fmt["codec"],
-                                "vidclean_output_container": out_fmt["container"],
-                                "vidclean_output_quality": out_fmt["quality"],
-                            }
-                            if out_fmt["cq"] > 0:
-                                mp4_meta["vidclean_output_cq"] = out_fmt["cq"]
-                            if out_fmt["audio_bitrate_kbps"] > 0:
-                                mp4_meta["vidclean_output_audio_bitrate_kbps"] = out_fmt["audio_bitrate_kbps"]
+                            bp_rep: dict[str, Any] | None = None
 
                             # Enrich bug_removal & banner_removal steps with ALL approved corner BUGs
                             # AND ALL approved promo_banner hints from the latest bug_blueprint!
@@ -1858,6 +2126,20 @@ def run_group_pipeline(
                                     enriched_stage4.append(st_c)
                                 chosen_chain = enriched_stage4
 
+                            mp4_meta = build_master_metadata(
+                                source_filename=orig_fname_s4,
+                                output_filename=target_out_filename,
+                                out_stream_uid=out_stream_uid,
+                                parent_uid=str((src_fp or {}).get("stream_uid") or ""),
+                                content_fp=str((src_fp or {}).get("content_fp") or ""),
+                                out_fmt=out_fmt,
+                                plugin_chain=chosen_chain,
+                                keep_segments=keep_pairs,
+                                source_duration_sec=_src_dur_s4,
+                                commercials=_ads_for_meta,
+                                bug_blueprint=bp_rep,
+                            )
+
                             rem = gpu_store.remaster_chain_in_vram(
                                 base_src_path,
                                 keep_pairs,
@@ -1915,6 +2197,24 @@ def run_group_pipeline(
                         assembly_report = None
 
                 if assembly_report is None:
+                    if not mp4_meta:
+                        import uuid as _uuid_mod
+                        src_fp_fb = db.get_fingerprint_for_group(group_id, role="source") if hasattr(db, "get_fingerprint_for_group") else None
+                        edl_segs_fb = splice_plan["edl"].get("segments", [])
+                        keep_pairs_fb = [(float(s["start_sec"]), float(s["end_sec"])) for s in edl_segs_fb]
+                        mp4_meta = build_master_metadata(
+                            source_filename=orig_fname_s4,
+                            output_filename=target_out_filename,
+                            out_stream_uid=f"vc_out:{_uuid_mod.uuid4().hex}",
+                            parent_uid=str((src_fp_fb or {}).get("stream_uid") or ""),
+                            content_fp=str((src_fp_fb or {}).get("content_fp") or ""),
+                            out_fmt=out_fmt,
+                            plugin_chain=[],
+                            keep_segments=keep_pairs_fb,
+                            source_duration_sec=_src_dur_s4,
+                            commercials=_ads_for_meta,
+                            bug_blueprint=None,
+                        )
                     assembly_report = execute_edl_direct_render(
                         splice_plan["edl"],
                         ram_master_mp4,
@@ -1925,6 +2225,7 @@ def run_group_pipeline(
                         output_quality=out_fmt["quality"],
                         video_bitrate_kbps=out_fmt["video_bitrate_kbps"],
                         audio_bitrate_kbps=out_fmt["audio_bitrate_kbps"],
+                        metadata=mp4_meta,
                     )
                     assembly_report["output_path"] = str(master_mp4)
                     assembly_report["staged_in_ram"] = ram_ws.in_ram
@@ -2075,7 +2376,7 @@ def run_group_pipeline(
                 orig_fname = str(bm_meta.get("original_filename") or Path(base_src_path).name)
                 dl_stem = Path(orig_fname).stem
                 dl_ext = out_fmt["ext"]
-                download_name = f"{dl_stem}_vidclean{dl_ext}"
+                download_name = f"{dl_stem}_vidclean_{run_timestamp}{dl_ext}"
 
                 # Helper to load latest human-verified commercials list for cutsheet export
                 def _load_verified_ads() -> list[dict[str, Any]]:
@@ -2096,8 +2397,9 @@ def run_group_pipeline(
                 # 1. MAKE MASTER AVAILABLE IMMEDIATELY *BEFORE* LIPSYNC ANALYSIS STARTS:
                 #    - Remote streaming mode: expose VRAM handle directly via zero-disk HTTP stream
                 #      so the remote browser starts downloading WHILE lipsync runs concurrently in VRAM!
-                #    - Local disk mode: write `<stem>_vidclean<ext>` to disk immediately so it is usable ASAP,
-                #      while lipsync still analyzes the VRAM version (never reading the disk file!).
+                #    - Local disk mode: write `<stem>_vidclean_YYYYMMDD_HHMMSS<ext>` to disk immediately
+                #      so it is usable ASAP and previous attempts are preserved, while lipsync still
+                #      analyzes the VRAM version (never reading the disk file!).
                 if is_remote_stream:
                     h_info = gpu_store.get_handle_info(vram_out_handle)
                     out_sz = int(h_info.get("size_bytes") or 0)
@@ -2122,9 +2424,14 @@ def run_group_pipeline(
                     )
                 else:
                     dest_dir = Path(base_src_path).parent
-                    tmp_dest = dest_dir / f".{final_output_path_for(base_src_path, container_ext=out_fmt['ext']).name}.vidclean.tmp"
+                    tmp_dest = dest_dir / f".{final_target_path.name}.vidclean.tmp"
                     if gpu_store.flush_handle_to_file(vram_out_handle, str(tmp_dest), audio_offset_ms=0.0):
-                        colocated_info = finalize_colocated_output(base_src_path, tmp_dest, container_ext=out_fmt["ext"])
+                        colocated_info = finalize_colocated_output(
+                            base_src_path,
+                            tmp_dest,
+                            container_ext=out_fmt["ext"],
+                            target_output_path=final_target_path,
+                        )
                         final_output_path = Path(colocated_info["final_output_path"])
                         verified_ads = _load_verified_ads()
                         cs_p = export_cutsheet(
@@ -2133,6 +2440,7 @@ def run_group_pipeline(
                             duration_sec=float(versions[0]["analysis"]["stream"]["duration_sec"]),
                             processing_method=str(assembly_report.get("mode", "nvdec_cuda_repair_nvenc_vram")),
                             lipsync_report=None,
+                            clean_output_filename=final_output_path.name,
                         )
                         cutsheet_path_str = str(cs_p)
                         assembly_report["output_path"] = str(final_output_path)
@@ -2164,9 +2472,14 @@ def run_group_pipeline(
                 if not is_remote_stream and colocated_info is not None:
                     if abs(applied_shift) >= 15.0:
                         dest_dir = Path(base_src_path).parent
-                        tmp_dest = dest_dir / f".{final_output_path_for(base_src_path, container_ext=out_fmt['ext']).name}.vidclean.tmp"
+                        tmp_dest = dest_dir / f".{final_target_path.name}.vidclean.tmp"
                         if gpu_store.flush_handle_to_file(vram_out_handle, str(tmp_dest), audio_offset_ms=applied_shift):
-                            finalize_colocated_output(base_src_path, tmp_dest, container_ext=out_fmt["ext"])
+                            finalize_colocated_output(
+                                base_src_path,
+                                tmp_dest,
+                                container_ext=out_fmt["ext"],
+                                target_output_path=final_target_path,
+                            )
                     verified_ads = _load_verified_ads()
                     export_cutsheet(
                         colocated_info["preserved_original_path"],
@@ -2174,6 +2487,7 @@ def run_group_pipeline(
                         duration_sec=float(versions[0]["analysis"]["stream"]["duration_sec"]),
                         processing_method=str(assembly_report.get("mode", "nvdec_cuda_repair_nvenc_vram")),
                         lipsync_report=lipsync_report,
+                        clean_output_filename=final_output_path.name,
                     )
                     try:
                         # Only a file a person has checked may become an answer file for the detector test.
@@ -2212,8 +2526,15 @@ def run_group_pipeline(
                         lipsync_report["auto_resync_applied_ms"] = round(rec_shift, 2)
                 lipsync_report["post_resync_mean_offset_ms"] = round(float(lipsync_report.get("mean_offset_ms") or 0.0), 2)
                 lipsync_report["automated_no_gate"] = True
-                # Persist ONLY the final verified & resynced master MP4 ONCE to disk, then release RAM!
-                ram_ws.persist_final(ram_master_mp4, master_mp4)
+                # Persist ONLY the final verified & resynced master ONCE to disk (unique timestamped path), then release RAM!
+                if not is_remote_s4 and final_target_path != master_mp4:
+                    ram_ws.persist_final(ram_master_mp4, final_target_path)
+                    final_output_path = final_target_path
+                    assembly_report["output_path"] = str(final_output_path)
+                    master_artifact["path"] = str(final_output_path)
+                    db.save_artifact(group_id, "assembled_master", master_artifact, file_path=str(final_output_path))
+                else:
+                    ram_ws.persist_final(ram_master_mp4, master_mp4)
             lipsync_report["video_path"] = str(final_output_path)
             db.save_artifact(group_id, "lipsync_proof", lipsync_report, file_path=str(final_output_path))
             db.finish_run(r5, "completed", {

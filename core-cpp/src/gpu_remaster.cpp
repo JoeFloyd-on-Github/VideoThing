@@ -839,6 +839,10 @@ bool flush_tiered_with_resync(
         return false;
     }
     ofmt->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
+    // Preserve all VidClean provenance & custom container metadata across lip-sync resync remuxing
+    if (ifmt->metadata) {
+        av_dict_copy(&ofmt->metadata, ifmt->metadata, 0);
+    }
 
     std::vector<int> stream_map(ifmt->nb_streams, -1);
     int out_idx = 0;
@@ -864,7 +868,7 @@ bool flush_tiered_with_resync(
 
     AVDictionary* opts = nullptr;
     if (!is_mkv) {
-        av_dict_set(&opts, "movflags", "+faststart", 0);
+        av_dict_set(&opts, "movflags", "+faststart+use_metadata_tags", 0);
     }
     if (avformat_write_header(ofmt, &opts) < 0) {
         av_dict_free(&opts);
