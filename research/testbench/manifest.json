@@ -1877,6 +1877,15 @@
       "start_sec": 2957.0,
       "duration_sec": 26.0,
       "notes": "Hallmark STARS Live purple banner over locked-off overhead room shot (scene-bleed top-rail trim regression)"
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_5871s_toast_italy_head",
+      "category": "promo_banner_irregular",
+      "source_movie": "The Nine Lives of Christmas 2014",
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_5871s_toast_italy_head.mp4",
+      "start_sec": 5860.0,
+      "duration_sec": 22.0,
+      "notes": "Toast to Italy irregular actor-head protrusion above banner top rail (5871s)"
     }
   ],
   "updated_at": 1798751250

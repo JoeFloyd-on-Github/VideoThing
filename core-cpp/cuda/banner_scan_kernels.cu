@@ -900,18 +900,32 @@ done_decode:
                 }
             }
         }
+        int top_y = kRh, bot_y = -1;
+        for (int y = 0; y < kRh - 4; ++y) {
+            if (row_cnt[y] > 0) {
+                if (top_y == kRh) top_y = y;
+                bot_y = y;
+            }
+        }
+        // Only apply aggressive upper-stalk trim when the mask actually bleeds into the upper
+        // clutter zone (touching top y < 14 or inflated height > 84px @ 360p = 252px @ 1080p).
+        // When the mask already terminates cleanly below y=14 with compact height, preserve narrow
+        // top protrusions (e.g., actor heads, crowns, leaves in "Toast to Italy" @ 5871s)!
+        bool needs_upper_trim = (top_y < 14) || (bot_y >= top_y && (bot_y - top_y) > 84);
         int row_thresh = std::max(14, (int)(0.18f * (float)max_row_cnt));
         int cut_y = 0;
-        int low_run = 0;
-        for (int y = peak_y; y >= 0; --y) {
-            if (row_cnt[y] < row_thresh) {
-                low_run++;
-                if (low_run >= 2) {
-                    cut_y = y + low_run;
-                    break;
+        if (needs_upper_trim) {
+            int low_run = 0;
+            for (int y = peak_y; y >= 0; --y) {
+                if (row_cnt[y] < row_thresh) {
+                    low_run++;
+                    if (low_run >= 2) {
+                        cut_y = y + low_run;
+                        break;
+                    }
+                } else {
+                    low_run = 0;
                 }
-            } else {
-                low_run = 0;
             }
         }
         if (cut_y == 0 && row_cnt[0] > 0 && max_row_cnt >= 60) {

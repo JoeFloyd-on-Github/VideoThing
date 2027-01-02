@@ -657,3 +657,81 @@ def test_banner_removal_color_guided_bottom_slide_and_bidirectional_window(tmp_p
             assert rem_pct >= min_pct, f"{label}: only {rem_pct:.1f}% removed ({pb} -> {pa})"
         finally:
             store.release_raw_eval_session(sid)
+
+
+def test_banner_removal_irregular_actor_head_and_purple_gradient_edges(tmp_path: Path) -> None:
+    """
+    Regression tests for:
+      1. `nine_lives_2014_banner_5871s_toast_italy_head.mp4`: irregular actor-head protrusion
+         sticking above the horizontal banner bar must NOT be sliced off by upper-stalk trim
+         (`y <= 835`) and must achieve >= 85% Sobel edge reduction across the head region.
+      2. `nine_lives_2014_banner_3909s_devoted_purple_day.mp4`: slanted purple gradient banner
+         must remove >= 99.5% of purple banner pixels (zero visible purple slivers on either edge).
+    """
+    store = GpuVideoStore.instance()
+    if not store.available:
+        pytest.skip("libvidclean_core.so unavailable")
+
+    # 1. Toast to Italy irregular actor-head protrusion (5871s)
+    p5871 = CLIPS_DIR / "nine_lives_2014_banner_5871s_toast_italy_head.mp4"
+    if not p5871.exists():
+        pytest.skip(f"Clip missing: {p5871}")
+    info1 = store.ingest_file(str(p5871))
+    scan1 = store.scan_movie_banners_vram(int(info1["handle"]), [(0.0, 22.0)], str(tmp_path / "scan_5871"), compute_gpu=0)
+    assert scan1.get("banners"), f"5871s Toast to Italy banner not detected: {scan1}"
+    b1 = scan1["banners"][0]
+    h1 = dict(b1["hint"])
+    assert int(h1["y"]) <= 835, f"5871s actor head protrusion sliced off by upper trim (y={h1['y']} > 835)"
+    h1.update({"role": "banner", "template_kind": "banner_experimental", "start_sec": b1["start_sec"], "end_sec": b1["end_sec"]})
+    res1 = store.eval_chain_raw_vram(
+        str(p5871), 11.8, 0.8,
+        [{"id": "banner_removal", "version": "latest", "params": {"banner_hints": [h1]}}],
+        compute_gpu=0, max_stored_frames=10,
+    )
+    try:
+        sid = int(res1["raw_session_id"])
+        w, hh = int(res1["width"]), int(res1["height"])
+        mid = max(0, int(res1["frames_stored"]) // 2)
+        o = store.get_raw_eval_tap_frame_bgr(sid, 0, mid, width=w, height=hh)
+        pr = store.get_raw_eval_tap_frame_bgr(sid, -1, mid, width=w, height=hh)
+        assert o is not None and pr is not None
+        og = cv2.cvtColor(o, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        pg = cv2.cvtColor(pr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        eo = float(np.mean(np.hypot(cv2.Sobel(og, cv2.CV_32F, 1, 0), cv2.Sobel(og, cv2.CV_32F, 0, 1))[815:865, 1010:1120]))
+        ep = float(np.mean(np.hypot(cv2.Sobel(pg, cv2.CV_32F, 1, 0), cv2.Sobel(pg, cv2.CV_32F, 0, 1))[815:865, 1010:1120]))
+        red_pct = 100.0 * (eo - ep) / max(1e-3, eo)
+        assert red_pct >= 85.0, f"5871s actor head not cleanly removed: edge reduction {red_pct:.1f}% < 85%"
+    finally:
+        store.release_raw_eval_session(int(res1["raw_session_id"]))
+
+    # 2. Absolutely Devoted to You purple gradient banner (3909s)
+    p3909 = CLIPS_DIR / "nine_lives_2014_banner_3909s_devoted_purple_day.mp4"
+    if not p3909.exists():
+        pytest.skip(f"Clip missing: {p3909}")
+    info2 = store.ingest_file(str(p3909))
+    scan2 = store.scan_movie_banners_vram(int(info2["handle"]), [(0.0, 22.0)], str(tmp_path / "scan_3909"), compute_gpu=0)
+    assert scan2.get("banners"), f"3909s Devoted banner not detected: {scan2}"
+    b2 = scan2["banners"][0]
+    h2 = dict(b2["hint"])
+    h2.update({"role": "banner", "template_kind": "banner_experimental", "start_sec": b2["start_sec"], "end_sec": b2["end_sec"]})
+    res2 = store.eval_chain_raw_vram(
+        str(p3909), 11.0, 0.8,
+        [{"id": "banner_removal", "version": "latest", "params": {"banner_hints": [h2]}}],
+        compute_gpu=0, max_stored_frames=10,
+    )
+    try:
+        sid = int(res2["raw_session_id"])
+        w, hh = int(res2["width"]), int(res2["height"])
+        mid = max(0, int(res2["frames_stored"]) // 2)
+        o = store.get_raw_eval_tap_frame_bgr(sid, 0, mid, width=w, height=hh)
+        pr = store.get_raw_eval_tap_frame_bgr(sid, -1, mid, width=w, height=hh)
+        assert o is not None and pr is not None
+        oy = cv2.cvtColor(o, cv2.COLOR_BGR2YCrCb)[850:1060, 760:1860]
+        py = cv2.cvtColor(pr, cv2.COLOR_BGR2YCrCb)[850:1060, 760:1860]
+        pb = int(np.sum((oy[:, :, 1] > 142) & (oy[:, :, 2] > 152)))
+        pa = int(np.sum((py[:, :, 1] > 142) & (py[:, :, 2] > 152)))
+        rem_pct = 100.0 * max(0, pb - pa) / float(max(1, pb))
+        assert pb > 50_000
+        assert rem_pct >= 99.5, f"3909s purple gradient sliver left behind: {rem_pct:.2f}% ({pb} -> {pa})"
+    finally:
+        store.release_raw_eval_session(int(res2["raw_session_id"]))
