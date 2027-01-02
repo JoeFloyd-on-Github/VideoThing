@@ -1309,7 +1309,7 @@ def get_bug_color_crop(
         store = GpuVideoStore.instance()
         if store.available:
             jpg_bytes = store.extract_frame_jpeg(
-                str(target_v["path"]), safe_ts, width=1920, height=1080, ingest_if_missing=True
+                str(target_v["path"]), safe_ts, width=1920, height=1080, ingest_if_missing=False
             )
     except Exception:
         jpg_bytes = None
