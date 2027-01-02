@@ -676,11 +676,13 @@ done_decode:
     cudaFree(d_corr);
 
     std::vector<int> on_ks, off_ks;
+    std::vector<float> corr_vec(M, 0.0f);
     for (int k = 0; k < M; ++k) {
         float dot = h_corr[k * 3 + 0];
         float csq = h_corr[k * 3 + 1] + 1e-5f;
         float rsq = h_corr[k * 3 + 2] + 1e-5f;
         float corr = dot / std::sqrt(csq * rsq);
+        corr_vec[k] = corr;
         if (corr >= 0.42f) on_ks.push_back(k);
         else if (corr <= 0.18f) off_ks.push_back(k);
     }
@@ -689,6 +691,34 @@ done_decode:
         double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         cleanup_all();
         return json({{"found", false}, {"reason", "too_short"}, {"on_samples", on_ks.size()}, {"elapsed_sec", elapsed}}).dump();
+    }
+
+    // Bi-directional time search from the confirmed ON core [on_ks.front()..on_ks.back()]:
+    // Walk backward and forward while Sobel correlation stays >= 0.24 (catching multi-phase
+    // text changes and partial slide-in/slide-out frames before/after the primary static phase!).
+    int ext_first_k = on_ks.front();
+    int ext_last_k  = on_ks.back();
+    {
+        int miss_run = 0;
+        for (int k = ext_first_k - 1; k >= 0; --k) {
+            if (corr_vec[k] >= 0.24f) {
+                ext_first_k = k;
+                miss_run = 0;
+            } else {
+                miss_run++;
+                if (miss_run >= 2) break;
+            }
+        }
+        miss_run = 0;
+        for (int k = ext_last_k + 1; k < M; ++k) {
+            if (corr_vec[k] >= 0.24f) {
+                ext_last_k = k;
+                miss_run = 0;
+            } else {
+                miss_run++;
+                if (miss_run >= 2) break;
+            }
+        }
     }
 
     // 5. Multi-scene upper-frame variance gate on GPU 0
@@ -904,21 +934,45 @@ done_decode:
         }
     }
 
-    // Per-column bounded vertical rail-fill (span <= 54px at 360p -> <= 162px at 1080p):
-    // Fills open-ended flat solid-color banner bars (e.g., tapered gold/red ribbons whose
-    // uniform interiors have 0 internal Sobel edges) strictly between each column's detected
-    // top rail `yt` and bottom rail `yb`, while leaving everything above `yt` untouched!
-    for (int x = 0; x < kSw; ++x) {
-        int yt = -1, yb = -1;
-        for (int y = 0; y < kRh - 4; ++y) {
-            if (clean_small[y * kSw + x] > 0) {
-                if (yt < 0) yt = y;
-                yb = y;
+    // Per-column horizontal-bridged vertical rail-fill (span <= 92px at 360p -> <= 276px at 1080p):
+    // 1) Collect per-column top/bottom rails (yt, yb) from detected edges.
+    // 2) For interior columns whose top or bottom rail briefly dropped out (e.g. uniform solid bar
+    //    matching background luminance), interpolate (yt, yb) strictly between active left & right
+    //    neighbors within +-16px (at 360p) so irregular outer silhouettes are NEVER expanded, while
+    //    the entire banner interior is guaranteed solid in mask_*.bin!
+    {
+        std::vector<int> col_yt(kSw, -1), col_yb(kSw, -1);
+        for (int x = 0; x < kSw; ++x) {
+            int yt = -1, yb = -1;
+            for (int y = 0; y < kRh - 4; ++y) {
+                if (clean_small[y * kSw + x] > 0) {
+                    if (yt < 0) yt = y;
+                    yb = y;
+                }
+            }
+            col_yt[x] = yt;
+            col_yb[x] = yb;
+        }
+        std::vector<int> fill_yt = col_yt, fill_yb = col_yb;
+        for (int x = 0; x < kSw; ++x) {
+            if (col_yt[x] >= 0 && (col_yb[x] - col_yt[x]) >= 10) continue;
+            int lx = -1, rx = -1;
+            for (int d = 1; d <= 16; ++d) {
+                if (lx < 0 && x - d >= 0 && col_yt[x - d] >= 0 && (col_yb[x - d] - col_yt[x - d]) >= 10) lx = x - d;
+                if (rx < 0 && x + d < kSw && col_yt[x + d] >= 0 && (col_yb[x + d] - col_yt[x + d]) >= 10) rx = x + d;
+                if (lx >= 0 && rx >= 0) break;
+            }
+            if (lx >= 0 && rx >= 0) {
+                fill_yt[x] = (col_yt[lx] + col_yt[rx]) / 2;
+                fill_yb[x] = (col_yb[lx] + col_yb[rx]) / 2;
             }
         }
-        if (yt >= 0 && yb > yt && (yb - yt) <= 54) {
-            for (int y = yt; y <= yb; ++y) {
-                clean_small[y * kSw + x] = 255;
+        for (int x = 0; x < kSw; ++x) {
+            int yt = fill_yt[x], yb = fill_yb[x];
+            if (yt >= 0 && yb > yt && (yb - yt) <= 92) {
+                for (int y = yt; y <= yb; ++y) {
+                    clean_small[y * kSw + x] = 255;
+                }
             }
         }
     }
@@ -982,8 +1036,8 @@ done_decode:
         fgy.write(reinterpret_cast<const char*>(out_gy.data()), (std::streamsize)(out_gy.size() * sizeof(float)));
     }
 
-    double on_start_sec = (!on_ks.empty() && on_ks.front() < (int)sample_pts.size()) ? sample_pts[on_ks.front()] : start_sec;
-    double on_end_sec = (!on_ks.empty() && on_ks.back() < (int)sample_pts.size()) ? sample_pts[on_ks.back()] : (start_sec + duration_sec);
+    double on_start_sec = (ext_first_k >= 0 && ext_first_k < (int)sample_pts.size()) ? sample_pts[ext_first_k] : start_sec;
+    double on_end_sec = (ext_last_k >= 0 && ext_last_k < (int)sample_pts.size()) ? sample_pts[ext_last_k] : (start_sec + duration_sec);
     double on_peak_sec = (!on_ks.empty() && on_ks[on_ks.size() / 2] < (int)sample_pts.size())
         ? sample_pts[on_ks[on_ks.size() / 2]]
         : (0.5 * (on_start_sec + on_end_sec));

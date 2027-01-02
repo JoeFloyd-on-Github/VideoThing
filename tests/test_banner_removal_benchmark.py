@@ -585,3 +585,75 @@ def test_banner_removal_multiphase_animated_and_clean_post_frame(tmp_path: Path)
         )
     finally:
         store.release_raw_eval_session(int(res_clean["raw_session_id"]))
+
+
+def test_banner_removal_color_guided_bottom_slide_and_bidirectional_window(tmp_path: Path) -> None:
+    """
+    Regression test for `nine_lives_2014_banner_2974s_stars_live_purple.mp4` (Hallmark STARS Live):
+      - Bi-directional time search expands `start_sec` backward to <= 3.0s (catching Phase 1 before 5.5s).
+      - Clean pre-banner (0.2s) and clean post-banner (21.5s) frames stay completely untouched (0 px modified).
+      - Static home (12.0s) AND bottom slide-out frames (20.2s @ dy=+102px, 20.3s @ dy=+188px)
+        all remove >= 90% of purple banner pixels via GPU color-guided rigid mask translation.
+    """
+    clip_path = CLIPS_DIR / "nine_lives_2014_banner_2974s_stars_live_purple.mp4"
+    if not clip_path.exists():
+        pytest.skip(f"Regression clip missing: {clip_path}")
+    store = GpuVideoStore.instance()
+    if not store.available:
+        pytest.skip("libvidclean_core.so unavailable")
+
+    info = store.ingest_file(str(clip_path))
+    handle = int(info["handle"])
+    scan = store.scan_banner_hint_vram(handle, 0.0, 26.0, str(tmp_path / "scan_2974_slide"), compute_gpu=0)
+    assert scan.get("found") is True, f"Banner scan failed on 2974s clip: {scan}"
+    assert float(scan.get("start_sec", 99.0)) <= 3.0, (
+        f"Bi-directional search did not expand start_sec into Phase 1: {scan.get('start_sec')}s > 3.0s"
+    )
+    hint = dict(scan["hint"])
+    hint["role"] = "banner"
+    hint["template_kind"] = "banner_experimental"
+    hint["start_sec"] = float(scan["start_sec"])
+    hint["end_sec"] = float(scan["end_sec"])
+
+    def _purple_px(bgr: np.ndarray) -> int:
+        ycc = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+        roi = ycc[840:1080, 200:1650]
+        return int(np.sum((roi[:, :, 1] > 142) & (roi[:, :, 2] > 152)))
+
+    # 1. Clean pre-banner (0.2s) & post-banner (21.5s): MUST modify 0 pixels!
+    for label, ts in [("clean_pre", 0.1), ("clean_post", 21.3)]:
+        res = store.eval_chain_raw_vram(
+            str(clip_path), ts, 0.4,
+            [{"id": "banner_removal", "version": "latest", "params": {"banner_hints": [hint]}}],
+            compute_gpu=0, max_stored_frames=10,
+        )
+        try:
+            assert int(res["total_pixels_modified"]) == 0, f"{label} frame modified: {res['total_pixels_modified']} px"
+        finally:
+            store.release_raw_eval_session(int(res["raw_session_id"]))
+
+    # 2. Active phases: Phase 1 (2.5s), Home (12.0s), Bottom Slide-Out (20.2s & 20.3s)
+    for label, ts, dur, min_pct in [
+        ("phase1_2.5s", 2.3, 0.4, 88.0),
+        ("home_12.0s", 11.8, 0.4, 95.0),
+        ("slide_out_20.2s", 20.15, 0.12, 95.0),
+        ("slide_out_20.3s", 20.26, 0.08, 95.0),
+    ]:
+        res = store.eval_chain_raw_vram(
+            str(clip_path), ts, dur,
+            [{"id": "banner_removal", "version": "latest", "params": {"banner_hints": [hint]}}],
+            compute_gpu=0, max_stored_frames=12,
+        )
+        try:
+            sid = int(res["raw_session_id"])
+            w, h = int(res["width"]), int(res["height"])
+            mid = max(0, int(res["frames_stored"]) // 2)
+            o = store.get_raw_eval_tap_frame_bgr(sid, 0, mid, width=w, height=h)
+            pr = store.get_raw_eval_tap_frame_bgr(sid, -1, mid, width=w, height=h)
+            assert o is not None and pr is not None
+            pb, pa = _purple_px(o), _purple_px(pr)
+            assert pb > 5_000, f"{label}: expected banner purple pixels, got {pb}"
+            rem_pct = 100.0 * max(0, pb - pa) / float(max(1, pb))
+            assert rem_pct >= min_pct, f"{label}: only {rem_pct:.1f}% removed ({pb} -> {pa})"
+        finally:
+            store.release_raw_eval_session(sid)

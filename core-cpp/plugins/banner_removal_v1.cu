@@ -60,6 +60,7 @@ struct BannerRemovalState {
     unsigned int* d_surround_uv_hist = nullptr;  // 32x32 UV gamut histogram of clean surround
     unsigned int* d_surround_y_stats = nullptr;  // [0]=sum_y, [1]=count_y
     unsigned int* d_excl_stats       = nullptr;  // [0]=banner_excl_cnt, [1]=total_cnt (for multi-phase banners)
+    unsigned int* d_row_excl         = nullptr;  // [h] per-row banner-exclusive chroma counts (for bottom slide tracking)
     unsigned long long* d_mod_count = nullptr;
     unsigned long long* h_mod_count = nullptr;
 };
@@ -222,25 +223,28 @@ __global__ void build_surround_gamut_kernel(
     }
 }
 
-// 1b. Count banner-exclusive UV pixels inside [bx0..bx1, by0..by1] to detect multi-phase/animated
-//     banner intros & outros (e.g., purple "Hallmark+" morphing to/from teal "Paris is Always a Good Idea")
-//     when Sobel gradient NCC against the primary phase template temporarily drops!
+// 1b. Count banner-exclusive UV pixels inside [bx0..bx1, by0..h] to detect BOTH:
+//     (a) multi-phase/animated banner morphs at home [by0..by1] when Sobel NCC temporarily drops, AND
+//     (b) rigid bottom slide-in / slide-out frames (dy > 0) via per-row banner-exclusive chroma projection!
 __global__ void count_banner_excl_kernel(
     const uint8_t* __restrict__ cur_uv, int uv_stride,
     int bx0, int by0, int bx1, int by1, int w, int h,
     const unsigned int* __restrict__ surround_uv_hist,
-    unsigned int* __restrict__ excl_stats
+    unsigned int* __restrict__ excl_stats,
+    unsigned int* __restrict__ row_excl
 ) {
     int x = bx0 + (blockIdx.x * blockDim.x + threadIdx.x) * 2;
     int y = by0 + (blockIdx.y * blockDim.y + threadIdx.y) * 2;
-    if (x >= bx1 || y >= by1 || x >= w || y >= h) return;
-    atomicAdd(&excl_stats[1], 1u);
+    if (x >= bx1 || y >= h || x >= w) return;
+    bool in_home = (y < by1);
+    if (in_home) atomicAdd(&excl_stats[1], 1u);
     if (cur_uv) {
         int ux = x >> 1, uy = y >> 1;
         uint8_t u = cur_uv[uy * uv_stride + (ux << 1)];
         uint8_t v = cur_uv[uy * uv_stride + (ux << 1) + 1];
         if (is_banner_exclusive_uv(u, v, surround_uv_hist)) {
-            atomicAdd(&excl_stats[0], 1u);
+            if (in_home) atomicAdd(&excl_stats[0], 1u);
+            if (row_excl) atomicAdd(&row_excl[y], 1u);
         }
     }
 }
@@ -594,6 +598,7 @@ void free_banner_state(BannerRemovalState* st) {
     if (st->d_surround_uv_hist) { cudaFree(st->d_surround_uv_hist); st->d_surround_uv_hist = nullptr; }
     if (st->d_surround_y_stats) { cudaFree(st->d_surround_y_stats); st->d_surround_y_stats = nullptr; }
     if (st->d_excl_stats) { cudaFree(st->d_excl_stats); st->d_excl_stats = nullptr; }
+    if (st->d_row_excl) { cudaFree(st->d_row_excl); st->d_row_excl = nullptr; }
     if (st->d_mod_count) { cudaFree(st->d_mod_count); st->d_mod_count = nullptr; }
     if (st->h_mod_count) { cudaFreeHost(st->h_mod_count); st->h_mod_count = nullptr; }
     for (auto& h : st->hints) {
@@ -624,6 +629,7 @@ bool ensure_banner_buffers(BannerRemovalState* st, int w, int h, const VcHostSer
     ok &= (cudaMalloc(&st->d_surround_uv_hist, 1024 * sizeof(unsigned int)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_surround_y_stats, 2 * sizeof(unsigned int)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_excl_stats, 2 * sizeof(unsigned int)) == cudaSuccess);
+    ok &= (cudaMalloc(&st->d_row_excl, (size_t)h * sizeof(unsigned int)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_mod_count, sizeof(unsigned long long)) == cudaSuccess);
     ok &= (cudaHostAlloc(&st->h_mod_count, sizeof(unsigned long long), cudaHostAllocDefault) == cudaSuccess);
     if (!ok) { free_banner_state(st); return false; }
@@ -795,22 +801,61 @@ int process_banner_core(
             st->d_surround_uv_hist, st->d_surround_y_stats
         );
 
-        // 1b. Multi-phase / animated banner fallback: if Sobel template NCC dropped (e.g., banner
-        //     morphed into purple Hallmark+ intro/outro phase), check if >= 18% of the banner box
-        //     is filled with banner-exclusive chroma absent from the surround!
+        // 1b. Multi-phase morph + Color-guided bottom slide-in/slide-out tracking:
+        //     If Sobel template NCC dropped (e.g., banner morphed into another graphic/color phase
+        //     OR is sliding up/down from the bottom edge y=h where coarse dy steps miss), project
+        //     banner-exclusive UV pixels per row across [by0..h]:
+        //       - Home multi-phase: excl_frac >= 0.18 inside [by0..by1] -> gate = 1.0 at dy = 0.
+        //       - Bottom slide (slide_track > 0.5): find topmost contiguous run (>= 4 sampled rows)
+        //         with row_excl_frac >= 0.14 -> rigid mask translation at.dy = max(0, y_top - bh.y - 24)!
         if (gate <= 0.02f && cur.d_uv) {
             cudaMemsetAsync(st->d_excl_stats, 0, 2 * sizeof(unsigned int), stream);
-            dim3 egrid((((bx1 - bx0) / 2 + 1) + 15) / 16, (((by1 - by0) / 2 + 1) + 15) / 16);
-            count_banner_excl_kernel<<<egrid, blk, 0, stream>>>(
-                cur.d_uv, cur.uv_stride, bx0, by0, bx1, by1, w, h,
-                st->d_surround_uv_hist, st->d_excl_stats
-            );
-            unsigned int h_es[2] = {0u, 0u};
-            cudaMemcpyAsync(h_es, st->d_excl_stats, 2 * sizeof(unsigned int), cudaMemcpyDeviceToHost, stream);
-            cudaStreamSynchronize(stream);
-            float excl_frac = (h_es[1] > 0u) ? ((float)h_es[0] / (float)h_es[1]) : 0.0f;
-            if (excl_frac >= 0.18f) {
-                gate = 1.0f;
+            int scan_h = std::max(0, h - by0);
+            if (scan_h > 0) {
+                cudaMemsetAsync(st->d_row_excl + by0, 0, (size_t)scan_h * sizeof(unsigned int), stream);
+                dim3 egrid((((bx1 - bx0) / 2 + 1) + 15) / 16, ((scan_h / 2 + 1) + 15) / 16);
+                count_banner_excl_kernel<<<egrid, blk, 0, stream>>>(
+                    cur.d_uv, cur.uv_stride, bx0, by0, bx1, by1, w, h,
+                    st->d_surround_uv_hist, st->d_excl_stats, st->d_row_excl
+                );
+                unsigned int h_es[2] = {0u, 0u};
+                cudaMemcpyAsync(h_es, st->d_excl_stats, 2 * sizeof(unsigned int), cudaMemcpyDeviceToHost, stream);
+                std::vector<unsigned int> h_rows((size_t)scan_h, 0u);
+                if (st->slide_track > 0.5f) {
+                    cudaMemcpyAsync(h_rows.data(), st->d_row_excl + by0, (size_t)scan_h * sizeof(unsigned int), cudaMemcpyDeviceToHost, stream);
+                }
+                cudaStreamSynchronize(stream);
+                float excl_frac = (h_es[1] > 0u) ? ((float)h_es[0] / (float)h_es[1]) : 0.0f;
+                if (excl_frac >= 0.18f) {
+                    gate = 1.0f;
+                } else if (st->slide_track > 0.5f) {
+                    int row_samples = std::max(1, (bx1 - bx0) / 2);
+                    unsigned int row_min = (unsigned int)std::max(12, (int)(0.14f * (float)row_samples));
+                    int run = 0, run_start = -1, found_y_top = -1;
+                    for (int ry = 0; ry < scan_h; ry += 2) {
+                        if (h_rows[ry] >= row_min) {
+                            if (run == 0) run_start = by0 + ry;
+                            run++;
+                            if (run >= 3) { found_y_top = run_start; break; }
+                        } else {
+                            run = 0;
+                        }
+                    }
+                    if (found_y_top >= 0 && found_y_top < h - 4) {
+                        int new_dy = std::max(0, found_y_top - bh.y - 24);
+                        at.dx = 0;
+                        at.dy = new_dy;
+                        gate = 1.0f;
+                        bx0 = std::max(0, bh.x);
+                        by0 = std::max(0, bh.y + at.dy);
+                        bx1 = std::min(w, bh.x + bh.w);
+                        by1 = std::min(h, bh.y + at.dy + bh.h);
+                        x0 = std::max(0, bx0 - 28); y0 = std::max(0, by0 - 12);
+                        x1 = std::min(w, bx1 + 28); y1 = std::min(h, by1 + 12);
+                        rw = x1 - x0; rh = y1 - y0;
+                        if (rw < 16 || rh < 8) continue;
+                    }
+                }
             }
         }
         if (gate <= 0.02f) continue;
