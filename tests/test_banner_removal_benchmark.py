@@ -496,3 +496,92 @@ def test_banner_removal_pts_time_window_fast_bypass(tmp_path: Path) -> None:
         assert "active=1/1" in str(tel_in.get("notes") or ""), f"Expected active=1/1 telemetry, got {tel_in}"
     finally:
         store.release_raw_eval_session(int(res_in["raw_session_id"]))
+
+
+def test_banner_removal_multiphase_animated_and_clean_post_frame(tmp_path: Path) -> None:
+    """
+    Regression test for multi-phase/animated banners (`nine_lives_2014_banner_1248s_paris_teal_qr`):
+      - Phase 1 (10.0s): Teal "Paris is Always a Good Idea" bar + far-left purple edge slivers
+        must be cleanly removed (`>= 95%` purple slivers gone).
+      - Phase 2 (16.0s): Purple "k+ | Hallmark+" morph phase (where Sobel template NCC drops)
+        must still activate via GPU surround-gamut color fallback and remove `>= 90%` of purple ink.
+      - Post-banner (20.0s): Clean frame immediately after banner disappears must remain untouched
+        (`0` pixels modified).
+    """
+    clip_path = CLIPS_DIR / "nine_lives_2014_banner_1248s_paris_teal_qr.mp4"
+    if not clip_path.exists():
+        pytest.skip(f"Regression clip missing: {clip_path}")
+    store = GpuVideoStore.instance()
+    if not store.available:
+        pytest.skip("libvidclean_core.so unavailable")
+
+    info = store.ingest_file(str(clip_path))
+    handle = int(info["handle"])
+    scan = store.scan_banner_hint_vram(handle, 0.0, 22.0, str(tmp_path / "scan_multiphase"), compute_gpu=0)
+    assert scan.get("found") is True, f"Banner scan failed: {scan}"
+    hint = dict(scan["hint"])
+    hint["role"] = "banner"
+    hint["template_kind"] = "banner_experimental"
+
+    def _count_purple_px(bgr: np.ndarray, bx: int, by: int, bw: int, bh: int) -> int:
+        ycc = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+        roi = ycc[max(0, by - 12) : by + bh + 12, max(0, bx - 32) : bx + bw + 32]
+        return int(np.sum((roi[:, :, 1] > 142) & (roi[:, :, 2] > 152)))
+
+    bx, by, bw, bh = int(hint["x"]), int(hint["y"]), int(hint["w"]), int(hint["h"])
+
+    # 1. Teal phase + far-left purple slivers (10.0s)
+    res_teal = store.eval_chain_raw_vram(
+        str(clip_path), 10.0, 1.0,
+        [{"id": "banner_removal", "version": "latest", "params": {"banner_hints": [hint]}}],
+        compute_gpu=0, max_stored_frames=10,
+    )
+    try:
+        sid = int(res_teal["raw_session_id"])
+        w, h = int(res_teal["width"]), int(res_teal["height"])
+        mid = max(0, int(res_teal["frames_stored"]) // 2)
+        orig = store.get_raw_eval_tap_frame_bgr(sid, 0, mid, width=w, height=h)
+        proc = store.get_raw_eval_tap_frame_bgr(sid, -1, mid, width=w, height=h)
+        assert orig is not None and proc is not None
+        p_before = _count_purple_px(orig, bx, by, bw, bh)
+        p_after = _count_purple_px(proc, bx, by, bw, bh)
+        assert int(res_teal["total_pixels_modified"]) > 1_000_000
+        if p_before >= 100:
+            assert p_after <= int(0.05 * p_before), f"Far-left purple slivers left on teal phase: {p_before} -> {p_after}"
+    finally:
+        store.release_raw_eval_session(int(res_teal["raw_session_id"]))
+
+    # 2. Purple "k+ | Hallmark+" morph phase (16.0s)
+    res_purple = store.eval_chain_raw_vram(
+        str(clip_path), 16.0, 1.0,
+        [{"id": "banner_removal", "version": "latest", "params": {"banner_hints": [hint]}}],
+        compute_gpu=0, max_stored_frames=10,
+    )
+    try:
+        sid = int(res_purple["raw_session_id"])
+        w, h = int(res_purple["width"]), int(res_purple["height"])
+        mid = max(0, int(res_purple["frames_stored"]) // 2)
+        orig = store.get_raw_eval_tap_frame_bgr(sid, 0, mid, width=w, height=h)
+        proc = store.get_raw_eval_tap_frame_bgr(sid, -1, mid, width=w, height=h)
+        assert orig is not None and proc is not None
+        p_before = _count_purple_px(orig, bx, by, bw, bh)
+        p_after = _count_purple_px(proc, bx, by, bw, bh)
+        removed_pct = 100.0 * max(0, p_before - p_after) / float(max(1, p_before))
+        assert p_before > 50_000, f"Expected purple Hallmark+ phase at 16s, got only {p_before} purple px"
+        assert int(res_purple["total_pixels_modified"]) > 1_000_000
+        assert removed_pct >= 90.0, f"Purple Hallmark+ morph phase not removed: {removed_pct:.1f}% ({p_before} -> {p_after})"
+    finally:
+        store.release_raw_eval_session(int(res_purple["raw_session_id"]))
+
+    # 3. Clean post-banner frame (20.0s) must NOT trigger false removal
+    res_clean = store.eval_chain_raw_vram(
+        str(clip_path), 20.0, 1.0,
+        [{"id": "banner_removal", "version": "latest", "params": {"banner_hints": [hint]}}],
+        compute_gpu=0, max_stored_frames=10,
+    )
+    try:
+        assert int(res_clean["total_pixels_modified"]) == 0, (
+            f"Clean post-banner frame at 20s was modified ({res_clean['total_pixels_modified']} px)"
+        )
+    finally:
+        store.release_raw_eval_session(int(res_clean["raw_session_id"]))

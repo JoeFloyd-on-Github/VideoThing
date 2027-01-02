@@ -44,7 +44,7 @@ struct BannerRemovalState {
     float strength     = 1.0f;
     float seam_align   = 1.0f;
     float slide_track  = 1.0f;
-    float time_pad_sec = 4.0f;
+    float time_pad_sec = 6.0f;
 
     std::vector<BannerHint> hints;
     std::vector<int> banner_indices;
@@ -59,6 +59,7 @@ struct BannerRemovalState {
     int*     d_col_ymax    = nullptr;
     unsigned int* d_surround_uv_hist = nullptr;  // 32x32 UV gamut histogram of clean surround
     unsigned int* d_surround_y_stats = nullptr;  // [0]=sum_y, [1]=count_y
+    unsigned int* d_excl_stats       = nullptr;  // [0]=banner_excl_cnt, [1]=total_cnt (for multi-phase banners)
     unsigned long long* d_mod_count = nullptr;
     unsigned long long* h_mod_count = nullptr;
 };
@@ -221,6 +222,29 @@ __global__ void build_surround_gamut_kernel(
     }
 }
 
+// 1b. Count banner-exclusive UV pixels inside [bx0..bx1, by0..by1] to detect multi-phase/animated
+//     banner intros & outros (e.g., purple "Hallmark+" morphing to/from teal "Paris is Always a Good Idea")
+//     when Sobel gradient NCC against the primary phase template temporarily drops!
+__global__ void count_banner_excl_kernel(
+    const uint8_t* __restrict__ cur_uv, int uv_stride,
+    int bx0, int by0, int bx1, int by1, int w, int h,
+    const unsigned int* __restrict__ surround_uv_hist,
+    unsigned int* __restrict__ excl_stats
+) {
+    int x = bx0 + (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    int y = by0 + (blockIdx.y * blockDim.y + threadIdx.y) * 2;
+    if (x >= bx1 || y >= by1 || x >= w || y >= h) return;
+    atomicAdd(&excl_stats[1], 1u);
+    if (cur_uv) {
+        int ux = x >> 1, uy = y >> 1;
+        uint8_t u = cur_uv[uy * uv_stride + (ux << 1)];
+        uint8_t v = cur_uv[uy * uv_stride + (ux << 1) + 1];
+        if (is_banner_exclusive_uv(u, v, surround_uv_hist)) {
+            atomicAdd(&excl_stats[0], 1u);
+        }
+    }
+}
+
 // 2. Per-column vertical span of the learned gradient mask so solid bar interiors are enclosed!
 __global__ void banner_col_minmax_kernel(
     const uint8_t* __restrict__ h_mask,
@@ -272,11 +296,11 @@ __global__ void complete_banner_mask_kernel(
         m = ((float)h_mask[ry * hw + rx] * (1.0f / 255.0f)) * gate;
     }
 
-    // Inside the shifted banner bounding box: close solid interior + banner-exclusive colors!
-    if (x >= bx0 && x < bx1 && y >= by0 && y < by1) {
-        // Horizontal bridge (±18px) over sparse text/QR gaps to get continuous vertical rail bounds
+    // Inside the shifted banner bounding box (plus +-24px horizontal color-margin for edge slivers):
+    if (x >= bx0 - 24 && x < bx1 + 24 && y >= by0 && y < by1) {
+        // Horizontal bridge (±24px) over sparse text/QR gaps to get continuous vertical rail bounds
         int ymin_l = h, ymax_l = -1;
-        int xs0 = max(bx0, x - 18), xs1 = min(bx1 - 1, x + 18);
+        int xs0 = max(bx0, x - 24), xs1 = min(bx1 - 1, x + 24);
         for (int xx = xs0; xx <= xs1; ++xx) {
             int cy0 = col_ymin[xx], cy1 = col_ymax[xx];
             if (cy0 <= cy1) {
@@ -284,10 +308,11 @@ __global__ void complete_banner_mask_kernel(
                 if (cy1 > ymax_l) ymax_l = cy1;
             }
         }
-        if (ymin_l <= ymax_l && y >= ymin_l - 2 && y <= ymax_l + 2) {
+        if (x >= bx0 && x < bx1 && ymin_l <= ymax_l && y >= ymin_l - 2 && y <= ymax_l + 2) {
             m = fmaxf(m, gate);
         }
         // User's color-exclusion rule: any chromatic pixel inside the banner's vertical rail band
+        // (including +-24px past bx0/bx1 to catch far-left/right colored bar slivers!)
         // whose UV color is NOT present in the surrounding video is strictly banner ink -> mask it!
         if (cur_uv && m < gate && ymin_l <= ymax_l && y >= ymin_l - 8 && y <= ymax_l + 8) {
             int ux = x >> 1, uy = y >> 1;
@@ -568,6 +593,7 @@ void free_banner_state(BannerRemovalState* st) {
     if (st->d_col_ymax) { cudaFree(st->d_col_ymax); st->d_col_ymax = nullptr; }
     if (st->d_surround_uv_hist) { cudaFree(st->d_surround_uv_hist); st->d_surround_uv_hist = nullptr; }
     if (st->d_surround_y_stats) { cudaFree(st->d_surround_y_stats); st->d_surround_y_stats = nullptr; }
+    if (st->d_excl_stats) { cudaFree(st->d_excl_stats); st->d_excl_stats = nullptr; }
     if (st->d_mod_count) { cudaFree(st->d_mod_count); st->d_mod_count = nullptr; }
     if (st->h_mod_count) { cudaFreeHost(st->h_mod_count); st->h_mod_count = nullptr; }
     for (auto& h : st->hints) {
@@ -597,6 +623,7 @@ bool ensure_banner_buffers(BannerRemovalState* st, int w, int h, const VcHostSer
     ok &= (cudaMalloc(&st->d_col_ymax, (size_t)w * sizeof(int)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_surround_uv_hist, 1024 * sizeof(unsigned int)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_surround_y_stats, 2 * sizeof(unsigned int)) == cudaSuccess);
+    ok &= (cudaMalloc(&st->d_excl_stats, 2 * sizeof(unsigned int)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_mod_count, sizeof(unsigned long long)) == cudaSuccess);
     ok &= (cudaHostAlloc(&st->h_mod_count, sizeof(unsigned long long), cudaHostAllocDefault) == cudaSuccess);
     if (!ok) { free_banner_state(st); return false; }
@@ -747,15 +774,12 @@ int process_banner_core(
             }
         }
         float gate = vidclean::logo::strength(at.corr);
-        if (gate <= 0.02f) continue;
-        active_cnt++;
-
         int bx0 = std::max(0, bh.x + at.dx);
         int by0 = std::max(0, bh.y + at.dy);
         int bx1 = std::min(w, bh.x + at.dx + bh.w);
         int by1 = std::min(h, bh.y + at.dy + bh.h);
-        int x0 = std::max(0, bx0 - 12), y0 = std::max(0, by0 - 12);
-        int x1 = std::min(w, bx1 + 12), y1 = std::min(h, by1 + 12);
+        int x0 = std::max(0, bx0 - 28), y0 = std::max(0, by0 - 12);
+        int x1 = std::min(w, bx1 + 28), y1 = std::min(h, by1 + 12);
         int rw = x1 - x0, rh = y1 - y0;
         if (rw < 16 || rh < 8) continue;
 
@@ -770,6 +794,27 @@ int process_banner_core(
             bx0, by0, bx1, by1, w, h,
             st->d_surround_uv_hist, st->d_surround_y_stats
         );
+
+        // 1b. Multi-phase / animated banner fallback: if Sobel template NCC dropped (e.g., banner
+        //     morphed into purple Hallmark+ intro/outro phase), check if >= 18% of the banner box
+        //     is filled with banner-exclusive chroma absent from the surround!
+        if (gate <= 0.02f && cur.d_uv) {
+            cudaMemsetAsync(st->d_excl_stats, 0, 2 * sizeof(unsigned int), stream);
+            dim3 egrid((((bx1 - bx0) / 2 + 1) + 15) / 16, (((by1 - by0) / 2 + 1) + 15) / 16);
+            count_banner_excl_kernel<<<egrid, blk, 0, stream>>>(
+                cur.d_uv, cur.uv_stride, bx0, by0, bx1, by1, w, h,
+                st->d_surround_uv_hist, st->d_excl_stats
+            );
+            unsigned int h_es[2] = {0u, 0u};
+            cudaMemcpyAsync(h_es, st->d_excl_stats, 2 * sizeof(unsigned int), cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+            float excl_frac = (h_es[1] > 0u) ? ((float)h_es[0] / (float)h_es[1]) : 0.0f;
+            if (excl_frac >= 0.18f) {
+                gate = 1.0f;
+            }
+        }
+        if (gate <= 0.02f) continue;
+        active_cnt++;
 
         // 2. Compute per-column vertical rail bounds of the learned banner mask
         dim3 cgrid((rw + 127) / 128);
@@ -843,7 +888,7 @@ static const char* kParamsSchemaJson = R"JSON([
   {"name":"strength","label":"Banner Blend Strength","type":"float","min":0.0,"max":1.0,"step":0.05,"default":1.0,"description":"Blend strength across detected wide lower-third/1/3-screen banners"},
   {"name":"slide_track","label":"Animated Slide Tracking","type":"float","min":0.0,"max":1.0,"step":1.0,"default":1.0,"description":"Track slide-in/slide-out offset paths for animated banners"},
   {"name":"seam_align","label":"Boundary Seam Alignment","type":"float","min":0.0,"max":1.0,"step":0.1,"default":1.0,"description":"Align vertical top/bottom boundary gradients across replaced banners"},
-  {"name":"time_pad_sec","label":"Time-Window Guard Pad (s)","type":"float","min":0.0,"max":15.0,"step":0.5,"default":4.0,"description":"Bypass banner processing outside detected [start_sec - pad, end_sec + pad] windows"}
+  {"name":"time_pad_sec","label":"Time-Window Guard Pad (s)","type":"float","min":0.0,"max":15.0,"step":0.5,"default":6.0,"description":"Bypass banner processing outside detected [start_sec - pad, end_sec + pad] windows"}
 ])JSON";
 
 static const char* kCompatJson = R"JSON({
@@ -881,7 +926,7 @@ void* vidclean_plugin_create(int device_id, const char* params_json) {
     st->strength     = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "strength", 1.0f)));
     st->slide_track  = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "slide_track", 1.0f)));
     st->seam_align   = std::max(0.0f, std::min(1.0f, parse_json_float(params_json, "seam_align", 1.0f)));
-    st->time_pad_sec = std::max(0.0f, std::min(15.0f, parse_json_float(params_json, "time_pad_sec", 4.0f)));
+    st->time_pad_sec = std::max(0.0f, std::min(15.0f, parse_json_float(params_json, "time_pad_sec", 6.0f)));
     parse_banner_hints(params_json, st->hints);
     return st;
 }
