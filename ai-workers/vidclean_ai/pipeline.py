@@ -1770,17 +1770,59 @@ def run_group_pipeline(
                             if out_fmt["audio_bitrate_kbps"] > 0:
                                 mp4_meta["vidclean_output_audio_bitrate_kbps"] = out_fmt["audio_bitrate_kbps"]
 
-                            # Enrich bug_removal step with ALL corner BUGs + GPU-verified full-movie banners!
-                            if isinstance(chosen_chain, list) and any(st.get("id") == "bug_removal" for st in chosen_chain):
+                            # Enrich bug_removal & banner_removal steps with ALL approved corner BUGs
+                            # AND ALL approved promo_banner hints from the latest bug_blueprint!
+                            if isinstance(chosen_chain, list) and any(
+                                st.get("id") in ("bug_removal", "banner_removal") for st in chosen_chain
+                            ):
                                 bp_rep = db.get_diagnostic_report(group_id, "bug_blueprint")
                                 from .logo_detect import BUG_DETECT_LIB_VERSION, prepare_full_movie_bug_and_banner_hints
+
+                                # Collect fresh approved promo_banner hints directly from bug_blueprint
+                                # (never rely on stale stream_templates cache when Diagnostics was re-run!).
+                                bp_banner_hints: list[dict[str, Any]] = []
+                                if bp_rep:
+                                    bp_data = bp_rep.get("report") if isinstance(bp_rep.get("report"), dict) else bp_rep
+                                    for b_item in (bp_data.get("bugs") or []):
+                                        if b_item.get("review_status") == "rejected":
+                                            continue
+                                        if b_item.get("classification") != "promo_banner":
+                                            continue
+                                        hp = b_item.get("hint_paths") or {}
+                                        bb = b_item.get("bbox_px") or []
+                                        if len(bb) == 4 and hp.get("mask_path") and Path(str(hp["mask_path"])).exists():
+                                            ivs = b_item.get("intervals") or []
+                                            iv0 = ivs[0] if ivs and isinstance(ivs[0], dict) else {}
+                                            bh_item: dict[str, Any] = {
+                                                "x": int(bb[0]),
+                                                "y": int(bb[1]),
+                                                "w": int(bb[2]),
+                                                "h": int(bb[3]),
+                                                "alpha": float(b_item.get("estimated_alpha", 0.92)),
+                                                "deblendable": 0,
+                                                "role": "banner",
+                                                "template_kind": "banner_experimental",
+                                                "mask_path": str(hp["mask_path"]),
+                                                "gx_path": str(hp.get("gx_path") or ""),
+                                                "gy_path": str(hp.get("gy_path") or ""),
+                                                "s_path": "",
+                                                "cy_path": "",
+                                            }
+                                            if iv0.get("start_sec") is not None and iv0.get("end_sec") is not None:
+                                                bh_item["start_sec"] = float(iv0["start_sec"])
+                                                bh_item["end_sec"] = float(iv0["end_sec"])
+                                            if b_item.get("peak_sec") is not None:
+                                                bh_item["peak_sec"] = float(b_item["peak_sec"])
+                                            bp_banner_hints.append(bh_item)
+
                                 enriched_stage4 = []
+                                cached_bug_hints: list[dict[str, Any]] | None = None
                                 for st in chosen_chain:
                                     st_c = dict(st)
                                     if st_c.get("id") == "bug_removal":
                                         p_c = dict(st_c.get("params") or {})
                                         if not p_c.get("bug_hints"):
-                                            want_banners = float(p_c.get("detect_banners", 1.0)) > 0.5
+                                            want_banners = (float(p_c.get("detect_banners", 1.0)) > 0.5) and (not bp_banner_hints)
                                             hints = prepare_full_movie_bug_and_banner_hints(
                                                 base_src_path,
                                                 keep_segments=keep_pairs,
@@ -1788,12 +1830,30 @@ def run_group_pipeline(
                                                 detect_banners=want_banners,
                                                 compute_gpu=0,
                                             )
+                                            if bp_banner_hints:
+                                                # Strip any stale cached banner hints and use fresh approved blueprint banners
+                                                hints = [
+                                                    h for h in hints
+                                                    if h.get("role") != "banner" and h.get("template_kind") != "banner_experimental"
+                                                ]
+                                            cached_bug_hints = hints
                                             if hints:
                                                 p_c["bug_hints"] = hints
                                                 try:
                                                     db.save_stream_bugs(group_id, BUG_DETECT_LIB_VERSION, hints)
                                                 except Exception:
                                                     pass
+                                        st_c["params"] = p_c
+                                    elif st_c.get("id") == "banner_removal":
+                                        p_c = dict(st_c.get("params") or {})
+                                        if not p_c.get("banner_hints"):
+                                            if bp_banner_hints:
+                                                p_c["banner_hints"] = bp_banner_hints
+                                            elif cached_bug_hints:
+                                                p_c["banner_hints"] = [
+                                                    h for h in cached_bug_hints
+                                                    if h.get("role") == "banner" or h.get("template_kind") == "banner_experimental"
+                                                ]
                                         st_c["params"] = p_c
                                     enriched_stage4.append(st_c)
                                 chosen_chain = enriched_stage4
