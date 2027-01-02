@@ -839,22 +839,35 @@ done_decode:
         }
     }
 
-    // Trim disconnected upper-zone background clutter (e.g., stair rails / desks above the banner):
-    // Find the peak-density row of the banner body and walk upward; once density drops below 18%
-    // of peak for 2 consecutive rows (a clean gap above the banner top rail), zero everything above!
+    // Trim disconnected upper-zone background clutter (e.g., stair rails / desks / locked-off
+    // room props above the banner):
+    // 1) Find the peak-density row inside the lower-third banner zone (y >= 40% of kRh) and walk
+    //    upward; once density drops below 18% of peak for 2 consecutive rows, zero everything above.
+    // 2) Scene-bleed fallback: if the mask STILL touches the very top of the scan zone (row_cnt[0] > 0),
+    //    a stationary background shot bled into the banner mask. Walk upward from peak_y and trim at
+    //    the sharp horizontal step where row_cnt drops below 78% of peak_y for 2 consecutive rows!
     {
         std::vector<int> row_cnt(kRh, 0);
         int max_row_cnt = 0;
         int peak_y = kRh - 10;
+        int lower_start = (int)(kRh * 0.40f);
         for (int y = 0; y < kRh - 4; ++y) {
             int rc = 0;
             for (int x = 0; x < kSw; ++x) {
                 if (clean_small[y * kSw + x] > 0) rc++;
             }
             row_cnt[y] = rc;
-            if (rc > max_row_cnt) {
+            if (y >= lower_start && rc > max_row_cnt) {
                 max_row_cnt = rc;
                 peak_y = y;
+            }
+        }
+        if (max_row_cnt == 0) {
+            for (int y = 0; y < kRh - 4; ++y) {
+                if (row_cnt[y] > max_row_cnt) {
+                    max_row_cnt = row_cnt[y];
+                    peak_y = y;
+                }
             }
         }
         int row_thresh = std::max(14, (int)(0.18f * (float)max_row_cnt));
@@ -869,6 +882,21 @@ done_decode:
                 }
             } else {
                 low_run = 0;
+            }
+        }
+        if (cut_y == 0 && row_cnt[0] > 0 && max_row_cnt >= 60) {
+            int step_thresh = (int)(0.78f * (float)max_row_cnt);
+            int step_run = 0;
+            for (int y = peak_y; y >= 0; --y) {
+                if (row_cnt[y] < step_thresh) {
+                    step_run++;
+                    if (step_run >= 2) {
+                        cut_y = y + step_run;
+                        break;
+                    }
+                } else {
+                    step_run = 0;
+                }
             }
         }
         for (int y = 0; y < cut_y; ++y) {

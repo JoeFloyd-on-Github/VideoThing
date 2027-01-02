@@ -1868,6 +1868,15 @@
         210
       ],
       "mined_at": 1798860069
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_2974s_stars_live_purple",
+      "category": "promo_banner_multiphase",
+      "source_movie": "The Nine Lives of Christmas 2014",
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_2974s_stars_live_purple.mp4",
+      "start_sec": 2957.0,
+      "duration_sec": 26.0,
+      "notes": "Hallmark STARS Live purple banner over locked-off overhead room shot (scene-bleed top-rail trim regression)"
     }
   ],
   "updated_at": 1798751250

@@ -67,3 +67,35 @@ def test_gpu_banner_scan_precision_recall(case_id: str, path: str, start_sec: fl
         )
     finally:
         store.release_handle(int(info["handle"]))
+
+
+@pytest.mark.parametrize(
+    "clip_name,dur_sec",
+    [
+        ("nine_lives_2014_banner_2974s_stars_live_purple.mp4", 26.0),
+        ("nine_lives_2014_banner_1590s_devoted_purple.mp4", 22.0),
+    ],
+)
+def test_gpu_full_movie_banner_scan_scene_bleed_trim(clip_name: str, dur_sec: float):
+    """
+    Verify full-movie `scan_movie_banners_vram` catches banners overlaid on locked-off
+    high-detail shots (e.g. Hallmark STARS Live @ 2974s, Devoted @ 1590s) by trimming
+    upward background scene-bleed instead of rejecting the banner with bh > 340 / by <= 668.
+    """
+    path = str(CLIPS / clip_name)
+    if not os.path.exists(path):
+        pytest.skip(f"Clip not present: {path}")
+    store = GpuVideoStore.instance()
+    if not store.available:
+        pytest.skip("GpuVideoStore unavailable")
+
+    info = store.ingest_file(path)
+    try:
+        res = store.scan_movie_banners_vram(int(info["handle"]), [(0.0, dur_sec)], "", compute_gpu=0)
+        banners = res.get("banners") or []
+        assert len(banners) >= 1, f"{clip_name}: expected >=1 banner from full scan, got {res}"
+        h = banners[0].get("hint") or {}
+        assert int(h.get("y", 0)) >= 780, f"{clip_name}: top-rail scene bleed not trimmed (y={h.get('y')})"
+        assert int(h.get("h", 999)) <= 280, f"{clip_name}: banner height inflated by background (h={h.get('h')})"
+    finally:
+        store.release_handle(int(info["handle"]))
