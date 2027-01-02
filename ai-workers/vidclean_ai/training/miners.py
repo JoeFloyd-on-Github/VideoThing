@@ -540,6 +540,14 @@ def mine_high_certainty_commercials(
     truth_files = sorted(truth_dir.glob("*.truth.json")) if truth_dir.exists() else []
     saved = len(list(out_dir.glob("com_*.npz")))
 
+    # Build fast basename -> filepath lookup from RAID corpus so `source_name` in .truth.json resolves instantly!
+    by_name: dict[str, str] = {}
+    for mv in (raid_movies or []):
+        fp = str(mv.get("filepath") or "")
+        if fp:
+            by_name[Path(fp).name.lower()] = fp
+            by_name[Path(fp).stem.lower()] = fp
+
     for idx, tf in enumerate(truth_files):
         if stop_cb():
             break
@@ -548,6 +556,10 @@ def mine_high_certainty_commercials(
         except Exception:
             continue
         vp = str(tdata.get("source_path") or tdata.get("video_path") or "")
+        if not vp or not Path(vp).exists():
+            sname = str(tdata.get("source_name") or "").strip()
+            if sname:
+                vp = by_name.get(sname.lower()) or by_name.get(Path(sname).stem.lower()) or ""
         if not vp or not Path(vp).exists():
             continue
         tid = hashlib.sha1(vp.encode("utf-8")).hexdigest()[:12]
@@ -568,7 +580,7 @@ def mine_high_certainty_commercials(
         bnd_y = np.zeros(T, dtype=np.float32)
         valid_mask = np.ones(T, dtype=np.float32)
 
-        cuts = tdata.get("commercial_breaks") or tdata.get("ad_breaks") or tdata.get("cuts") or []
+        cuts = tdata.get("breaks") or tdata.get("commercial_breaks") or tdata.get("ad_breaks") or tdata.get("cuts") or []
         for c in cuts:
             s = float(c.get("start_sec", c.get("start", -1.0)))
             e = float(c.get("end_sec", c.get("end", -1.0)))
