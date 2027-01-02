@@ -771,12 +771,21 @@ done_decode:
     int clean_cnt = 0;
     int min_x = kSw, min_y = kRh, max_x = -1, max_y = -1;
 
+    const int bb_h = std::max(1, bb.y1 - bb.y0 + 1);
     for (int l = 1; l <= nl; ++l) {
         bool keep = (l == best_l);
-        if (!keep && c_boxes[l].area >= 160) {
-            bool h_near = (c_boxes[l].x1 >= bb.x0 - 16) && (c_boxes[l].x0 <= bb.x1 + 16);
-            bool v_near = (c_boxes[l].y1 >= bb.y0 - 14) && (c_boxes[l].y0 <= bb.y1 + 6);
-            keep = (h_near && v_near);
+        if (!keep && c_boxes[l].area >= 140) {
+            const auto& cb = c_boxes[l];
+            const int cb_h = std::max(1, cb.y1 - cb.y0 + 1);
+            const int ov_y = std::min(cb.y1, bb.y1) - std::max(cb.y0, bb.y0) + 1;
+            // Horizontally adjacent companion elements (e.g., right-hand QR box or left product badge)
+            // sit in the SAME vertical band as the main banner bar — allow up to 56px gap at 360p (~168px at 1080p)
+            // while forbidding stray background props floating above the banner!
+            bool h_near = (cb.x1 >= bb.x0 - 56) && (cb.x0 <= bb.x1 + 56);
+            bool v_aligned = (ov_y >= (int)(0.45f * std::min(cb_h, bb_h)))
+                          && (cb.y0 >= bb.y0 - 6)
+                          && (cb.y1 <= bb.y1 + 6);
+            keep = (h_near && v_aligned);
         }
         if (!keep) continue;
         for (int y = 0; y < kRh - 4; ++y) {
@@ -785,6 +794,27 @@ done_decode:
                     clean_small[y * kSw + x] = 255;
                 }
             }
+        }
+    }
+
+    // Trim sparse upper-zone stalks/specks (e.g., a static desk/lamp edge touching the top of the banner)
+    // so stray background pixels above the main banner rail never inflate bbox height past the 340px gate!
+    {
+        std::vector<int> row_cnt(kRh, 0);
+        int max_row_cnt = 0;
+        for (int y = 0; y < kRh - 4; ++y) {
+            int rc = 0;
+            for (int x = 0; x < kSw; ++x) {
+                if (clean_small[y * kSw + x] > 0) rc++;
+            }
+            row_cnt[y] = rc;
+            if (rc > max_row_cnt) max_row_cnt = rc;
+        }
+        int row_thresh = std::max(12, (int)(0.14f * (float)max_row_cnt));
+        int top_dense = 0;
+        while (top_dense < kRh - 4 && row_cnt[top_dense] < row_thresh) {
+            for (int x = 0; x < kSw; ++x) clean_small[top_dense * kSw + x] = 0;
+            top_dense++;
         }
     }
 
@@ -1008,7 +1038,7 @@ std::string scan_movie_banners_tiered(
     }
 
     // 1. Keyframe-only GPU sweep across kept show segments (~2s spacing -> ~2s for a full 2-hour movie!)
-    struct Cand { double ts; float rail; };
+    struct Cand { double ts; double t_first; double t_last; float rail; };
     std::vector<Cand> raw_cands;
 
     {
@@ -1077,7 +1107,8 @@ std::string scan_movie_banners_tiered(
                                 // horizontal graphic edge across >= 28% of the corner-BUG-free center [192..508).
                                 if (up_diff >= 7.0f && persist_rail >= 0.28f) {
                                     float score = persist_rail * std::min(3.5f, up_diff / 8.0f);
-                                    raw_cands.push_back({0.5 * (last_eval_t + pt), score});
+                                    double mid_t = 0.5 * (last_eval_t + pt);
+                                    raw_cands.push_back({mid_t, mid_t, mid_t, score});
                                 }
                             }
                             std::swap(d_gray_a, d_gray_b);
@@ -1099,12 +1130,13 @@ std::string scan_movie_banners_tiered(
         cudaFree(d_up_sum);
     }
 
-    // 2. Cluster adjacent spikes within 12s (sustained banners fire multiple consecutive keyframe pairs
-    //    -> accumulate evidence so multi-keyframe real banners always outrank isolated 1-pair flukes!)
+    // 2. Cluster adjacent spikes within 12s using true symmetric midpoint [t_first..t_last]
+    //    (avoids right-tail EMA drift that pushed the verification window past the banner start!)
     std::vector<Cand> clustered;
     for (const auto& c : raw_cands) {
-        if (!clustered.empty() && (c.ts - clustered.back().ts) <= 12.0) {
-            clustered.back().ts = 0.5 * (clustered.back().ts + c.ts);
+        if (!clustered.empty() && (c.ts - clustered.back().t_last) <= 12.0) {
+            clustered.back().t_last = c.ts;
+            clustered.back().ts = 0.5 * (clustered.back().t_first + clustered.back().t_last);
             clustered.back().rail += 0.65f * c.rail;
         } else {
             clustered.push_back(c);
@@ -1125,14 +1157,14 @@ std::string scan_movie_banners_tiered(
     }
     std::sort(picked.begin(), picked.end(), [](const Cand& a, const Cand& b) { return a.ts < b.ts; });
 
-    // 3. Verify each candidate 22-second window ([ts-10..ts+12]) REUSING the open TieredAvFormat & NVDEC!
+    // 3. Verify each candidate 26-second window ([ts-13..ts+13]) REUSING the open TieredAvFormat & NVDEC!
     json banners_arr = json::array();
     int found_idx = 0;
     for (const auto& c : picked) {
-        double win_s = std::max(0.0, c.ts - 10.0);
+        double win_s = std::max(0.0, c.ts - 13.0);
         std::string tag = "banner_" + std::to_string(found_idx);
         std::string r_str = scan_banner_hint_with_ctx(
-            fmt, vdec, vst_idx, src_w, src_h, win_s, 22.0, out_dir, compute_gpu, tag
+            fmt, vdec, vst_idx, src_w, src_h, win_s, 26.0, out_dir, compute_gpu, tag
         );
         try {
             json rj = json::parse(r_str);

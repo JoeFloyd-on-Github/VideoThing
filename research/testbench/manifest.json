@@ -1820,6 +1820,22 @@
         192
       ],
       "mined_at": 1798854467
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_156s_twelve_days_red_qr",
+      "category": "banner_removal_benchmark",
+      "source_name": "The Nine Lives of Christmas 2014.mp4",
+      "source_timestamp_sec": 153.68,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_156s_twelve_days_red_qr.mp4",
+      "duration_sec": 30.0,
+      "reason": "Red Twelve Days of Christmas Hallmark Keepsake Ornament ribbon + QR box (previously missed due to EMA cluster right-tail bias)",
+      "banner_bbox_px": [
+        0,
+        810,
+        1368,
+        222
+      ],
+      "mined_at": 1798859352
     }
   ],
   "updated_at": 1798751250
