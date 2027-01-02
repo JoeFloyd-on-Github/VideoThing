@@ -316,9 +316,10 @@ __global__ void complete_banner_mask_kernel(
             m = fmaxf(m, gate);
         }
         // User's color-exclusion rule: any chromatic pixel inside the banner's vertical rail band
-        // (including +-24px past bx0/bx1 to catch far-left/right colored bar slivers!)
-        // whose UV color is NOT present in the surrounding video is strictly banner ink -> mask it!
-        if (cur_uv && m < gate && ymin_l <= ymax_l && y >= ymin_l - 8 && y <= ymax_l + 8) {
+        // (including +-24px past bx0/bx1 and +-18px vertically within [by0..by1] to catch notched
+        // gradient rails like 3909s purple Devoted!) whose UV color is NOT present in the
+        // surrounding video is strictly banner ink -> mask it!
+        if (cur_uv && m < gate && ymin_l <= ymax_l && y >= ymin_l - 18 && y <= ymax_l + 18) {
             int ux = x >> 1, uy = y >> 1;
             uint8_t u = cur_uv[uy * uv_stride + (ux << 1)];
             uint8_t v = cur_uv[uy * uv_stride + (ux << 1) + 1];

@@ -953,18 +953,41 @@ done_decode:
             col_yt[x] = yt;
             col_yb[x] = yb;
         }
+        std::vector<int> valid_yts, valid_ybs;
+        for (int x = 0; x < kSw; ++x) {
+            if (col_yt[x] >= 0 && (col_yb[x] - col_yt[x]) >= 10) {
+                valid_yts.push_back(col_yt[x]);
+                valid_ybs.push_back(col_yb[x]);
+            }
+        }
+        int yt_med = -1, yb_med = -1;
+        if (valid_yts.size() >= 12) {
+            std::sort(valid_yts.begin(), valid_yts.end());
+            std::sort(valid_ybs.begin(), valid_ybs.end());
+            yt_med = valid_yts[valid_yts.size() / 2];
+            yb_med = valid_ybs[valid_ybs.size() / 2];
+        }
         std::vector<int> fill_yt = col_yt, fill_yb = col_yb;
         for (int x = 0; x < kSw; ++x) {
-            if (col_yt[x] >= 0 && (col_yb[x] - col_yt[x]) >= 10) continue;
+            bool collapsed = (col_yt[x] < 0 || (col_yb[x] - col_yt[x]) < 10);
+            bool top_notched = (!collapsed && yt_med >= 0 && col_yt[x] > yt_med + 5);
+            bool bot_notched = (!collapsed && yb_med >= 0 && col_yb[x] < yb_med - 5);
+            if (!collapsed && !top_notched && !bot_notched) continue;
             int lx = -1, rx = -1;
-            for (int d = 1; d <= 16; ++d) {
-                if (lx < 0 && x - d >= 0 && col_yt[x - d] >= 0 && (col_yb[x - d] - col_yt[x - d]) >= 10) lx = x - d;
-                if (rx < 0 && x + d < kSw && col_yt[x + d] >= 0 && (col_yb[x + d] - col_yt[x + d]) >= 10) rx = x + d;
+            for (int d = 1; d <= 40; ++d) {
+                if (lx < 0 && x - d >= 0 && col_yt[x - d] >= 0 && (col_yb[x - d] - col_yt[x - d]) >= 10) {
+                    if (yt_med < 0 || (col_yt[x - d] <= yt_med + 5 && col_yb[x - d] >= yb_med - 5)) lx = x - d;
+                }
+                if (rx < 0 && x + d < kSw && col_yt[x + d] >= 0 && (col_yb[x + d] - col_yt[x + d]) >= 10) {
+                    if (yt_med < 0 || (col_yt[x + d] <= yt_med + 5 && col_yb[x + d] >= yb_med - 5)) rx = x + d;
+                }
                 if (lx >= 0 && rx >= 0) break;
             }
             if (lx >= 0 && rx >= 0) {
-                fill_yt[x] = (col_yt[lx] + col_yt[rx]) / 2;
-                fill_yb[x] = (col_yb[lx] + col_yb[rx]) / 2;
+                int interp_yt = (col_yt[lx] + col_yt[rx]) / 2;
+                int interp_yb = (col_yb[lx] + col_yb[rx]) / 2;
+                if (collapsed || top_notched) fill_yt[x] = (fill_yt[x] < 0) ? interp_yt : std::min(fill_yt[x], interp_yt);
+                if (collapsed || bot_notched) fill_yb[x] = (fill_yb[x] < 0) ? interp_yb : std::max(fill_yb[x], interp_yb);
             }
         }
         for (int x = 0; x < kSw; ++x) {
