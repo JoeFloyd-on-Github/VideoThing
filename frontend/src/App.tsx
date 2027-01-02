@@ -26,13 +26,14 @@ import AddGroupModal from './AddGroupModal';
 import AudioWaveformStrip from './AudioWaveformStrip';
 import CommercialArchivePanel from './CommercialArchivePanel';
 import DbInspectorPanel from './DbInspectorPanel';
+import AiTrainingPanel from './AiTrainingPanel';
 import PluginChainBuilder, {
   type ChainValidation,
   type PluginChainStep,
   type PluginInfo,
 } from './PluginChainBuilder';
 
-type TabId = 'commercials' | 'processing' | 'output' | 'lipsync' | 'diagnostics' | 'ad_archive' | 'inspector';
+type TabId = 'commercials' | 'processing' | 'output' | 'lipsync' | 'diagnostics' | 'ad_archive' | 'inspector' | 'ai_training';
 
 interface GroupSummary {
   group_id: string;
@@ -2059,9 +2060,10 @@ export default function App() {
                     ['lipsync', '5. Lip-Sync Report', AudioWaveform],
                     ['ad_archive', '6. Ad Archive', FileText],
                     ['inspector', '7. DB Inspector', Database],
+                    ['ai_training', '8. AI Training', Layers],
                   ] as const
                 ).map(([id, label, Icon]) => {
-                  const lockedByScan = isScanning && id !== 'commercials' && id !== 'ad_archive' && id !== 'inspector';
+                  const lockedByScan = isScanning && id !== 'commercials' && id !== 'ad_archive' && id !== 'inspector' && id !== 'ai_training';
                   return (
                     <button
                       key={id}
@@ -4782,6 +4784,8 @@ export default function App() {
 
             {/* TAB 7: V2 DATABASE & RUNTIME INSPECTOR */}
             {tab === 'inspector' && <DbInspectorPanel groupId={group?.group_id} />}
+
+            {tab === 'ai_training' && <AiTrainingPanel />}
           </div>
         ) : (
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 12, color: '#94a3b8' }}>

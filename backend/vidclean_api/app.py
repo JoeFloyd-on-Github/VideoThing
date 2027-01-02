@@ -3673,6 +3673,41 @@ def inspect_readonly_sql(body: dict[str, Any]) -> dict[str, Any]:
     return res
 
 
+# === AI TRAINING SYSTEM (BUG/Banner Segmentation + Commercial Multi-Modal Refiner) ===
+
+def _get_training_orchestrator():
+    from vidclean_ai.training.orchestrator import AiTrainingOrchestrator
+    return AiTrainingOrchestrator.instance(root_dir=ROOT_DIR, db=db)
+
+
+@app.get("/api/training/status")
+def get_training_status() -> dict[str, Any]:
+    return _get_training_orchestrator().get_status()
+
+
+@app.post("/api/training/start")
+def start_training_pipeline(body: dict[str, Any] | None = None) -> dict[str, Any]:
+    return _get_training_orchestrator().start(config=body or {})
+
+
+@app.post("/api/training/stop")
+def stop_training_pipeline() -> dict[str, Any]:
+    return _get_training_orchestrator().stop()
+
+
+@app.post("/api/training/restart")
+def restart_training_pipeline(body: dict[str, Any] | None = None) -> dict[str, Any]:
+    return _get_training_orchestrator().restart(config=body or {})
+
+
+@app.post("/api/training/reprocess")
+def reprocess_training_stage(body: dict[str, Any] | None = None) -> dict[str, Any]:
+    b = body or {}
+    stage = str(b.get("stage") or "all")
+    cfg = b.get("config") if isinstance(b.get("config"), dict) else {}
+    return _get_training_orchestrator().reprocess(stage=stage, config=cfg)
+
+
 FRONTEND_LAB_DIST = ROOT_DIR / "frontend-lab" / "dist"
 if FRONTEND_LAB_DIST.exists():
     @app.get("/lab")
