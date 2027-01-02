@@ -600,6 +600,7 @@ def index_verified_commercials(
     enqueue_ai: bool = False,
     cuts_reviewed: bool = False,
     require_human_verified: bool = True,
+    skip_if_source_indexed: bool = False,
 ) -> dict[str, Any]:
     """
     Segment human-verified commercial breaks for `group_id` into individual commercial
@@ -609,8 +610,27 @@ def index_verified_commercials(
 
     POLICY: When `require_human_verified=True` (default), ONLY breaks explicitly verified by a
     human (`cuts_reviewed=True` or `br.get("human_verified") is True`) are indexed.
+    When `skip_if_source_indexed=True`, skips indexing if this exact source file already has
+    recorded commercial airings in the database.
     """
     t0 = time.perf_counter()
+    if skip_if_source_indexed and hasattr(db, "has_commercial_airings_for_source"):
+        try:
+            if db.has_commercial_airings_for_source(video_path):
+                return {
+                    "group_id": group_id,
+                    "breaks_indexed": 0,
+                    "spots_segmented": 0,
+                    "new_spots_added": 0,
+                    "deduplicated_spots": 0,
+                    "total_hashes_added": 0,
+                    "queued_for_ai": 0,
+                    "skipped_already_indexed": True,
+                    "elapsed_sec": 0.0,
+                    "spots": [],
+                }
+        except Exception:
+            pass
     eff_date = str(broadcast_date or "").strip() or _infer_broadcast_date(show_title) or _infer_broadcast_date(video_path)
     if require_human_verified and not cuts_reviewed:
         eligible_comms = [br for br in (commercials or []) if isinstance(br, dict) and bool(br.get("human_verified"))]

@@ -1708,6 +1708,25 @@ class VidCleanDB:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def has_commercial_airings_for_source(self, source_path: str) -> bool:
+        """Return True if commercial airings have already been indexed for this exact source file."""
+        sp = str(source_path or "").strip()
+        if not sp:
+            return False
+        base = Path(sp).name
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1
+                FROM commercial_airings a
+                JOIN versions v ON a.group_id = v.group_id
+                WHERE v.path = ? OR v.path LIKE ?
+                LIMIT 1
+                """,
+                (sp, f"%/{base}"),
+            ).fetchone()
+            return row is not None
+
     def enqueue_commercial_ai_job(self, ad_fp_id: str, clip_path: str, priority: int = 0) -> None:
         now = _now_iso()
         with self._connect() as conn:

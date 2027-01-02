@@ -755,6 +755,7 @@ def build_master_stage4(group_id: str, body: ResumeRequest | None = None) -> dic
                             enqueue_ai=True,
                             cuts_reviewed=cuts_rev,
                             require_human_verified=True,
+                            skip_if_source_indexed=True,
                         )
                     except Exception as idx_exc:
                         print(f"[stage4-post] background commercial indexing warning for {group_id}: {idx_exc}", flush=True)
@@ -1054,6 +1055,7 @@ def review_commercial_cuts(group_id: str, body: ReviewCutsRequest) -> dict[str, 
                     enqueue_ai=True,
                     cuts_reviewed=True,
                     require_human_verified=True,
+                    skip_if_source_indexed=True,
                 )
             except Exception as _exc:
                 print(f"[auto-fp-index] background error for {group_id}: {_exc}", flush=True)
