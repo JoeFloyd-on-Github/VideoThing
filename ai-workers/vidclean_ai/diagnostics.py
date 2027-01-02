@@ -698,7 +698,7 @@ def run_diagnostics_suite(
 
                 b_key = hashlib.sha256(f"diag_ban|{BUG_DETECT_LIB_VERSION}|{video_path}|{stream_uid}".encode("utf-8")).hexdigest()[:16]
                 b_dir = Path("/tmp/vidclean_bug_priors") / f"diag_ban_{b_key}"
-                b_res = store.scan_movie_banners_vram(handle, keep_segs, str(b_dir), compute_gpu=0, max_candidates=28)
+                b_res = store.scan_movie_banners_vram(handle, keep_segs, str(b_dir), compute_gpu=0, max_candidates=44)
                 for b_item in (b_res.get("banners") or []):
                     h = b_item.get("hint") or {}
                     bx, by, bw, bh = int(h.get("x", 0)), int(h.get("y", 0)), int(h.get("w", 0)), int(h.get("h", 0))

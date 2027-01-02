@@ -1836,6 +1836,38 @@
         222
       ],
       "mined_at": 1798859352
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_855s_holly_firehouse",
+      "category": "banner_removal_benchmark",
+      "source_name": "The Nine Lives of Christmas 2014.mp4",
+      "source_timestamp_sec": 855.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_855s_holly_firehouse.mp4",
+      "duration_sec": 24.0,
+      "reason": "Crimson+mint Christmas With Holly / Next ribbon over busy firetruck grill (repeat of 3313s/6670s, caught via Pass-4 template re-match)",
+      "banner_bbox_px": [
+        939,
+        855,
+        897,
+        192
+      ],
+      "mined_at": 1798860069
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_2543s_biltmore_left",
+      "category": "banner_removal_benchmark",
+      "source_name": "The Nine Lives of Christmas 2014.mp4",
+      "source_timestamp_sec": 2543.0,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_2543s_biltmore_left.mp4",
+      "duration_sec": 24.0,
+      "reason": "Left-aligned red+white A Grand Biltmore Christmas ribbon with Christmas trees",
+      "banner_bbox_px": [
+        0,
+        810,
+        960,
+        210
+      ],
+      "mined_at": 1798860069
     }
   ],
   "updated_at": 1798751250

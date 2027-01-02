@@ -326,8 +326,10 @@ def test_banner_removal_quality_gate(case: BannerBenchmarkCase, tmp_path: Path) 
 
 NINE_LIVES_ALL_9_CLIPS: list[str] = [
     "nine_lives_2014_banner_156s_twelve_days_red_qr",
+    "nine_lives_2014_banner_855s_holly_firehouse",
     "nine_lives_2014_banner_1248s_paris_teal_qr",
     "nine_lives_2014_banner_1590s_devoted_purple",
+    "nine_lives_2014_banner_2543s_biltmore_left",
     "nine_lives_2014_banner_3313s_holly_crimson_mint",
     "nine_lives_2014_banner_3909s_devoted_purple_day",
     "nine_lives_2014_banner_4302s_paris_purple_qr",
