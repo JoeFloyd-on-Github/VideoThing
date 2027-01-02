@@ -47,9 +47,14 @@ struct BannerRemovalState {
 
     float*   d_corr_acc    = nullptr;
     float*   d_active_mask = nullptr;
+    float*   d_mask_tmp    = nullptr;
     float*   d_work_y      = nullptr;
     float*   d_work_u      = nullptr;
     float*   d_work_v      = nullptr;
+    int*     d_col_ymin    = nullptr;
+    int*     d_col_ymax    = nullptr;
+    unsigned int* d_surround_uv_hist = nullptr;  // 32x32 UV gamut histogram of clean surround
+    unsigned int* d_surround_y_stats = nullptr;  // [0]=sum_y, [1]=count_y
     unsigned long long* d_mod_count = nullptr;
     unsigned long long* h_mod_count = nullptr;
 };
@@ -142,29 +147,182 @@ __device__ __forceinline__ float clampf(float v, float lo, float hi) {
     return fminf(hi, fmaxf(lo, v));
 }
 
-__global__ void stamp_banner_mask_kernel(
+__device__ __forceinline__ bool is_banner_exclusive_uv(
+    uint8_t u, uint8_t v, const unsigned int* __restrict__ surround_uv_hist
+) {
+    float du = (float)u - 128.0f;
+    float dv = (float)v - 128.0f;
+    // Neutral gray/black/white pixels are checked separately via luma; only exclude chromatic banner colors here
+    if (du * du + dv * dv < 15.0f * 15.0f) return false;
+    int bu = ((int)u) >> 3;
+    int bv = ((int)v) >> 3;
+    unsigned int acc = 0;
+    // Check 3x3 neighborhood in 32x32 UV bin space for tolerance to compression/lighting shifts
+    for (int dv_b = -1; dv_b <= 1; ++dv_b) {
+        int nbv = bv + dv_b;
+        if (nbv < 0 || nbv >= 32) continue;
+        for (int du_b = -1; du_b <= 1; ++du_b) {
+            int nbu = bu + du_b;
+            if (nbu < 0 || nbu >= 32) continue;
+            acc += surround_uv_hist[nbv * 32 + nbu];
+        }
+    }
+    return acc < 6u;
+}
+
+// 1. Sample clean surround ring strictly OUTSIDE the banner box into 32x32 UV histogram + Y mean
+__global__ void build_surround_gamut_kernel(
+    const uint8_t* __restrict__ cur_y, int y_stride,
+    const uint8_t* __restrict__ cur_uv, int uv_stride,
+    int bx0, int by0, int bx1, int by1, int w, int h,
+    unsigned int* __restrict__ surround_uv_hist,
+    unsigned int* __restrict__ surround_y_stats
+) {
+    int rx0 = max(0, bx0 - 28), ry0 = max(0, by0 - 28);
+    int rx1 = min(w, bx1 + 28), ry1 = min(h, by1 + 28);
+    int x = rx0 + (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    int y = ry0 + (blockIdx.y * blockDim.y + threadIdx.y) * 2;
+    if (x >= rx1 || y >= ry1) return;
+    // Exclude banner interior + 4px safety margin around banner edges
+    if (x >= bx0 - 4 && x < bx1 + 4 && y >= by0 - 4 && y < by1 + 4) return;
+    uint8_t yv = cur_y[y * y_stride + x];
+    atomicAdd(&surround_y_stats[0], (unsigned int)yv);
+    atomicAdd(&surround_y_stats[1], 1u);
+    if (cur_uv) {
+        int ux = x >> 1, uy = y >> 1;
+        uint8_t u = cur_uv[uy * uv_stride + (ux << 1)];
+        uint8_t v = cur_uv[uy * uv_stride + (ux << 1) + 1];
+        int bu = ((int)u) >> 3;
+        int bv = ((int)v) >> 3;
+        atomicAdd(&surround_uv_hist[bv * 32 + bu], 1u);
+    }
+}
+
+// 2. Per-column vertical span of the learned gradient mask so solid bar interiors are enclosed!
+__global__ void banner_col_minmax_kernel(
+    const uint8_t* __restrict__ h_mask,
+    int hx, int hy, int hw, int hh, int slide_dx, int slide_dy,
+    int x0, int x1, int h,
+    int* __restrict__ col_ymin, int* __restrict__ col_ymax
+) {
+    int x = x0 + blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= x1) return;
+    int rx = x - (hx + slide_dx);
+    int ymin = h, ymax = -1;
+    if (h_mask && rx >= 0 && rx < hw) {
+        for (int ry = 0; ry < hh; ++ry) {
+            if (h_mask[ry * hw + rx] > 24) {
+                int fy = hy + slide_dy + ry;
+                if (fy >= 0 && fy < h) {
+                    if (fy < ymin) ymin = fy;
+                    if (fy > ymax) ymax = fy;
+                }
+            }
+        }
+    }
+    col_ymin[x] = ymin;
+    col_ymax[x] = ymax;
+}
+
+// 3. Complete banner mask: gradient template + vertical rail enclosure + banner-exclusive color expansion!
+__global__ void complete_banner_mask_kernel(
     const uint8_t* __restrict__ h_mask,
     int hx, int hy, int hw, int hh,
     int slide_dx, int slide_dy,
     float gate,
-    float* __restrict__ active_mask,
+    const uint8_t* __restrict__ cur_y, int y_stride,
+    const uint8_t* __restrict__ cur_uv, int uv_stride,
+    const int* __restrict__ col_ymin, const int* __restrict__ col_ymax,
+    const unsigned int* __restrict__ surround_uv_hist,
+    const unsigned int* __restrict__ surround_y_stats,
+    float* __restrict__ mask_out,
+    int bx0, int by0, int bx1, int by1,
     int x0, int y0, int x1, int y1, int w, int h
 ) {
     int x = x0 + blockIdx.x * blockDim.x + threadIdx.x;
     int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= x1 || y >= y1 || x >= w || y >= h) return;
-    int rx = x - (hx + slide_dx), ry = y - (hy + slide_dy);
+
     float m = 0.0f;
+    int rx = x - (hx + slide_dx), ry = y - (hy + slide_dy);
     if (h_mask && rx >= 0 && rx < hw && ry >= 0 && ry < hh) {
         m = ((float)h_mask[ry * hw + rx] * (1.0f / 255.0f)) * gate;
     }
-    active_mask[y * w + x] = clampf(m, 0.0f, 1.0f);
+
+    // Inside the shifted banner bounding box: close solid interior + banner-exclusive colors!
+    if (x >= bx0 && x < bx1 && y >= by0 && y < by1) {
+        // Horizontal bridge (±18px) over sparse text/QR gaps to get continuous vertical rail bounds
+        int ymin_l = h, ymax_l = -1;
+        int xs0 = max(bx0, x - 18), xs1 = min(bx1 - 1, x + 18);
+        for (int xx = xs0; xx <= xs1; ++xx) {
+            int cy0 = col_ymin[xx], cy1 = col_ymax[xx];
+            if (cy0 <= cy1) {
+                if (cy0 < ymin_l) ymin_l = cy0;
+                if (cy1 > ymax_l) ymax_l = cy1;
+            }
+        }
+        if (ymin_l <= ymax_l && y >= ymin_l - 2 && y <= ymax_l + 2) {
+            m = fmaxf(m, gate);
+        }
+        // User's color-exclusion rule: any chromatic pixel inside the banner box whose UV color
+        // is NOT present in the surrounding video is strictly banner ink -> mask it!
+        if (cur_uv && m < gate) {
+            int ux = x >> 1, uy = y >> 1;
+            uint8_t u = cur_uv[uy * uv_stride + (ux << 1)];
+            uint8_t v = cur_uv[uy * uv_stride + (ux << 1) + 1];
+            if (is_banner_exclusive_uv(u, v, surround_uv_hist)) {
+                m = gate;
+            } else {
+                // Stark-white QR box outlier over darker surround
+                unsigned int cnt = surround_y_stats[1];
+                float mean_sy = (cnt > 0) ? ((float)surround_y_stats[0] / (float)cnt) : 128.0f;
+                float du = (float)u - 128.0f, dv = (float)v - 128.0f;
+                uint8_t yv = cur_y[y * y_stride + x];
+                if (yv >= 218 && (du * du + dv * dv) < 14.0f * 14.0f && mean_sy < 175.0f) {
+                    m = gate;
+                }
+            }
+        }
+    }
+    mask_out[y * w + x] = clampf(m, 0.0f, 1.0f);
 }
 
-// Fast vertical top-bottom linear anchor + Red-Black SOR harmonic solver for wide banners
+// 4. Dilate 3px + soft feather 2px to remove residual colored fringe at banner perimeter
+__global__ void dilate_feather_mask_kernel(
+    const float* __restrict__ mask_in,
+    float* __restrict__ mask_out,
+    int x0, int y0, int x1, int y1, int w, int h
+) {
+    int x = x0 + blockIdx.x * blockDim.x + threadIdx.x;
+    int y = y0 + blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= x1 || y >= y1 || x >= w || y >= h) return;
+
+    float max_core = 0.0f;
+    float sum_soft = 0.0f;
+    int cnt_soft = 0;
+    for (int dy = -4; dy <= 4; ++dy) {
+        int yy = min(h - 1, max(0, y + dy));
+        for (int dx = -4; dx <= 4; ++dx) {
+            int xx = min(w - 1, max(0, x + dx));
+            float v = mask_in[yy * w + xx];
+            if (abs(dx) <= 3 && abs(dy) <= 3) {
+                if (v > max_core) max_core = v;
+            }
+            sum_soft += v;
+            cnt_soft++;
+        }
+    }
+    // Keep solid 1.0 inside dilated core, smooth feather on the outer 1-2px ring
+    float avg_soft = (cnt_soft > 0) ? (sum_soft / (float)cnt_soft) : 0.0f;
+    mask_out[y * w + x] = (max_core >= 0.5f) ? max_core : clampf(avg_soft * 1.4f, 0.0f, 1.0f);
+}
+
+// 5. Banner-color-safe outside-only vertical/horizontal anchor fill for Y (NEVER samples banner colors or orig!)
 __global__ void init_banner_y_kernel(
     const uint8_t* __restrict__ cur_y, int cur_stride,
+    const uint8_t* __restrict__ cur_uv, int cur_uv_stride,
     const float* __restrict__ active_mask,
+    const unsigned int* __restrict__ surround_uv_hist,
     int x0, int y0, int x1, int y1, int w, int h,
     float* __restrict__ work_y
 ) {
@@ -174,22 +332,83 @@ __global__ void init_banner_y_kernel(
     int idx = y * w + x;
     float orig = (float)cur_y[y * cur_stride + x];
     if (active_mask[idx] < 0.03f) { work_y[idx] = orig; return; }
-    float top_v = orig, bot_v = orig;
-    int d_top = 128, d_bot = 128;
-    for (int s = 1; s <= 120; ++s) {
-        if (y - s >= 0 && active_mask[(y - s) * w + x] < 0.05f) { top_v = (float)cur_y[(y - s) * cur_stride + x]; d_top = s; break; }
+
+    auto is_clean_px = [&](int px, int py) -> bool {
+        if (active_mask[py * w + px] >= 0.05f) return false;
+        if (cur_uv) {
+            int ux = px >> 1, uy = py >> 1;
+            uint8_t u = cur_uv[uy * cur_uv_stride + (ux << 1)];
+            uint8_t v = cur_uv[uy * cur_uv_stride + (ux << 1) + 1];
+            if (is_banner_exclusive_uv(u, v, surround_uv_hist)) return false;
+        }
+        return true;
+    };
+
+    float top_v = 0.0f, bot_v = 0.0f;
+    int d_top = 0, d_bot = 0;
+    bool has_top = false, has_bot = false;
+    for (int s = 1; s <= 360; ++s) {
+        int py = y - s;
+        if (py < 0) break;
+        if (is_clean_px(x, py)) {
+            // Average 3 clean rows above to suppress single-line edge noise
+            float acc = (float)cur_y[py * cur_stride + x];
+            int n = 1;
+            for (int k = 1; k <= 2 && py - k >= 0; ++k) {
+                if (is_clean_px(x, py - k)) { acc += (float)cur_y[(py - k) * cur_stride + x]; n++; }
+            }
+            top_v = acc / (float)n;
+            d_top = s;
+            has_top = true;
+            break;
+        }
     }
-    for (int s = 1; s <= 120; ++s) {
-        if (y + s < h && active_mask[(y + s) * w + x] < 0.05f) { bot_v = (float)cur_y[(y + s) * cur_stride + x]; d_bot = s; break; }
+    for (int s = 1; s <= 360; ++s) {
+        int py = y + s;
+        if (py >= h) break;
+        if (is_clean_px(x, py)) {
+            float acc = (float)cur_y[py * cur_stride + x];
+            int n = 1;
+            for (int k = 1; k <= 2 && py + k < h; ++k) {
+                if (is_clean_px(x, py + k)) { acc += (float)cur_y[(py + k) * cur_stride + x]; n++; }
+            }
+            bot_v = acc / (float)n;
+            d_bot = s;
+            has_bot = true;
+            break;
+        }
     }
-    float wt = 1.0f / (float)max(1, d_top);
-    float wb = 1.0f / (float)max(1, d_bot);
-    work_y[idx] = (top_v * wt + bot_v * wb) / (wt + wb);
+
+    if (has_top && has_bot) {
+        float wt = 1.0f / (float)max(1, d_top);
+        float wb = 1.0f / (float)max(1, d_bot);
+        work_y[idx] = (top_v * wt + bot_v * wb) / (wt + wb);
+    } else if (has_top) {
+        work_y[idx] = top_v;
+    } else if (has_bot) {
+        work_y[idx] = bot_v;
+    } else {
+        // Horizontal fallback if neither vertical side was clean
+        float lv = orig, rv = orig;
+        bool hl = false, hr = false;
+        int dl = 1, dr = 1;
+        for (int s = 1; s <= 360 && x - s >= 0; ++s) {
+            if (is_clean_px(x - s, y)) { lv = (float)cur_y[y * cur_stride + (x - s)]; dl = s; hl = true; break; }
+        }
+        for (int s = 1; s <= 360 && x + s < w; ++s) {
+            if (is_clean_px(x + s, y)) { rv = (float)cur_y[y * cur_stride + (x + s)]; dr = s; hr = true; break; }
+        }
+        if (hl && hr) work_y[idx] = (lv / dl + rv / dr) / (1.0f / dl + 1.0f / dr);
+        else if (hl) work_y[idx] = lv;
+        else if (hr) work_y[idx] = rv;
+        else work_y[idx] = orig;
+    }
 }
 
 __global__ void init_banner_uv_kernel(
     const uint8_t* __restrict__ cur_uv, int cur_uv_stride,
     const float* __restrict__ active_mask,
+    const unsigned int* __restrict__ surround_uv_hist,
     int ux0, int uy0, int ux1, int uy1, int uw, int uh, int w,
     float* __restrict__ work_u, float* __restrict__ work_v
 ) {
@@ -200,25 +419,63 @@ __global__ void init_banner_uv_kernel(
     float ou = (float)cur_uv[uy * cur_uv_stride + (ux << 1)];
     float ov = (float)cur_uv[uy * cur_uv_stride + (ux << 1) + 1];
     if (active_mask[(uy << 1) * w + (ux << 1)] < 0.03f) { work_u[uidx] = ou; work_v[uidx] = ov; return; }
-    float tu = ou, tv = ov, bu = ou, bv = ov;
-    int dt = 64, db = 64;
-    for (int s = 1; s <= 60; ++s) {
-        if (uy - s >= 0 && active_mask[((uy - s) << 1) * w + (ux << 1)] < 0.05f) {
-            tu = (float)cur_uv[(uy - s) * cur_uv_stride + (ux << 1)];
-            tv = (float)cur_uv[(uy - s) * cur_uv_stride + (ux << 1) + 1];
-            dt = s; break;
+
+    auto is_clean_uv = [&](int cux, int cuy) -> bool {
+        if (active_mask[(cuy << 1) * w + (cux << 1)] >= 0.05f) return false;
+        uint8_t u = cur_uv[cuy * cur_uv_stride + (cux << 1)];
+        uint8_t v = cur_uv[cuy * cur_uv_stride + (cux << 1) + 1];
+        return !is_banner_exclusive_uv(u, v, surround_uv_hist);
+    };
+
+    float tu = 128.0f, tv = 128.0f, bu = 128.0f, bv = 128.0f;
+    int dt = 0, db = 0;
+    bool has_t = false, has_b = false;
+    for (int s = 1; s <= 180; ++s) {
+        int py = uy - s;
+        if (py < 0) break;
+        if (is_clean_uv(ux, py)) {
+            tu = (float)cur_uv[py * cur_uv_stride + (ux << 1)];
+            tv = (float)cur_uv[py * cur_uv_stride + (ux << 1) + 1];
+            dt = s; has_t = true; break;
         }
     }
-    for (int s = 1; s <= 60; ++s) {
-        if (uy + s < uh && active_mask[((uy + s) << 1) * w + (ux << 1)] < 0.05f) {
-            bu = (float)cur_uv[(uy + s) * cur_uv_stride + (ux << 1)];
-            bv = (float)cur_uv[(uy + s) * cur_uv_stride + (ux << 1) + 1];
-            db = s; break;
+    for (int s = 1; s <= 180; ++s) {
+        int py = uy + s;
+        if (py >= uh) break;
+        if (is_clean_uv(ux, py)) {
+            bu = (float)cur_uv[py * cur_uv_stride + (ux << 1)];
+            bv = (float)cur_uv[py * cur_uv_stride + (ux << 1) + 1];
+            db = s; has_b = true; break;
         }
     }
-    float wt = 1.0f / (float)max(1, dt), wb = 1.0f / (float)max(1, db);
-    work_u[uidx] = (tu * wt + bu * wb) / (wt + wb);
-    work_v[uidx] = (tv * wt + bv * wb) / (wt + wb);
+    if (has_t && has_b) {
+        float wt = 1.0f / (float)max(1, dt), wb = 1.0f / (float)max(1, db);
+        work_u[uidx] = (tu * wt + bu * wb) / (wt + wb);
+        work_v[uidx] = (tv * wt + bv * wb) / (wt + wb);
+    } else if (has_t) {
+        work_u[uidx] = tu; work_v[uidx] = tv;
+    } else if (has_b) {
+        work_u[uidx] = bu; work_v[uidx] = bv;
+    } else {
+        work_u[uidx] = 128.0f; work_v[uidx] = 128.0f;
+    }
+}
+
+__global__ void banner_rb_sor_uv_kernel(
+    float* __restrict__ buf_u, float* __restrict__ buf_v,
+    const float* __restrict__ active_mask,
+    int ux0, int uy0, int ux1, int uy1, int uw, int uh, int w, int parity, float omega
+) {
+    int ux = ux0 + blockIdx.x * blockDim.x + threadIdx.x;
+    int uy = uy0 + blockIdx.y * blockDim.y + threadIdx.y;
+    if (ux >= ux1 || uy >= uy1 || ux < 1 || uy < 1 || ux >= uw - 1 || uy >= uh - 1) return;
+    if (((ux + uy) & 1) != parity) return;
+    if (active_mask[(uy << 1) * w + (ux << 1)] < 0.03f) return;
+    int uidx = uy * uw + ux;
+    float avu = 0.25f * (buf_u[uidx - 1] + buf_u[uidx + 1] + buf_u[uidx - uw] + buf_u[uidx + uw]);
+    float avv = 0.25f * (buf_v[uidx - 1] + buf_v[uidx + 1] + buf_v[uidx - uw] + buf_v[uidx + uw]);
+    buf_u[uidx] = clampf(buf_u[uidx] + omega * (avu - buf_u[uidx]), 16.0f, 240.0f);
+    buf_v[uidx] = clampf(buf_v[uidx] + omega * (avv - buf_v[uidx]), 16.0f, 240.0f);
 }
 
 __global__ void banner_rb_sor_y_kernel(
@@ -280,9 +537,14 @@ void free_banner_state(BannerRemovalState* st) {
     cudaSetDevice(st->device_id);
     if (st->d_corr_acc) { cudaFree(st->d_corr_acc); st->d_corr_acc = nullptr; }
     if (st->d_active_mask) { cudaFree(st->d_active_mask); st->d_active_mask = nullptr; }
+    if (st->d_mask_tmp) { cudaFree(st->d_mask_tmp); st->d_mask_tmp = nullptr; }
     if (st->d_work_y) { cudaFree(st->d_work_y); st->d_work_y = nullptr; }
     if (st->d_work_u) { cudaFree(st->d_work_u); st->d_work_u = nullptr; }
     if (st->d_work_v) { cudaFree(st->d_work_v); st->d_work_v = nullptr; }
+    if (st->d_col_ymin) { cudaFree(st->d_col_ymin); st->d_col_ymin = nullptr; }
+    if (st->d_col_ymax) { cudaFree(st->d_col_ymax); st->d_col_ymax = nullptr; }
+    if (st->d_surround_uv_hist) { cudaFree(st->d_surround_uv_hist); st->d_surround_uv_hist = nullptr; }
+    if (st->d_surround_y_stats) { cudaFree(st->d_surround_y_stats); st->d_surround_y_stats = nullptr; }
     if (st->d_mod_count) { cudaFree(st->d_mod_count); st->d_mod_count = nullptr; }
     if (st->h_mod_count) { cudaFreeHost(st->h_mod_count); st->h_mod_count = nullptr; }
     for (auto& h : st->hints) {
@@ -304,9 +566,14 @@ bool ensure_banner_buffers(BannerRemovalState* st, int w, int h, const VcHostSer
     bool ok = true;
     ok &= (cudaMalloc(&st->d_corr_acc, 4 * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_active_mask, np * sizeof(float)) == cudaSuccess);
+    ok &= (cudaMalloc(&st->d_mask_tmp, np * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_work_y, np * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_work_u, nuv * sizeof(float)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_work_v, nuv * sizeof(float)) == cudaSuccess);
+    ok &= (cudaMalloc(&st->d_col_ymin, (size_t)w * sizeof(int)) == cudaSuccess);
+    ok &= (cudaMalloc(&st->d_col_ymax, (size_t)w * sizeof(int)) == cudaSuccess);
+    ok &= (cudaMalloc(&st->d_surround_uv_hist, 1024 * sizeof(unsigned int)) == cudaSuccess);
+    ok &= (cudaMalloc(&st->d_surround_y_stats, 2 * sizeof(unsigned int)) == cudaSuccess);
     ok &= (cudaMalloc(&st->d_mod_count, sizeof(unsigned long long)) == cudaSuccess);
     ok &= (cudaHostAlloc(&st->h_mod_count, sizeof(unsigned long long), cudaHostAllocDefault) == cudaSuccess);
     if (!ok) { free_banner_state(st); return false; }
@@ -425,20 +692,54 @@ int process_banner_core(
         if (gate <= 0.02f) continue;
         active_cnt++;
 
-        int x0 = std::max(0, bh.x + at.dx - 8), y0 = std::max(0, bh.y + at.dy - 8);
-        int x1 = std::min(w, bh.x + at.dx + bh.w + 8), y1 = std::min(h, bh.y + at.dy + bh.h + 8);
+        int bx0 = std::max(0, bh.x + at.dx);
+        int by0 = std::max(0, bh.y + at.dy);
+        int bx1 = std::min(w, bh.x + at.dx + bh.w);
+        int by1 = std::min(h, bh.y + at.dy + bh.h);
+        int x0 = std::max(0, bx0 - 12), y0 = std::max(0, by0 - 12);
+        int x1 = std::min(w, bx1 + 12), y1 = std::min(h, by1 + 12);
         int rw = x1 - x0, rh = y1 - y0;
         if (rw < 16 || rh < 8) continue;
 
+        // 1. Sample clean surround color gamut strictly outside the banner box
+        cudaMemsetAsync(st->d_surround_uv_hist, 0, 1024 * sizeof(unsigned int), stream);
+        cudaMemsetAsync(st->d_surround_y_stats, 0, 2 * sizeof(unsigned int), stream);
+        int srx0 = std::max(0, bx0 - 28), sry0 = std::max(0, by0 - 28);
+        int srx1 = std::min(w, bx1 + 28), sry1 = std::min(h, by1 + 28);
+        dim3 sgrid((((srx1 - srx0) / 2 + 1) + 15) / 16, (((sry1 - sry0) / 2 + 1) + 15) / 16);
+        build_surround_gamut_kernel<<<sgrid, blk, 0, stream>>>(
+            cur.d_y, cur.y_stride, cur.d_uv, cur.uv_stride,
+            bx0, by0, bx1, by1, w, h,
+            st->d_surround_uv_hist, st->d_surround_y_stats
+        );
+
+        // 2. Compute per-column vertical rail bounds of the learned banner mask
+        dim3 cgrid((rw + 127) / 128);
+        banner_col_minmax_kernel<<<cgrid, 128, 0, stream>>>(
+            bh.d_mask, bh.x, bh.y, bh.w, bh.h, at.dx, at.dy,
+            x0, x1, h, st->d_col_ymin, st->d_col_ymax
+        );
+
+        // 3. Complete banner mask (solid bar interior + banner-exclusive colors + QR box) + dilate/feather
         dim3 rgrid((rw + 15) / 16, (rh + 15) / 16);
-        stamp_banner_mask_kernel<<<rgrid, blk, 0, stream>>>(
+        complete_banner_mask_kernel<<<rgrid, blk, 0, stream>>>(
             bh.d_mask, bh.x, bh.y, bh.w, bh.h, at.dx, at.dy, gate,
-            st->d_active_mask, x0, y0, x1, y1, w, h
+            cur.d_y, cur.y_stride, cur.d_uv, cur.uv_stride,
+            st->d_col_ymin, st->d_col_ymax,
+            st->d_surround_uv_hist, st->d_surround_y_stats,
+            st->d_mask_tmp, bx0, by0, bx1, by1, x0, y0, x1, y1, w, h
         );
+        dilate_feather_mask_kernel<<<rgrid, blk, 0, stream>>>(
+            st->d_mask_tmp, st->d_active_mask, x0, y0, x1, y1, w, h
+        );
+
+        // 4. Banner-color-safe outside-only luma fill + Red-Black SOR harmonic blend
         init_banner_y_kernel<<<rgrid, blk, 0, stream>>>(
-            cur.d_y, cur.y_stride, st->d_active_mask, x0, y0, x1, y1, w, h, st->d_work_y
+            cur.d_y, cur.y_stride, cur.d_uv, cur.uv_stride,
+            st->d_active_mask, st->d_surround_uv_hist,
+            x0, y0, x1, y1, w, h, st->d_work_y
         );
-        for (int it = 0; it < 14; ++it) {
+        for (int it = 0; it < 16; ++it) {
             banner_rb_sor_y_kernel<<<rgrid, blk, 0, stream>>>(st->d_work_y, st->d_active_mask, x0, y0, x1, y1, w, h, 0, 1.55f);
             banner_rb_sor_y_kernel<<<rgrid, blk, 0, stream>>>(st->d_work_y, st->d_active_mask, x0, y0, x1, y1, w, h, 1, 1.55f);
         }
@@ -451,8 +752,13 @@ int process_banner_core(
             int ux1 = std::min(uw, (x1 + 1) >> 1), uy1 = std::min(uh, (y1 + 1) >> 1);
             dim3 ugrid(((ux1 - ux0) + 15) / 16, ((uy1 - uy0) + 15) / 16);
             init_banner_uv_kernel<<<ugrid, blk, 0, stream>>>(
-                cur.d_uv, cur.uv_stride, st->d_active_mask, ux0, uy0, ux1, uy1, uw, uh, w, st->d_work_u, st->d_work_v
+                cur.d_uv, cur.uv_stride, st->d_active_mask, st->d_surround_uv_hist,
+                ux0, uy0, ux1, uy1, uw, uh, w, st->d_work_u, st->d_work_v
             );
+            for (int it = 0; it < 10; ++it) {
+                banner_rb_sor_uv_kernel<<<ugrid, blk, 0, stream>>>(st->d_work_u, st->d_work_v, st->d_active_mask, ux0, uy0, ux1, uy1, uw, uh, w, 0, 1.45f);
+                banner_rb_sor_uv_kernel<<<ugrid, blk, 0, stream>>>(st->d_work_u, st->d_work_v, st->d_active_mask, ux0, uy0, ux1, uy1, uw, uh, w, 1, 1.45f);
+            }
             banner_write_uv_kernel<<<ugrid, blk, 0, stream>>>(
                 cur.d_uv, cur.uv_stride, output.d_uv, output.uv_stride,
                 st->d_active_mask, st->d_work_u, st->d_work_v, ux0, uy0, ux1, uy1, uw, uh, w, st->strength

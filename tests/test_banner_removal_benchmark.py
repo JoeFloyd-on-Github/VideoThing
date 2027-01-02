@@ -322,3 +322,116 @@ def test_banner_removal_quality_gate(case: BannerBenchmarkCase, tmp_path: Path) 
     assert score["boundary_seam_l1"] <= 18.0, (
         f"Visible banner boundary seam artifact: seam_l1={score['boundary_seam_l1']} > 18.0"
     )
+
+
+NINE_LIVES_ALL_9_CLIPS: list[str] = [
+    "nine_lives_2014_banner_1248s_paris_teal_qr",
+    "nine_lives_2014_banner_1590s_devoted_purple",
+    "nine_lives_2014_banner_3313s_holly_crimson_mint",
+    "nine_lives_2014_banner_3909s_devoted_purple_day",
+    "nine_lives_2014_banner_4302s_paris_purple_qr",
+    "nine_lives_2014_banner_4700s_christmas_sea_red",
+    "nine_lives_2014_banner_5513s_good_taste_red_qr",
+    "nine_lives_2014_banner_6320s_countdown_gold",
+    "nine_lives_2014_banner_6670s_holly_crimson_dark",
+]
+
+NINE_LIVES_COLOR_EXCLUSION_CASES: list[tuple[str, float]] = [
+    ("nine_lives_2014_banner_1248s_paris_teal_qr", 11.0),
+    ("nine_lives_2014_banner_4302s_paris_purple_qr", 11.7),
+    ("nine_lives_2014_banner_4700s_christmas_sea_red", 11.8),
+    ("nine_lives_2014_banner_5513s_good_taste_red_qr", 11.2),
+    ("nine_lives_2014_banner_6320s_countdown_gold", 11.7),
+]
+
+
+def test_nine_lives_all_9_banners_registered_in_manifest() -> None:
+    """All 9 banners mined from The Nine Lives of Christmas 2014 must be registered in manifest.json."""
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    by_id = {c["clip_id"]: c for c in (manifest.get("clips") or [])}
+    for cid in NINE_LIVES_ALL_9_CLIPS:
+        assert cid in by_id, f"{cid} missing from manifest.json"
+        assert Path(by_id[cid]["clip_path"]).exists(), f"Missing clip file: {by_id[cid]['clip_path']}"
+
+
+@pytest.mark.parametrize("clip_id,eval_start_sec", NINE_LIVES_COLOR_EXCLUSION_CASES, ids=[c[0] for c in NINE_LIVES_COLOR_EXCLUSION_CASES])
+def test_nine_lives_banner_color_exclusion_and_removal(clip_id: str, eval_start_sec: float, tmp_path: Path) -> None:
+    """
+    Verify GPU `banner_removal` removes >= 90% of banner-exclusive colors (colors inside the
+    banner box not seen in the surrounding video) and reduces interior Sobel edges by >= 75%
+    with 0 outside-ROI leakage across The Nine Lives of Christmas 2014 banners.
+    """
+    clip_path = CLIPS_DIR / f"{clip_id}.mp4"
+    if not clip_path.exists():
+        pytest.skip(f"Regression clip missing: {clip_path}")
+    store = GpuVideoStore.instance()
+    if not store.available:
+        pytest.skip("libvidclean_core.so unavailable")
+
+    info = store.ingest_file(str(clip_path))
+    handle = int(info["handle"])
+    scan = store.scan_banner_hint_vram(handle, 0.0, 22.0, str(tmp_path / f"scan_{clip_id}"), compute_gpu=0)
+    assert scan.get("found") is True, f"Banner scan failed on {clip_id}: {scan}"
+    hint = dict(scan["hint"])
+    hint["role"] = "banner"
+    hint["template_kind"] = "banner_experimental"
+
+    res = store.eval_chain_raw_vram(
+        str(clip_path),
+        eval_start_sec,
+        1.5,
+        [{"id": "banner_removal", "version": "latest", "params": {"banner_hints": [hint]}}],
+        compute_gpu=0,
+        max_stored_frames=20,
+    )
+    try:
+        sid = int(res["raw_session_id"])
+        w, h = int(res["width"]), int(res["height"])
+        mid = max(0, int(res["frames_stored"]) // 2)
+        orig = store.get_raw_eval_tap_frame_bgr(sid, 0, mid, width=w, height=h)
+        proc = store.get_raw_eval_tap_frame_bgr(sid, -1, mid, width=w, height=h)
+        assert orig is not None and proc is not None
+
+        bx, by, bw, bh = int(hint["x"]), int(hint["y"]), int(hint["w"]), int(hint["h"])
+        orig_ycc = cv2.cvtColor(orig, cv2.COLOR_BGR2YCrCb)
+        proc_ycc = cv2.cvtColor(proc, cv2.COLOR_BGR2YCrCb)
+
+        # Build clean surround UV gamut outside banner box (32x32 bins)
+        ring = np.zeros((h, w), dtype=bool)
+        ring[max(0, by - 28) : min(h, by + bh + 28), max(0, bx - 28) : min(w, bx + bw + 28)] = True
+        ring[max(0, by - 4) : min(h, by + bh + 4), max(0, bx - 4) : min(w, bx + bw + 4)] = False
+        s_cr = (orig_ycc[:, :, 1][ring] >> 3).astype(np.int32)
+        s_cb = (orig_ycc[:, :, 2][ring] >> 3).astype(np.int32)
+        hist = np.zeros((32, 32), dtype=np.int32)
+        np.add.at(hist, (s_cr, s_cb), 1)
+        hist_dil = cv2.dilate(hist.astype(np.float32), np.ones((3, 3), dtype=np.float32))
+
+        def _banner_only_chroma_px(ycc_roi: np.ndarray) -> int:
+            cr = ycc_roi[:, :, 1].astype(np.int32)
+            cb = ycc_roi[:, :, 2].astype(np.int32)
+            sat = np.hypot(cr - 128, cb - 128) >= 18.0
+            absent = hist_dil[cr >> 3, cb >> 3] < 6.0
+            return int(np.sum(sat & absent))
+
+        o_excl = _banner_only_chroma_px(orig_ycc[by : by + bh, bx : bx + bw])
+        p_excl = _banner_only_chroma_px(proc_ycc[by : by + bh, bx : bx + bw])
+        excl_removed_pct = 100.0 * max(0, o_excl - p_excl) / float(max(1, o_excl))
+
+        og = orig_ycc[:, :, 0].astype(np.float32)
+        pg = proc_ycc[:, :, 0].astype(np.float32)
+        eo = float(np.mean(np.hypot(cv2.Sobel(og, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(og, cv2.CV_32F, 0, 1, ksize=3))[by : by + bh, bx : bx + bw]))
+        ep = float(np.mean(np.hypot(cv2.Sobel(pg, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(pg, cv2.CV_32F, 0, 1, ksize=3))[by : by + bh, bx : bx + bw]))
+        edge_red_pct = 100.0 * (eo - ep) / max(1e-3, eo)
+
+        pad = np.zeros((h, w), dtype=bool)
+        pad[max(0, by - 24) : min(h, by + bh + 24), max(0, bx - 24) : min(w, bx + bw + 24)] = True
+        outside_leak = int(np.sum((~pad) & (np.abs(og - pg) >= 2.0)))
+
+        assert outside_leak == 0, f"{clip_id}: outside leak {outside_leak} px"
+        assert edge_red_pct >= 75.0, f"{clip_id}: edge reduction {edge_red_pct:.1f}% < 75%"
+        if o_excl >= 500:
+            assert excl_removed_pct >= 90.0, (
+                f"{clip_id}: banner-exclusive color bleed! only {excl_removed_pct:.1f}% removed ({p_excl}/{o_excl} px left)"
+            )
+    finally:
+        store.release_raw_eval_session(int(res["raw_session_id"]))

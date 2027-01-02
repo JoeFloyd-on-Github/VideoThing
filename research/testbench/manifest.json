@@ -1511,10 +1511,28 @@
       "duration_sec": 22.03,
       "reason": "FAILED BANNER REMOVAL BENCHMARK: Opaque full-width purple Hallmark+ 'Second Chance Love' promo bar + separate high-contrast white QR code box (banner_removal@0.1.0 only smears interior text into purple and leaves the solid purple bar and right-hand QR box intact).",
       "ground_truth": {
-        "banner_active_clip_sec": [6.5, 19.7],
-        "purple_bar_bbox_px": [72, 855, 1406, 189],
-        "qr_box_bbox_px": [1472, 845, 182, 196],
-        "combined_bbox_px": [72, 845, 1582, 199],
+        "banner_active_clip_sec": [
+          6.5,
+          19.7
+        ],
+        "purple_bar_bbox_px": [
+          72,
+          855,
+          1406,
+          189
+        ],
+        "qr_box_bbox_px": [
+          1472,
+          845,
+          182,
+          196
+        ],
+        "combined_bbox_px": [
+          72,
+          845,
+          1582,
+          199
+        ],
         "expected_status": "known_failed_baseline_v0.1.0"
       },
       "baseline": {
@@ -1525,7 +1543,12 @@
         "banner_removal_v0_1_0": {
           "status": "FAILED",
           "fps": 113.2,
-          "detected_bbox_px": [57, 843, 1452, 213],
+          "detected_bbox_px": [
+            57,
+            843,
+            1452,
+            213
+          ],
           "full_mask_coverage_pct": 56.5,
           "purple_mask_coverage_pct": 62.0,
           "qr_mask_coverage_pct": 16.66,
@@ -1550,10 +1573,28 @@
       "duration_sec": 25.8,
       "reason": "FAILED BANNER REMOVAL BENCHMARK: Opaque full-width red Hallmark+ 'Twelve Dates Til Christmas' promo bar + right-hand QR box over bright outdoor crowd (banner_removal@0.1.0 smears white text into red, leaves solid red bar intact, and turns QR box into a blurry smudge).",
       "ground_truth": {
-        "banner_active_clip_sec": [5.3, 19.3],
-        "red_bar_bbox_px": [74, 856, 1381, 186],
-        "qr_box_bbox_px": [1456, 856, 244, 190],
-        "combined_bbox_px": [74, 856, 1626, 190],
+        "banner_active_clip_sec": [
+          5.3,
+          19.3
+        ],
+        "red_bar_bbox_px": [
+          74,
+          856,
+          1381,
+          186
+        ],
+        "qr_box_bbox_px": [
+          1456,
+          856,
+          244,
+          190
+        ],
+        "combined_bbox_px": [
+          74,
+          856,
+          1626,
+          190
+        ],
         "expected_status": "known_failed_baseline_v0.1.0"
       },
       "baseline": {
@@ -1564,7 +1605,12 @@
         "banner_removal_v0_1_0": {
           "status": "FAILED",
           "fps": 148.4,
-          "detected_bbox_px": [57, 834, 1011, 222],
+          "detected_bbox_px": [
+            57,
+            834,
+            1011,
+            222
+          ],
           "full_mask_coverage_pct": 31.45,
           "bar_mask_coverage_pct": 36.94,
           "qr_mask_coverage_pct": 0.0,
@@ -1589,9 +1635,22 @@
       "duration_sec": 22.25,
       "reason": "PARTIAL / ALMOST-WORKING BANNER REMOVAL BENCHMARK: Multi-color lower-third 'Winter Escape / All Month Long' ribbon (navy crown badge + cream center + teal right ribbon, no QR box) over outdoor crowd. User noted it almost works on banner_removal@0.1.0 with visible blur/smear artifacts.",
       "ground_truth": {
-        "banner_active_clip_sec": [6.25, 16.0],
-        "banner_bbox_px": [728, 885, 1086, 145],
-        "combined_bbox_px": [728, 885, 1086, 145],
+        "banner_active_clip_sec": [
+          6.25,
+          16.0
+        ],
+        "banner_bbox_px": [
+          728,
+          885,
+          1086,
+          145
+        ],
+        "combined_bbox_px": [
+          728,
+          885,
+          1086,
+          145
+        ],
         "expected_status": "partial_almost_working_v0.1.0"
       },
       "baseline": {
@@ -1602,7 +1661,12 @@
         "banner_removal_v0_1_0": {
           "status": "PARTIAL_PASS",
           "fps": 146.2,
-          "detected_bbox_px": [711, 870, 1116, 186],
+          "detected_bbox_px": [
+            711,
+            870,
+            1116,
+            186
+          ],
           "full_mask_coverage_pct": 99.34,
           "bar_mask_coverage_pct": 99.34,
           "bar_color_removed_pct": 99.3,
@@ -1612,6 +1676,150 @@
         }
       },
       "mined_at": 1798751250
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_1248s_paris_teal_qr",
+      "category": "banner_removal_benchmark",
+      "source_name": "The Nine Lives of Christmas 2014.mp4",
+      "source_timestamp_sec": 1248.07,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_1248s_paris_teal_qr.mp4",
+      "duration_sec": 22.0,
+      "reason": "Teal Paris is Always a Good Idea bar + QR box",
+      "banner_bbox_px": [
+        78,
+        762,
+        1272,
+        279
+      ],
+      "mined_at": 1798854461
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_1590s_devoted_purple",
+      "category": "banner_removal_benchmark",
+      "source_name": "The Nine Lives of Christmas 2014.mp4",
+      "source_timestamp_sec": 1590.73,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_1590s_devoted_purple.mp4",
+      "duration_sec": 22.0,
+      "reason": "Purple Absolutely Devoted to You right-aligned ribbon",
+      "banner_bbox_px": [
+        786,
+        858,
+        1038,
+        216
+      ],
+      "mined_at": 1798854462
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_3313s_holly_crimson_mint",
+      "category": "banner_removal_benchmark",
+      "source_name": "The Nine Lives of Christmas 2014.mp4",
+      "source_timestamp_sec": 3313.35,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_3313s_holly_crimson_mint.mp4",
+      "duration_sec": 22.0,
+      "reason": "Crimson+mint Christmas With Holly ribbon over cat",
+      "banner_bbox_px": [
+        939,
+        765,
+        954,
+        282
+      ],
+      "mined_at": 1798854463
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_3909s_devoted_purple_day",
+      "category": "banner_removal_benchmark",
+      "source_name": "The Nine Lives of Christmas 2014.mp4",
+      "source_timestamp_sec": 3909.35,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_3909s_devoted_purple_day.mp4",
+      "duration_sec": 22.0,
+      "reason": "Purple Absolutely Devoted to You ribbon (daylight outdoor)",
+      "banner_bbox_px": [
+        804,
+        846,
+        1026,
+        201
+      ],
+      "mined_at": 1798854463
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_4302s_paris_purple_qr",
+      "category": "banner_removal_benchmark",
+      "source_name": "The Nine Lives of Christmas 2014.mp4",
+      "source_timestamp_sec": 4302.73,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_4302s_paris_purple_qr.mp4",
+      "duration_sec": 22.0,
+      "reason": "Purple Paris is Always a Good Idea bar + QR box",
+      "banner_bbox_px": [
+        78,
+        753,
+        1272,
+        294
+      ],
+      "mined_at": 1798854464
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_4700s_christmas_sea_red",
+      "category": "banner_removal_benchmark",
+      "source_name": "The Nine Lives of Christmas 2014.mp4",
+      "source_timestamp_sec": 4700.83,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_4700s_christmas_sea_red.mp4",
+      "duration_sec": 22.0,
+      "reason": "Red Hallmark+ Christmas at Sea bar + QR box",
+      "banner_bbox_px": [
+        54,
+        834,
+        1458,
+        225
+      ],
+      "mined_at": 1798854465
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_5513s_good_taste_red_qr",
+      "category": "banner_removal_benchmark",
+      "source_name": "The Nine Lives of Christmas 2014.mp4",
+      "source_timestamp_sec": 5513.23,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_5513s_good_taste_red_qr.mp4",
+      "duration_sec": 22.0,
+      "reason": "Crimson HallmarkInGoodTaste.com ribbon + QR box",
+      "banner_bbox_px": [
+        147,
+        750,
+        1122,
+        255
+      ],
+      "mined_at": 1798854466
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_6320s_countdown_gold",
+      "category": "banner_removal_benchmark",
+      "source_name": "The Nine Lives of Christmas 2014.mp4",
+      "source_timestamp_sec": 6320.73,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_6320s_countdown_gold.mp4",
+      "duration_sec": 22.0,
+      "reason": "Gold/cream centered Countdown to Christmas scroll ribbon",
+      "banner_bbox_px": [
+        486,
+        813,
+        948,
+        195
+      ],
+      "mined_at": 1798854467
+    },
+    {
+      "clip_id": "nine_lives_2014_banner_6670s_holly_crimson_dark",
+      "category": "banner_removal_benchmark",
+      "source_name": "The Nine Lives of Christmas 2014.mp4",
+      "source_timestamp_sec": 6670.52,
+      "clip_path": "/home/jfloyd/GitHub/VideoThing/research/testbench/clips/nine_lives_2014_banner_6670s_holly_crimson_dark.mp4",
+      "duration_sec": 22.0,
+      "reason": "Crimson+mint Christmas With Holly ribbon (dark indoor)",
+      "banner_bbox_px": [
+        939,
+        855,
+        897,
+        192
+      ],
+      "mined_at": 1798854467
     }
   ],
   "updated_at": 1798751250
