@@ -15,7 +15,7 @@ namespace {
 
 using vidclean::logo::sobel3x3;
 
-static constexpr int kMaxBanners = 12;
+static constexpr int kMaxBanners = 64;
 
 struct BannerHint {
     int x = 0, y = 0, w = 0, h = 0;

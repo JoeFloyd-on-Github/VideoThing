@@ -1261,7 +1261,10 @@ std::string scan_movie_banners_tiered(
                 int by = hj.value("y", 0);
                 int n_off = rj.value("off_samples", 0);
                 // Reject full-height blobs touching top of scan zone (by <= 668 or bh > 340 at 1080p)
-                if (bh > 340 || by <= 668) {
+                // AND require n_off >= 3 in a full-movie 26s window: a real transient promo banner
+                // must turn ON or OFF inside 26s (a locked-off dialogue shot + permanent corner BUGs
+                // like Nine Lives @ 4411s stays static for all 26s with n_off == 0!).
+                if (bh > 340 || by <= 668 || (kf_pts.size() >= 60 && n_off < 3)) {
                     continue;
                 }
                 banners_arr.push_back({
@@ -1396,6 +1399,19 @@ std::string scan_movie_banners_tiered(
                     }
                 }
 
+                // Permanent-BUG / Global-Match Guard: if a template matches > 12% of all movie
+                // keyframes (when n_kfs >= 60), it is matching permanent corner BUGs / letterboxing,
+                // NOT a transient promo banner -> never spawn repeat detections from it!
+                if (n_kfs >= 60) {
+                    size_t hit_kfs = 0;
+                    for (size_t hi = 0; hi < n_kfs; ++hi) {
+                        if (all_ncc[hi] >= 0.52f) hit_kfs++;
+                    }
+                    if (hit_kfs > std::max<size_t>(25, (size_t)(0.12 * (double)n_kfs))) {
+                        continue;
+                    }
+                }
+
                 // Group contiguous high-NCC hits (>= 0.52) into repeat banner intervals
                 size_t k = 0;
                 while (k < n_kfs) {
@@ -1409,6 +1425,11 @@ std::string scan_movie_banners_tiered(
                     double t_s = std::max(0.0, kf_pts[k] - 2.0);
                     double t_e = kf_pts[j] + 2.0;
                     double t_p = 0.5 * (t_s + t_e);
+                    // Transient duration guard: promo banners are 5..35s, never 60..400s!
+                    if ((t_e - t_s) > 40.0) {
+                        k = j + 1;
+                        continue;
+                    }
                     // Only add if >= 25s away from any already-detected banner occurrence!
                     bool already_known = false;
                     for (const auto& eb : banners_arr) {

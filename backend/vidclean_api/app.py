@@ -2869,6 +2869,8 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
                                 hp = b_item.get("hint_paths") or {}
                                 bb = b_item.get("bbox_px") or []
                                 if len(bb) == 4 and hp.get("mask_path") and Path(str(hp["mask_path"])).exists():
+                                    ivs = b_item.get("intervals") or []
+                                    iv0 = ivs[0] if ivs and isinstance(ivs[0], dict) else {}
                                     bh_item = {
                                         "x": int(bb[0]),
                                         "y": int(bb[1]),
@@ -2876,12 +2878,19 @@ def lab_evaluate_cuda_params(body: dict[str, Any]) -> dict[str, Any]:
                                         "h": int(bb[3]),
                                         "alpha": float(b_item.get("estimated_alpha", 0.92)),
                                         "deblendable": 0,
+                                        "role": "banner",
+                                        "template_kind": "banner_experimental",
                                         "mask_path": str(hp["mask_path"]),
                                         "gx_path": str(hp.get("gx_path") or ""),
                                         "gy_path": str(hp.get("gy_path") or ""),
                                         "s_path": "",
                                         "cy_path": "",
                                     }
+                                    if iv0.get("start_sec") is not None and iv0.get("end_sec") is not None:
+                                        bh_item["start_sec"] = float(iv0["start_sec"])
+                                        bh_item["end_sec"] = float(iv0["end_sec"])
+                                    if b_item.get("peak_sec") is not None:
+                                        bh_item["peak_sec"] = float(b_item["peak_sec"])
                                     banner_hints.append(bh_item)
                                     hints.append(bh_item)
                             if st_c.get("id") == "banner_removal" and banner_hints and not p_c.get("banner_hints"):
